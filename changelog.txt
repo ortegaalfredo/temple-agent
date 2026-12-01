@@ -1,12 +1,21 @@
 Temple Agent changelog
 ======================
 
-Unreleased
-----------
+3.0.6
+-----
 
+- /settings (/config) also sets the endpoint, API key (masked), model,
+  context length (--max-prompt-len) and step limit (--max-steps) of every
+  tab until you quit; a running agent takes them at its next step. A new
+  endpoint or key makes a new API client, and what the agent learned about
+  the old server or model (rejected parameters, token ratio) is forgotten.
+  The key is never written to the log.
 - The help and the quick start no longer crash at startup when the program
   is started under a name longer than 44 characters (e.g. through a launcher
   that sets $AIC_PROG); each example then gets its own line.
+- --nogui no longer makes the extra LLM call that summarizes the task for
+  the panel title, which the plain console never shows (--json still
+  emits it as a TASK_TITLE event).
 - README: the TempleOS screenshot is now an animated GIF of the demo session
   drawing the request-flow diagram.
 

@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.0.5"
+__version__ = "3.0.6"
 
 import argparse
 import asyncio
@@ -5682,9 +5682,10 @@ if _TEXTUAL_AVAILABLE:
         ("Questions", "/ask (or --ask) lets the agent ask you questions; a question waits for your answer: type "
                       "it in the prompt and press Enter (an empty answer or /ask off lets it decide by itself) · "
                       "off by default, so runs can go unattended"),
-        ("Settings", "/settings (/config) sets the temperature, top-p, top-k, min-p, penalties, seed, reply cap and "
-                     "reasoning effort of every tab until you quit (an empty field: the server's default) · "
-                     "the command line sets them with --temperature, --top-p, --top-k... at startup"),
+        ("Settings", "/settings (/config) sets the endpoint, API key, model, context length, step limit, reply cap, "
+                     "reasoning effort, temperature, top-p, top-k, min-p, penalties and seed of every tab until you "
+                     "quit (an empty sampling field: the server's default) · the command line sets them with "
+                     "--api-base, --model, --max-prompt-len, --max-steps, --temperature... at startup"),
         ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /settings  /clear (/new)  /session  /reload  /copy  /todo  /stop  /pause (/resume, /unpause)  "
                      "/quit (/exit)  "
                      "·  /loop [file] runs a ralph loop over a prompt file (default PROMPT.md)  "
@@ -5693,12 +5694,13 @@ if _TEXTUAL_AVAILABLE:
     )
 
     class SettingsScreen(ModalScreen):
-        """/settings: the sampling settings, reply cap and reasoning effort. Tab or ↑↓
-        move, Enter saves, Esc cancels; an empty field leaves a setting to the server."""
+        """/settings: the endpoint, key and model, the context and step limits, the sampling
+        settings, reply cap and reasoning effort. Tab or ↑↓ move, Enter saves, Esc cancels;
+        an empty sampling field leaves that setting to the server."""
 
         CSS = """
         SettingsScreen { align: center middle; background: #000000 50%; }
-        #settings { width: 64; max-width: 96%; height: auto; max-height: 90%; border: double #5fd7ff;
+        #settings { width: 72; max-width: 96%; height: auto; max-height: 90%; border: double #5fd7ff;
                     background: #0b2f5e; padding: 1 2; }
         #settings Horizontal { height: 1; }
         #settings .label { width: 22; color: #87d7ff; }
@@ -5708,20 +5710,25 @@ if _TEXTUAL_AVAILABLE:
         """
         BINDINGS = [Binding("escape", "dismiss(None)", show=False),
                     Binding("up", "app.focus_previous", show=False), Binding("down", "app.focus_next", show=False)]
-        KINDS = {**_SAMPLING, "max_tokens": int, "reasoning_effort": str}
+        # key -> label, placeholder; then the sampling settings (empty: the server's default)
+        FIELDS = {"api_base": ("Endpoint", "http://localhost:8080/v1"), "api_key": ("API key", "none for local servers"),
+                  "model": ("Model", "the model's name"), "max_prompt_len": ("Context length", "tokens"),
+                  "max_steps": ("Max steps", "steps per request"), "max_tokens": ("Max tokens", "max tokens per reply"),
+                  "reasoning_effort": ("Reasoning effort", "none")}
+        REQUIRED, POSITIVE = ("api_base", "api_key", "model"), ("max_prompt_len", "max_steps", "max_tokens")
 
         def __init__(self, values: dict[str, Any]):
             super().__init__()
             self.values = values
 
         def compose(self) -> ComposeResult:
-            with Vertical(id="settings"):
-                for key in self.KINDS:
-                    value = self.values.get(key)
+            with VerticalScroll(id="settings"):
+                for key, (label, hint) in {**self.FIELDS, **{k: (k.replace("_", " ").capitalize(), "server default")
+                                                            for k in _SAMPLING}}.items():
                     with Horizontal():
-                        yield Static(key.replace("_", " ").capitalize(), classes="label")
-                        yield Input(_setting_text(value), id=f"set-{key}", placeholder="max tokens per reply" if key == "max_tokens"
-                                    else "none" if key == "reasoning_effort" else "server default")
+                        yield Static(label, classes="label")
+                        yield Input(_setting_text(self.values.get(key)), id=f"set-{key}", placeholder=hint,
+                                    password=key == "api_key")
                 yield Static(id="settings-error")
                 yield Static(Text("Tab ↑↓ move · Enter saves for every tab · Esc cancels", _C_DIM))
 
@@ -5732,22 +5739,28 @@ if _TEXTUAL_AVAILABLE:
         def on_input_submitted(self, event: Input.Submitted) -> None:
             event.stop()
             values = {}
-            for key, kind in self.KINDS.items():
+            for key in (*self.FIELDS, *_SAMPLING):
                 field = self.query_one(f"#set-{key}", Input)
+                raw = field.value.strip()
                 try:
-                    if kind is str:
-                        values[key] = field.value.strip() or None
-                    elif key == "max_tokens":
-                        values[key] = int(field.value)
+                    if key in self.POSITIVE:
+                        values[key] = int(raw)
                         if values[key] <= 0:
                             raise ValueError
+                    elif key in _SAMPLING:
+                        values[key] = _sampling_value(_SAMPLING[key], raw)
                     else:
-                        values[key] = _sampling_value(kind, field.value)
+                        values[key] = raw.rstrip("/") if key == "api_base" else raw or None
+                        if not raw and key in self.REQUIRED or key == "api_base" and not raw.lower().startswith(
+                                ("http://", "https://")):
+                            raise ValueError
                 except ValueError:
                     self.query_one("#settings-error", Static).update(
-                        f"{key.replace('_', ' ').capitalize()}: "
-                        f"{'a positive whole number' if key == 'max_tokens' else 'a whole number' if kind is int else 'a number'}"
-                        f"{'' if key == 'max_tokens' else ', or empty for the server default'}")
+                        f"{self.FIELDS.get(key, (key.replace('_', ' ').capitalize(),))[0]}: "
+                        + ("an http:// or https:// URL" if key == "api_base" else "required" if key in self.REQUIRED
+                           else "a positive whole number" if key in self.POSITIVE else
+                           f"{'a whole number' if _SAMPLING[key] is int else 'a number'}, "
+                           f"or empty for the server default"))
                     field.focus()
                     return
             self.dismiss(values)
@@ -6872,26 +6885,42 @@ if _TEXTUAL_AVAILABLE:
 
         def action_settings(self) -> None:
             agent = self.tab.agent
-            self.push_screen(SettingsScreen({**agent.sampling, "max_tokens": agent.max_tokens,
-                                             "reasoning_effort": agent.reasoning_effort}), self._apply_settings)
+            self.push_screen(SettingsScreen({
+                **agent.sampling, "api_base": agent.base_url, "api_key": agent.api_key, "model": agent.model,
+                "max_prompt_len": agent.max_prompt_len, "max_steps": agent.max_steps,
+                "max_tokens": agent.max_tokens, "reasoning_effort": agent.reasoning_effort}), self._apply_settings)
 
         def _apply_settings(self, values: dict[str, Any] | None) -> None:
-            """Every tab, and the tabs opened later, take the settings until the app quits."""
+            """Every tab, and the tabs opened later, take the settings until the app quits
+            (a running agent at its next step)."""
             if values is None:
                 return
+            key_changed = values["api_key"] != self.args.api_key
             for key, value in values.items():
                 setattr(self.args, key, value)
             sampling = {k: values[k] for k in _SAMPLING}
             for tab in self.tabs:
                 agent = tab.agent
+                new_client = (agent.base_url, agent.api_key) != (values["api_base"], values["api_key"])
+                if (agent.base_url, agent.model) != (values["api_base"], values["model"]):
+                    # Forget what the old server or model refused or measured.
+                    agent._send_reasoning, agent._token_param, agent._token_ratio = True, "", None
+                    agent._sampling_rejected, agent._effort_rejected = set(), False
                 agent._sampling_rejected -= {k for k in _SAMPLING if agent.sampling[k] != sampling[k]}  # retry
                 agent._effort_rejected &= agent.reasoning_effort == values["reasoning_effort"]
                 agent.sampling = dict(sampling)  # one assignment: the agent thread may be reading it
+                agent.base_url, agent.api_key, agent.model = values["api_base"], values["api_key"], values["model"]
+                if new_client:
+                    agent.client = None  # made again on first use, for the new endpoint or key
+                agent.max_prompt_len, agent.max_steps = values["max_prompt_len"], values["max_steps"]
                 agent.max_tokens, agent.reasoning_effort = values["max_tokens"], values["reasoning_effort"]
-            parser = build_parser()
-            flags = " ".join(f"--{k.replace('_', '-')} {_setting_text(v) or 'default'}" for k, v in values.items() if v != parser.get_default(k))
+                tab.max_steps = agent.max_steps
+            parser = build_parser()  # (the key stays off the log: it belongs in $AIC_API_KEY)
+            flags = " ".join(f"--{k.replace('_', '-')} {_setting_text(v) or 'default'}" for k, v in values.items()
+                             if k != "api_key" and v != parser.get_default(k))
+            keep = " and ".join(filter(None, (flags and f"start with: {flags}", key_changed and "set $AIC_API_KEY")))
             self.agent_log.write_line("Settings saved for every tab until you quit"
-                                      + (f"; to keep them, start with: {flags}" if flags else "."), _C_OK)
+                                      + (f"; to keep them, {keep}" if keep else "."), _C_OK)
 
         def _report_todos(self) -> None:
             if self.tab.agent.todos:
@@ -7750,6 +7779,7 @@ def main():
                           and "WARNING" not in args.session_msg else "yellow"})
         commander = agent_from_args(args, sink, session_file=args.session_file,
                                     instance_number=args.instance_number)
+        commander.task_summary_enabled = args.json  # the plain console never shows the title
         commander.persist_history = commander.load_session()  # resume where the last run stopped
         atexit.register(commander.save_session, "process_exit")
 

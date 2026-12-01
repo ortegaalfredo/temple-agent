@@ -1041,12 +1041,45 @@ class TestRunner:
                 await pilot.press(*"/settings", "enter")
                 await pilot.pause(0.1)
                 r["/settings opens the dialog"] = type(app.screen).__name__ == "SettingsScreen"
-                await pilot.press("ctrl+u", *"0.3", "down", "down", *"40", "enter")  # temperature, top k
+                field = lambda key: app.screen.query_one(f"#set-{key}")  # noqa: E731
+                r["the dialog starts on the endpoint, the key masked"] = (
+                    app.focused is field("api_base") and field("api_base").value == "http://localhost:1/v1"
+                    and field("model").value == "test-model" and field("api_key").password
+                    and field("api_key").value == "test-key")
+                field("temperature").focus()
+                await pilot.press("ctrl+u", *"0.3", "down", "down", *"40")  # temperature, top k
+                for key, text in (("model", "other-model"), ("max_prompt_len", "50000"), ("max_steps", "77")):
+                    field(key).focus()
+                    await pilot.press("ctrl+u", *text)
+                await pilot.press("enter")
                 await pilot.pause(0.1)
                 r["the settings reach every tab"] = all(
-                    t.agent.sampling["temperature"] == 0.3 and t.agent.sampling["top_k"] == 40 for t in app.tabs)
-                r["the log gives the command line"] = "--temperature 0.3 --top-k 40" in tab3.agent_log.plain_text
-                await pilot.press(*"/settings", "enter", "down", *"x", "enter")
+                    t.agent.sampling["temperature"] == 0.3 and t.agent.sampling["top_k"] == 40
+                    and t.agent.model == "other-model" and t.agent.max_prompt_len == 50000
+                    and t.agent.max_steps == t.max_steps == 77 for t in app.tabs)
+                r["the same endpoint and key keep the client"] = isinstance(tab1.agent.client,
+                                                                            fake_openai.FakeOpenAIClient)
+                log = tab3.agent_log.plain_text
+                r["the log gives the command line"] = (
+                    "--model other-model --max-prompt-len 50000 --max-steps 77 --temperature 0.3 --top-k 40" in log)
+                tab1.agent._token_ratio = 1.5
+                await pilot.press(*"/settings", "enter", "ctrl+u", *"localhost:2", "enter")
+                await pilot.pause(0.1)
+                r["an endpoint must be a URL"] = (type(app.screen).__name__ == "SettingsScreen"
+                                                  and "URL" in str(app.screen.query_one("#settings-error").content))
+                await pilot.press("ctrl+u", *"http://localhost:2/v1/", "down", "ctrl+u", *"key2", "enter")
+                await pilot.pause(0.1)
+                r["a new endpoint or key: a new client, the old server's measures forgotten"] = all(
+                    t.agent._client is None and t.agent.base_url == "http://localhost:2/v1"
+                    and t.agent.api_key == "key2" and t.agent._token_ratio is None for t in app.tabs) and (
+                    app.args.api_base, app.args.api_key) == ("http://localhost:2/v1", "key2")
+                log = tab3.agent_log.plain_text
+                r["the key stays off the log"] = ("key2" not in log and "test-key" not in log
+                                                  and "set $AIC_API_KEY" in log)
+                await pilot.press(*"/settings", "enter")
+                await pilot.pause(0.1)
+                field("top_p").focus()
+                await pilot.press(*"x", "enter")
                 await pilot.pause(0.1)
                 r["a bad value keeps the dialog open"] = type(app.screen).__name__ == "SettingsScreen"
                 await pilot.press("escape")

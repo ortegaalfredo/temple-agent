@@ -430,7 +430,7 @@ controls, so they are **not** added to prompt history:
 | `/quit` | `/exit` | Exit the application; while an agent runs, after a confirmation (the agent is stopped). |
 | `/approve`, `/reject`, `/suggest <text>` | — | Answer a pending approval (normally done in the approval dialog). |
 | `/ask [on\|off]` | — | Toggle (or set) whether the current tab's agent may [ask you questions](#questions-from-the-agent). |
-| `/settings` | `/config` | A dialog for the sampling settings (temperature, top-p, top-k, min-p, penalties, seed), the reply cap and the reasoning effort. They apply to every tab and to new ones until you quit; the log then prints the matching command-line flags. An empty field leaves a setting to the server. |
+| `/settings` | `/config` | A dialog for the endpoint, API key (masked), model, context length, step limit, reply cap, reasoning effort and sampling settings (temperature, top-p, top-k, min-p, penalties, seed). They apply to every tab and to new ones until you quit (a running agent takes them at its next step); the log then prints the matching command-line flags (the key is never printed: keep it in `$AIC_API_KEY`). An empty sampling field leaves that setting to the server. |
 
 ### Keyboard shortcuts
 
