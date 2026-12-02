@@ -180,12 +180,11 @@ class TestRunner:
             auto_approve=True,
             show_thinking=False,
             command_timeout=30,
-            # Matches the production default (80000). The prompt budget is
-            # max_prompt_len - max_tokens, and max_tokens defaults to 32000,
-            # so this leaves ~48k of real headroom -- the same relationship
-            # the old 20000/8000 pair had. Tests that exercise compression
-            # override both values explicitly.
-            max_prompt_len=80000,
+            # Matches the production default (100000). The prompt budget is
+            # max_prompt_len - max_tokens, and max_tokens defaults to 20000,
+            # so this leaves 80k for the prompt. Tests that exercise
+            # compression override both values explicitly.
+            max_prompt_len=100000,
             max_output_bytes=10240,
             debug=False,
             sink=RecordingSink(),
@@ -2750,7 +2749,7 @@ class TestRunner:
                 context = status.query_one(".context").render().plain
                 r["the context shows its parts and the last reply"] = (
                     "system" in context and "tool results" in context and "last reply:" in context
-                    and "of 64.0k" in status.query_one(".head-context").render().plain)
+                    and "of 60.0k" in status.query_one(".head-context").render().plain)
                 await pilot.click(status.query_one(".context"), offset=(3, 1))
                 r["a click on the context lists every message"] = await until(
                     pilot, lambda: type(app.screen).__name__ == "ContextScreen", 3)

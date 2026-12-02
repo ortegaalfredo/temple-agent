@@ -205,10 +205,10 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--ask` | Let the agent [ask you questions](#questions-from-the-agent) with its `ask_user` tool. A question stops the run until you answer, so it is off by default and best left off for unattended runs (the TUI toggles it with `/ask`). |
 | `--no-thinking` | Hide thinking tokens from output. |
 | `--timeout` | Command timeout in seconds (default: `120`). |
-| `--max-prompt-len` | Maximum prompt length in tokens (default: `80000`). |
-| `--max-tokens` | Maximum tokens per model reply, thinking included (default: `16000`, and at most half of `--max-prompt-len`); also reserved out of `--max-prompt-len`. Raise it if big edits get cut off. |
+| `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). |
+| `--max-tokens` | Maximum tokens per model reply, thinking included (default: `20000`, and at most half of `--max-prompt-len`); also reserved out of `--max-prompt-len`. Raise it if big edits get cut off. |
 | `--max-output-bytes` | Maximum output bytes returned from commands (default: `10240`). |
-| `--max-steps` | Maximum number of agent loop steps before stopping (default: `500`). |
+| `--max-steps` | Maximum number of agent loop steps before stopping (default: `1000`). |
 | `--debug` | Dump the full conversation history before every LLM call (see [Debugging](#debugging)). |
 | `--nogui` | Run in direct CLI mode without TUI (original behaviour). No session file is read or written unless `--session` is given. |
 | `--no-mouse` | TUI without mouse capture, leaving selection and paste to the terminal itself. |

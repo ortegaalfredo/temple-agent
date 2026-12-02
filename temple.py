@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.0.6"
+__version__ = "3.0.7"
 
 import argparse
 import asyncio
@@ -111,7 +111,7 @@ try:
 except (ImportError, ValueError):
     _DDGR_AVAILABLE = False
 
-DEFAULT_MAX_PROMPT_LEN = 80000
+DEFAULT_MAX_PROMPT_LEN = 100000
 # Browser-like User-Agent for API calls and for curl/wget run by the agent, so
 # Cloudflare-fronted endpoints do not block the requests as bot traffic.
 USER_AGENT = "Mozilla/5.0 (compatible; OpenAI-Client/1.0)"
@@ -993,7 +993,7 @@ class TempleAgent:
                  show_thinking: bool = True, command_timeout: int = 120,
                  max_prompt_len: int = DEFAULT_MAX_PROMPT_LEN, max_output_bytes: int = 10240,
                  debug: bool = False, sink: EventSink | None = None, persist_history: bool = False,
-                 max_steps: int = 500, compress_algorithm: str = "context-compressor-llm",
+                 max_steps: int = 1000, compress_algorithm: str = "context-compressor-llm",
                  compress_target: float = 0.4, fast: bool = False, reasoning_effort: str | None = None,
                  sandbox_enabled: bool = False, sandbox_write_dir: str = "",
                  sandbox_read: list[str] | None = None, sandbox_write: list[str] | None = None,
@@ -1008,7 +1008,7 @@ class TempleAgent:
         self.command_timeout = command_timeout
         self.max_prompt_len = max_prompt_len
         self.max_output_bytes = max_output_bytes
-        self.max_tokens = 16000  # completion reservation, sent as the reply cap (see _max_tokens_param)
+        self.max_tokens = 20000  # completion reservation, sent as the reply cap (see _max_tokens_param)
         self.debug = debug
         self.sink: EventSink = sink if sink is not None else ConsoleSink()
         self.persist_history = persist_history  # run() extends the history instead of resetting it
@@ -7747,15 +7747,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=int, default=120, help="Command timeout in seconds (default: 120)")
     parser.add_argument("--max-prompt-len", type=int, default=DEFAULT_MAX_PROMPT_LEN,
                         help=f"Maximum prompt length in tokens (default: {DEFAULT_MAX_PROMPT_LEN})")
-    parser.add_argument("--max-tokens", type=int, default=16000,
-                        help="Maximum tokens per model reply, thinking included (default: 16000; at most half "
+    parser.add_argument("--max-tokens", type=int, default=20000,
+                        help="Maximum tokens per model reply, thinking included (default: 20000; at most half "
                              "of --max-prompt-len); also reserved out of --max-prompt-len. Raise it if big "
                              "edits get cut off")
     parser.add_argument("--max-output-bytes", type=int, default=10240,
                         help="Maximum output bytes returned from a command (default: 10240); the command "
                              "is killed after printing 5x as much")
-    parser.add_argument("--max-steps", type=int, default=500,
-                        help="Maximum agent loop steps per request (default: 500)")
+    parser.add_argument("--max-steps", type=int, default=1000,
+                        help="Maximum agent loop steps per request (default: 1000)")
     parser.add_argument("--debug", action="store_true", help="Dump the conversation history at every step")
     parser.add_argument("--nogui", action="store_true",
                         help="Plain CLI mode without the TUI (no session file unless --session is given)")

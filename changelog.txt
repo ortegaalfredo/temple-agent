@@ -1,6 +1,25 @@
 Temple Agent changelog
 ======================
 
+3.0.7
+-----
+
+- Sandbox limits (Linux, Landlock only): --sandbox-write and --sandbox-read
+  take ':'-separated paths the agent may write or read, besides the current
+  directory (which holds the session file). Reads also keep the system files
+  programs need (/usr, /lib, /proc, basic /etc files, Python, git's config);
+  --sandbox-write gives the commands a private $TMPDIR, removed at exit.
+  --sandbox-allow-ports '443,80' lets the agent's commands open TCP
+  connections only to those ports (on any host: Landlock filters ports, not
+  hosts, and not UDP), and --sandbox-disable-network lets them open none;
+  the agent itself still reaches the endpoint. The system prompt tells the
+  model the limits. Without these options nothing changes; with them, the
+  agent refuses to start if the limits cannot be applied.
+- New defaults: 1000 steps per request (--max-steps, was 500), replies of up
+  to 20000 tokens (--max-tokens, was 16000) and a 100000-token context
+  (--max-prompt-len, was 80000), so 80000 tokens of prompt fit before the
+  context is condensed (was 64000). /settings changes them for the session.
+
 3.0.6
 -----
 
