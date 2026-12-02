@@ -127,6 +127,10 @@ _SHELL_PRELUDE = ('curl() { command curl -A "$HTTP_USER_AGENT" "$@"; }; '
                   'wget() { command wget --user-agent="$HTTP_USER_AGENT" "$@"; }; ')
 # The tool is execute_bash: /bin/sh is often dash, without [[ ]], arrays or pipefail.
 _POSIX_SHELL = "" if _IS_WINDOWS else (shutil.which("bash") or "/bin/sh")
+# --sandbox-allow-ports / --sandbox-disable-network (set by enable_sandbox): called in every command's
+# child before exec, it adds the Landlock layer that limits TCP connections to the allowed ports. Its
+# ruleset fd is close-on-exec, so a command cannot add rules to it for the next ones.
+_confine_command = None
 _SHELL_NAME = "PowerShell" if _IS_WINDOWS else os.path.basename(_POSIX_SHELL)
 # Records the shell's final directory, so a `cd` carries over to the next command.
 _CWD_TRAP = "trap 'pwd >| \"$AIC_CWD_FILE\"' EXIT; "
@@ -992,7 +996,8 @@ class TempleAgent:
                  max_steps: int = 500, compress_algorithm: str = "context-compressor-llm",
                  compress_target: float = 0.4, fast: bool = False, reasoning_effort: str | None = None,
                  sandbox_enabled: bool = False, sandbox_write_dir: str = "",
-                 session_file: str = "", instance_number: int = 1, verify_command: str = "",
+                 sandbox_read: list[str] | None = None, sandbox_write: list[str] | None = None,
+                 sandbox_ports: list[int] | None = None, session_file: str = "", instance_number: int = 1, verify_command: str = "",
                  auto_approve_reads: bool = True, ask_user: bool = False):
         self.base_url = api_base.rstrip("/")
         self.model = model
@@ -1014,6 +1019,9 @@ class TempleAgent:
         self.reasoning_effort = reasoning_effort
         self.sandbox_enabled = sandbox_enabled
         self.sandbox_write_dir = sandbox_write_dir
+        # --sandbox-read/-write paths and allowed TCP ports ([]: no network); None: the default limits
+        self.sandbox_read, self.sandbox_write, self.sandbox_ports = sandbox_read, sandbox_write, sandbox_ports
+        self.sandbox_custom = not (sandbox_read is None and sandbox_write is None and sandbox_ports is None)
         self.session_file = session_file  # "" disables persistence
         self.instance_number = instance_number
         self.verify_command = verify_command  # must exit 0 before a completion signal is accepted
@@ -1762,12 +1770,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
         """The system prompt (the shorter variant in --fast mode)."""
         if self.fast:
             return self.get_fast_system_prompt()
-        sandbox = (f"You are running inside an OS-level sandbox. You may WRITE only to {self.sandbox_write_dir}, "
-                   f"/tmp and /dev; reads and execution are allowed anywhere, and network access is preserved. "
-                   f"Write files within these directories or they may fail."
-                   if self.sandbox_enabled else
-                   f"You are running inside an OS-level sandbox (currently disabled). When the sandbox is active, "
-                   f"writes are restricted to {self.sandbox_write_dir}, /tmp and /dev.")
+        sandbox = self._sandbox_note()
         return f"""You are an expert planning and execution assistant. Fulfill the user's request by breaking it into manageable steps and executing them with your tools: execute_bash runs shell commands; read_file, edit_file and write_file view and change files (prefer them over cat/sed/heredocs for reading and editing files); todo keeps your task list; task_complete ends the task.
 
 **Workflow:**
@@ -1805,6 +1808,7 @@ Think carefully; response quality is the highest priority.{self._project_instruc
 
     def get_fast_system_prompt(self) -> str:
         """A smaller, faster system prompt for --fast mode."""
+        sandbox = f"\n- {self._sandbox_note()}" if self.sandbox_enabled and self.sandbox_custom else ""
         return f"""You are an expert bash assistant. Complete the user's task with your tools, acting on each result: execute_bash for commands; read_file, edit_file and write_file for files; todo for your task list.
 
 Workflow:
@@ -1817,7 +1821,7 @@ Rules:
 - Create a working directory named after the task (e.g. `work/<short-task-slug>/`) and keep temporary files there, not in the project root.
 - Commands run in {_SHELL_NAME}; the working directory carries over between calls (a `cd` persists).
 - Output is capped at {self.max_output_bytes} bytes; longer output keeps its start and end, names a file holding the full output, and ends with the sentinel `{self.OUTPUT_TRUNCATION_SENTINEL}`. If you see it, you are missing data — do not assume success or failure; grep the saved file.
-- Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.
+- Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}
 - Only report conclusions from real tool output; never fabricate results.
 {self._web_note()}
 - Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self._project_instructions()}"""
@@ -1853,9 +1857,36 @@ Rules:
                 return f"\n\n**Project instructions ({name} in the working directory; follow them):**\n{text}"
         return ""
 
-    @staticmethod
-    def _web_note() -> str:
-        python = f'"{sys.executable}"' if " " in sys.executable else sys.executable  # this agent's, which has ddgr
+    def _sandbox_note(self) -> str:
+        """The sandbox's limits (--sandbox-read/-write/-allow-ports/-disable-network), for the system prompt."""
+        write = ", ".join(self.sandbox_write if self.sandbox_write is not None
+                          else [self.sandbox_write_dir, "/tmp"]) + " and /dev"
+        if not self.sandbox_enabled:
+            return (f"You are running inside an OS-level sandbox (currently disabled). When the sandbox is active, "
+                    f"writes are restricted to {write}.")
+        if not self.sandbox_custom:
+            return (f"You are running inside an OS-level sandbox. You may WRITE only to {write}; reads and "
+                    f"execution are allowed anywhere, and network access is preserved. Write files within these "
+                    f"directories or they may fail.")
+        ports = self.sandbox_ports
+        reads = ("READ anywhere" if self.sandbox_read is None else
+                 f"READ only {', '.join(self.sandbox_read)} and the paths you may write, plus the system files "
+                 f"programs need (/usr, /lib, /bin, /proc, /sys, /dev, basic /etc files, Python)")
+        net = ("unrestricted network access" if ports is None else
+               "NO network access: every TCP connection fails (no downloads, package installs, git fetch/push "
+               "or web search)" if not ports else
+               f"network access only to TCP port{'s' * (len(ports) > 1)} {', '.join(map(str, ports))} (on any "
+               f"host); connections to other ports fail")
+        tmp = " (temporary files: $TMPDIR, removed at exit)" if self.sandbox_write is not None else ""
+        return (f"You are running inside an OS-level sandbox with these limits: you may WRITE only to {write}{tmp}; "
+                f"you may {reads}; you may execute programs anywhere; you have {net}. Anything outside these "
+                f"limits fails with 'Permission denied': work within them, and tell the user if the task needs more.")
+
+    def _web_note(self) -> str:
+        if self.sandbox_enabled and self.sandbox_ports is not None and 443 not in self.sandbox_ports:
+            return ("- No web search or downloads: the sandbox blocks "
+                    + ("all network connections." if not self.sandbox_ports else "HTTPS (TCP port 443)."))
+        python =f'"{sys.executable}"' if " " in sys.executable else sys.executable  # this agent's, which has ddgr
         return (f"- Web search (DuckDuckGo), printing JSON results (title, url, abstract) to stdout: `{python} -m ddgr "
                 "--json -n 10 'QUERY'` (replace QUERY; up to -n 25; -t d|w|m|y keeps the last day/week/month/year, "
                 "-w SITE one site). Use wget/curl and the w3m browser to fetch page contents.\n"
@@ -1947,6 +1978,8 @@ Rules:
                 os.chdir(cwd)
                 with contextlib.suppress(OSError):
                     fcntl.ioctl(0, termios.TIOCSWINSZ, winsize)
+                if _confine_command:
+                    _confine_command()
                 os.execve(_POSIX_SHELL, argv, env)
             except BaseException as exc:
                 with contextlib.suppress(Exception):
@@ -2952,9 +2985,9 @@ Rules:
             with open(log, "wb") as out:
                 proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=subprocess.STDOUT, start_new_session=not _IS_WINDOWS,
-                                        env={**os.environ, **_COMMAND_ENV, "PWD": cwd},
+                                        env={**os.environ, **_COMMAND_ENV, "PWD": cwd}, preexec_fn=_confine_command,
                                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             return done(f"ERROR: the background job could not start: {exc}", 1)
         self.jobs[n] = (proc, log, command)
         self.job_history[n] = (proc, log, command, time.time())
@@ -4456,6 +4489,8 @@ if _TEXTUAL_AVAILABLE:
                 try:
                     with contextlib.suppress(OSError):
                         fcntl.ioctl(0, termios.TIOCSWINSZ, winsize)
+                    if _confine_command:  # the network limits cover this shell too
+                        _confine_command()
                     for candidate in (shell, "/bin/sh"):
                         with contextlib.suppress(OSError):
                             os.execve(candidate, [candidate], env)
@@ -7469,24 +7504,92 @@ if _TEXTUAL_AVAILABLE:
 
 # --- Startup ----------------------------------------------------------------------
 
-def enable_sandbox() -> tuple[bool, str]:
-    """Apply a Landlock sandbox (Linux, py-landlock): writes only to the cwd,
-    /tmp and /dev (PTYs need /dev and /dev/pts); reads, execution and network
-    stay allowed. Best effort on older kernels. Returns (enabled, message)."""
+def _system_read_paths() -> list[str]:
+    """What stays readable under --sandbox-read so programs still run: binaries and libraries,
+    this agent's Python, name resolution, TLS certificates, users, time zones and git's config
+    (git refuses to run when a config file exists but cannot be read)."""
+    home = os.path.expanduser("~")
+    etc = ("ld.so.cache", "ld.so.conf", "ld.so.conf.d", "nsswitch.conf", "host.conf", "resolv.conf", "hosts",
+           "gai.conf", "services", "protocols", "passwd", "group", "localtime", "ssl", "ca-certificates", "pki",
+           "crypto-policies", "mime.types", "gitconfig")
+    return ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sys", "/dev",
+            *(os.path.join("/etc", name) for name in etc), sys.prefix, sys.base_prefix, sys.exec_prefix,
+            sys.base_exec_prefix, *sys.path[1:], os.path.abspath(__file__),  # sys.path[0]: the script's folder
+            os.path.join(home, ".gitconfig"),
+            os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "git")]
+
+
+def enable_sandbox(read: list[str] | None = None, write: list[str] | None = None,
+                   ports: list[int] | None = None) -> tuple[bool, str]:
+    """Apply a Landlock sandbox (Linux, py-landlock): writes only to *write* (default: the cwd
+    and /tmp) and /dev (PTYs need /dev and /dev/pts); reads anywhere, or only from *read*, the
+    write paths and _system_read_paths(); execution anywhere. *ports* (a list, maybe empty)
+    limits the TCP connections of the agent's commands, not of this process, which must reach
+    the endpoint (Landlock filters ports, not hosts): see _confine_command. Best effort on older
+    kernels, except that *ports* needs Linux 6.7. Returns (enabled, message)."""
+    global _confine_command
     if sys.platform != "linux":
         return False, "[SANDBOX] Not running on Linux; no OS-level sandbox applied"
     try:
-        from py_landlock import AccessFs, Landlock
+        from py_landlock import AccessFs, AccessNet, Landlock
+        from py_landlock.landlock_sys import NetPortAttr, RulesetAttr, add_rule, create_ruleset, restrict_self
     except ImportError:
         return False, "[SANDBOX] py-landlock not installed; running unsandboxed"
+    custom = not (read is None and write is None and ports is None)
+    write = [os.getcwd(), "/tmp"] if write is None else write
+    file_rights = AccessFs.EXECUTE | AccessFs.READ_FILE | AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.IOCTL_DEV
     try:
-        ll = (Landlock(strict=False).allow_read("/").allow_execute("/")
-              .allow_write(os.getcwd(), "/tmp", "/dev", "/dev/pts").allow_all_network().allow_all_scope())
+        ll = Landlock(strict=False).allow_execute("/").allow_all_network().allow_all_scope()
+
+        def allow(paths: list[str], access) -> None:  # a file takes only the rights that apply to files
+            for path in paths:
+                if os.path.exists(path):
+                    ll.add_path_rule(path, access=access if os.path.isdir(path) else access & file_rights)
+        allow(["/"] if read is None else [*read, *write, *_system_read_paths()], AccessFs.READ_FILE | AccessFs.READ_DIR)
+        allow([*write, "/dev", "/dev/pts"], AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.MAKE_REG
+              | AccessFs.MAKE_DIR | AccessFs.MAKE_SYM | AccessFs.REMOVE_FILE | AccessFs.REMOVE_DIR)
         ll.add_path_rule("/dev", "/dev/pts", "/dev/tty", access=AccessFs.IOCTL_DEV)
+        if ports is not None and ll.abi_version < 4:
+            return False, "[SANDBOX] Landlock on this kernel cannot restrict the network (it needs Linux 6.7)"
         ll.apply()
-        return True, "[SANDBOX] OS-level Landlock sandbox enabled (writes restricted to current directory, /tmp and /dev)"
+        if ports is not None:  # connections only: binding a port (running a server) stays allowed
+            fd = create_ruleset(RulesetAttr(0, AccessNet.CONNECT_TCP, 0))
+            for port in ports:
+                add_rule(fd, NetPortAttr(AccessNet.CONNECT_TCP, port))
+            _confine_command = lambda: restrict_self(fd, None)  # noqa: E731
     except Exception as exc:
         return False, f"[SANDBOX] Failed to enable Landlock sandbox: {exc}"
+    if not custom:
+        return True, "[SANDBOX] OS-level Landlock sandbox enabled (writes restricted to current directory, /tmp and /dev)"
+    net = ("commands cannot open TCP connections" if ports == [] else "network unrestricted" if ports is None
+           else f"commands connect only to TCP port{'s' * (len(ports) > 1)} {', '.join(map(str, ports))}")
+    reads = "anywhere" if read is None else f"from {', '.join(read)}, the write paths and system files"
+    return True, f"[SANDBOX] OS-level Landlock sandbox enabled: writes to {', '.join(write)} and /dev; reads {reads}; {net}"
+
+
+def _sandbox_paths(parser, option: str, spec: str | None) -> list[str] | None:
+    """--sandbox-read/--sandbox-write: ':'-separated existing paths, made absolute, after the current
+    directory (which holds the session file)."""
+    if spec is None:
+        return None
+    paths = list(dict.fromkeys([os.getcwd(), *(os.path.abspath(os.path.expanduser(p.strip()))
+                                               for p in spec.split(":") if p.strip())]))
+    for path in paths:
+        if not os.path.exists(path):
+            parser.error(f"{option}: {path} does not exist")
+    return paths
+
+
+def _sandbox_ports(parser, spec: str | None) -> list[int] | None:
+    """--sandbox-allow-ports: ','-separated TCP port numbers."""
+    if spec is None:
+        return None
+    items = [item.strip() for item in spec.split(",") if item.strip()]
+    for item in items:
+        if not item.isdigit() or not 0 < int(item) < 65536:
+            parser.error(f"--sandbox-allow-ports takes TCP port numbers such as 443,80 (Landlock filters "
+                         f"connections by port, not by host): {item!r}")
+    return sorted({int(item) for item in items})
 
 
 def _enable_windows_console_vt() -> None:
@@ -7555,7 +7658,9 @@ def agent_from_args(args, sink: EventSink, **settings) -> TempleAgent:
         max_output_bytes=args.max_output_bytes, debug=args.debug, sink=sink, max_steps=args.max_steps,
         compress_algorithm="truncate" if args.fast else args.compress_alg, compress_target=args.compress_target,
         fast=args.fast, reasoning_effort=args.reasoning_effort, sandbox_enabled=args.sandbox_enabled,
-        sandbox_write_dir=args.sandbox_write_dir, verify_command=args.verify,
+        sandbox_write_dir=args.sandbox_write_dir, sandbox_read=getattr(args, "sandbox_read", None),
+        sandbox_write=getattr(args, "sandbox_write", None), sandbox_ports=getattr(args, "sandbox_ports", None),
+        verify_command=args.verify,
         auto_approve_reads=not args.confirm_reads, ask_user=getattr(args, "ask", False), **settings)
     agent.max_tokens = getattr(args, "max_tokens", None) or agent.max_tokens
     agent.sampling.update({k: getattr(args, k) for k in _SAMPLING if hasattr(args, k)})
@@ -7665,6 +7770,22 @@ def build_parser() -> argparse.ArgumentParser:
                              "(headings, emphasis, lists, code blocks, tables)")
     parser.add_argument("--disable-sandbox", action="store_true",
                         help="Disable the OS-level Landlock sandbox (Linux only)")
+    parser.add_argument("--sandbox-read", metavar="PATHS", default=None,
+                        help="Landlock: ':'-separated paths the agent may read (e.g. '/tmp:/etc'), besides the "
+                             "current directory, the write paths and the system files programs need (/usr, /lib, "
+                             "/proc, Python, ...) (default: read anywhere)")
+    parser.add_argument("--sandbox-write", metavar="PATHS", default=None,
+                        help="Landlock: ':'-separated paths the agent may write (e.g. '..:./dir1:/usr/src'), "
+                             "besides the current directory, /dev and a private $TMPDIR removed at exit "
+                             "(default: the current directory and /tmp)")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument("--sandbox-allow-ports", metavar="PORTS", default=None,
+                         help="Landlock: ','-separated TCP ports the agent's commands may connect to, on any host "
+                              "(e.g. '443,80,21'); Landlock filters ports, not hosts, and not UDP (DNS). The agent "
+                              "itself still reaches the endpoint (default: all network)")
+    network.add_argument("--sandbox-disable-network", action="store_true",
+                         help="Landlock: the agent's commands cannot open TCP connections; the agent itself still "
+                              "reaches the endpoint")
     parser.add_argument("--compress-alg", default="context-compressor-llm",
                         help="Context compression: 'context-compressor-llm' (default; LLM anchored summaries, "
                              "falls back to truncate when no summary can be made) or 'truncate' (condense tool outputs, "
@@ -7710,6 +7831,13 @@ def main():
     _check_openai_version()
     parser = build_parser()
     args = parser.parse_args()
+    args.sandbox_read = _sandbox_paths(parser, "--sandbox-read", args.sandbox_read)
+    args.sandbox_write = _sandbox_paths(parser, "--sandbox-write", args.sandbox_write)
+    args.sandbox_ports = [] if args.sandbox_disable_network else _sandbox_ports(parser, args.sandbox_allow_ports)
+    sandbox_custom = not (args.sandbox_read is None and args.sandbox_write is None and args.sandbox_ports is None)
+    if sandbox_custom and args.disable_sandbox:
+        parser.error("--sandbox-read, --sandbox-write, --sandbox-allow-ports and --sandbox-disable-network "
+                     "cannot be used with --disable-sandbox")
     # Keep the key out of the environment the agent's commands inherit (and the model could print).
     env_key = os.environ.pop("AIC_API_KEY", None)
     openai_key = os.environ.pop("OPENAI_API_KEY", None)
@@ -7765,12 +7893,20 @@ def main():
     if args.disable_sandbox:
         args.sandbox_enabled, args.sandbox_msg = False, "[SANDBOX] Sandbox disabled via --disable-sandbox"
     else:
-        args.sandbox_enabled, args.sandbox_msg = enable_sandbox()
+        if args.sandbox_write is not None:  # temp files (saved outputs, job logs, the commands') need no /tmp
+            tmp = tempfile.mkdtemp(prefix="aic-tmp-")
+            atexit.register(shutil.rmtree, tmp, True)
+            os.environ["TMPDIR"] = tempfile.tempdir = tmp
+            args.sandbox_write.append(tmp)
+        args.sandbox_enabled, args.sandbox_msg = enable_sandbox(args.sandbox_read, args.sandbox_write,
+                                                                args.sandbox_ports)
+        if sandbox_custom and not args.sandbox_enabled:
+            sys.exit(f"{args.sandbox_msg}\nRefusing to run without the requested --sandbox-* limits.")
     session_dir = os.path.dirname(args.session_file)
     if args.sandbox_enabled and args.session_file and not _can_write_in(session_dir):
+        writable = ", ".join(args.sandbox_write if args.sandbox_write is not None else [os.getcwd(), "/tmp"])
         args.session_msg = (f"[SESSION] WARNING: the sandbox blocks writes to {session_dir}, so the session "
-                            f"will not be saved: use a --session path under {os.getcwd()} or /tmp, or "
-                            f"--disable-sandbox")
+                            f"will not be saved: use a --session path under {writable}, or --disable-sandbox")
 
     if args.nogui:
         sink = JsonSink() if args.json else ConsoleSink()

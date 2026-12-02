@@ -218,6 +218,10 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--session` | Session file mirroring the conversation history (default: `./.aicsession`). |
 | `--no-session` | Disable session persistence (nothing is written or loaded). |
 | `--disable-sandbox` | Disable the OS-level Landlock sandbox (Linux only). |
+| `--sandbox-read PATHS` | `:`-separated paths the agent may read, besides the current directory, the write paths and the system files programs need (default: read anywhere). See [Custom limits](#custom-limits). |
+| `--sandbox-write PATHS` | `:`-separated paths the agent may write, besides the current directory, `/dev` and a private `$TMPDIR` (default: the current directory and `/tmp`). |
+| `--sandbox-allow-ports PORTS` | `,`-separated TCP ports the agent's commands may connect to, on any host (e.g. `443,80`; default: all network). |
+| `--sandbox-disable-network` | The agent's commands cannot open TCP connections (the agent still reaches the endpoint). |
 | `--compress-alg` | Context-compression algorithm (`context-compressor-llm` or `truncate`). |
 | `--compress-target` | Fraction of the prompt budget retained as headroom (default: `0.4`). |
 | `--fast` | Fast mode: force `truncate` compression and a smaller system prompt, for slow inference systems. |
@@ -850,6 +854,38 @@ red when unsandboxed).
 
 The sandbox is applied **before** the agent thread starts, so the Landlock
 domain covers the whole process — including every command the agent runs.
+
+### Custom limits
+
+Four options narrow the sandbox; without them it behaves as above. They need
+Linux and Landlock (network limits need Linux 6.7 or later); if the limits
+cannot be applied, the agent refuses to start. The system prompt tells the
+model which limits apply.
+
+```bash
+temple-agent --sandbox-write "..:./dir1:/usr/src" --sandbox-read "/tmp:/etc" \
+             --sandbox-allow-ports "443,80,21"
+temple-agent --sandbox-disable-network
+```
+
+- **`--sandbox-write PATHS`** (`:`-separated, relative to the current
+  directory, each must exist) replaces the writable paths. The current
+  directory (it holds `.aicsession`) and `/dev` stay writable. `$TMPDIR` is
+  set to a new private directory, removed at exit, so temporary files work
+  even without `/tmp`.
+- **`--sandbox-read PATHS`** limits reads to these paths, the current
+  directory, the write paths and what programs need to run: `/usr`, `/bin`,
+  `/sbin`, `/lib*`, `/proc`, `/sys`, `/dev`, basic `/etc` files (dynamic
+  linker, name resolution, TLS certificates, users, time zone), the agent's
+  own Python, and git's config files (git refuses to start if it cannot read
+  them). Execution stays allowed anywhere.
+- **`--sandbox-allow-ports PORTS`** (`,`-separated) lets the agent's
+  commands open TCP connections only to these ports. **`--sandbox-disable-network`**
+  lets them open none. Landlock filters by port, not by host: `443` allows
+  HTTPS to any server. UDP (DNS included) is not covered, and binding a port
+  (running a server) stays allowed. These limits apply to the commands the
+  agent runs (including background jobs and the Shell pane), not to the agent
+  process, so it keeps talking to the LLM endpoint whatever its port.
 
 ### Enabling / disabling
 
