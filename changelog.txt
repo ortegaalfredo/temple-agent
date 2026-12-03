@@ -1,6 +1,15 @@
 Temple Agent changelog
 ======================
 
+3.0.8
+-----
+
+- /help (F1) shows the sandbox's actual limits: the paths it may write and
+  read, and the TCP ports the agent's commands may connect to (or none).
+- The keys help's Settings line names every option /settings changes:
+  --api-base, --api-key, --model, --max-prompt-len, --max-steps,
+  --max-tokens, --reasoning-effort, --temperature, --top-p...
+
 3.0.7
 -----
 

@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.0.7"
+__version__ = "3.0.8"
 
 import argparse
 import asyncio
@@ -5720,7 +5720,8 @@ if _TEXTUAL_AVAILABLE:
         ("Settings", "/settings (/config) sets the endpoint, API key, model, context length, step limit, reply cap, "
                      "reasoning effort, temperature, top-p, top-k, min-p, penalties and seed of every tab until you "
                      "quit (an empty sampling field: the server's default) · the command line sets them with "
-                     "--api-base, --model, --max-prompt-len, --max-steps, --temperature... at startup"),
+                     "--api-base, --api-key, --model, --max-prompt-len, --max-steps, --max-tokens, "
+                     "--reasoning-effort, --temperature, --top-p... at startup"),
         ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /settings  /clear (/new)  /session  /reload  /copy  /todo  /stop  /pause (/resume, /unpause)  "
                      "/quit (/exit)  "
                      "·  /loop [file] runs a ralph loop over a prompt file (default PROMPT.md)  "
@@ -5830,9 +5831,22 @@ if _TEXTUAL_AVAILABLE:
                              f"{on(not agent.auto_approve_reads)} · questions {on(agent.ask_user)} · timeout "
                              f"{agent.command_timeout}s · {agent.max_output_bytes} output bytes · "
                              f"{agent.max_steps} steps"),
-                ("Sandbox", "Landlock on" if self.args.sandbox_enabled else "off"),
+                ("Sandbox", self._sandbox()),
                 ("Session", self.tab.session_file or "not saved"),
             ]
+
+        def _sandbox(self) -> str:
+            """The Landlock limits (--sandbox-read/-write/-allow-ports/-disable-network)."""
+            a = self.args
+            if not a.sandbox_enabled:
+                return "off"
+            write, read, ports = (getattr(a, f"sandbox_{k}", None) for k in ("write", "read", "ports"))
+            return (f"Landlock on · writes {', '.join(write if write is not None else [a.sandbox_write_dir, '/tmp'])}"
+                    f" and /dev · reads " + ("anywhere" if read is None else
+                                              f"{', '.join(read)}, the write paths and system files")
+                    + " · commands' network: " + ("all" if ports is None else "no TCP connections" if not ports
+                                                  else f"TCP port{'s' * (len(ports) > 1)} "
+                                                       f"{', '.join(map(str, ports))} only"))
 
         def compose(self) -> ComposeResult:
             with VerticalScroll(id="help"):
