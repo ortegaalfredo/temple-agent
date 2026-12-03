@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.0.8"
+__version__ = "3.0.9"
 
 import argparse
 import asyncio
@@ -205,6 +205,17 @@ def _sampling_value(kind: type, raw: str) -> int | float | None:
     return None if raw.lower() in ("", "default", "none") else kind(raw)
 
 
+def _seconds(raw: str) -> float:
+    """--time-limit: a number of seconds, 0 for none (not negative, inf or nan)."""
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if not 0 <= value < float("inf"):  # (nan fails the comparison too)
+        raise argparse.ArgumentTypeError(f"a number of seconds, 0 for no limit: {raw!r}")
+    return value
+
+
 def _setting_text(value: Any) -> str:
     """A setting as typed back: 0.95, 20, "" for none."""
     return "" if value is None else f"{value:g}" if isinstance(value, float) else str(value)
@@ -287,6 +298,27 @@ def _has_marker(text: str, marker: str) -> bool:
     return bool(re.search(rf"(?m)^[^\w\n]*{tag}[^\w\n]*$", text) or re.search(rf"(?<!\w){tag}\W*\Z", text))
 
 
+def _strip_markers(text: str, markers) -> str:
+    """*text* without the completion markers that end it or stand on their own lines (see _has_marker)."""
+    for marker in markers:
+        tag = rf"(?:<promise>\s*)?{re.escape(marker)}(?:\s*</promise>)?"
+        text = re.sub(rf"(?m)^[^\w\n]*{tag}[^\w\n]*$", "", text)
+        text = re.sub(rf"(?<!\w){tag}\W*\Z", "", text)
+    return text.strip()
+
+
+def _unfence(text: str) -> str:
+    """*text* without a code fence around all of it (```json ... ```)."""
+    match = re.fullmatch(r"\s*```[\w-]*[ \t]*\n(.*?)\n?```\s*", text, re.S)
+    return match.group(1).strip() if match else text.strip()
+
+
+def _minutes(seconds: float | None) -> str:
+    """A duration for the model, in whole minutes (seconds under 2 minutes)."""
+    seconds = max(0.0, float(seconds or 0))
+    return f"{int(seconds)} seconds" if seconds < 120 else f"{round(seconds / 60)} minutes"
+
+
 # Commands that only read, run without asking (unless --confirm-reads); extend
 # the list with $AIC_READ_ONLY_COMMANDS. Options that write or run something are denied.
 _READ_ONLY_COMMANDS = frozenset(
@@ -342,7 +374,13 @@ def _is_read_only(command: str) -> bool:
     return bool(tokens)
 
 # Process exit status per run()/run_loop() outcome (--nogui).
-_EXIT_CODES = {"complete": 0, "loop_complete": 0, "error": 1, "max_steps": 2, "max_iterations": 2, "stopped": 130}
+_EXIT_CODES = {"complete": 0, "loop_complete": 0, "error": 1, "max_steps": 2, "time_limit": 2, "max_iterations": 2,
+               "stopped": 130}
+# What runs without approval, for the model when nobody can approve (see _approval_note)
+_READ_ONLY_HINT = ("Read-only means reading, listing and searching files (cat, head, tail, grep, rg, find, ls, wc, "
+                   "diff, jq, git log/show/diff/grep, and pipelines of them) with no $(...) or backticks, no "
+                   "redirection to a file other than /dev/null and no background job. sed is not among them: "
+                   "read part of a file (a long output's saved file too) with read_file, head, tail or grep.")
 
 
 def _diff_stat(diff: list[str]) -> tuple[int, int]:
@@ -769,7 +807,8 @@ class EventSink:
     finished reply's whole text: text, label for internal calls), CMD_EXEC,
     CMD_OUTPUT, CMD_COMPLETE, APPROVAL_REQUEST, STATUS_UPDATE, TOKEN_USAGE,
     TASK_TITLE, TODO (the task list: items), CHANGES (a file the agent changed:
-    path, count), QUESTION (the model asks the user: text), SYSTEM and SHUTDOWN.
+    path, count), QUESTION (the model asks the user: text), RESULT (the request's
+    result: text, source, complete), SYSTEM and SHUTDOWN.
     """
 
     def emit(self, kind: str, payload: dict):
@@ -998,7 +1037,8 @@ class TempleAgent:
                  sandbox_enabled: bool = False, sandbox_write_dir: str = "",
                  sandbox_read: list[str] | None = None, sandbox_write: list[str] | None = None,
                  sandbox_ports: list[int] | None = None, session_file: str = "", instance_number: int = 1, verify_command: str = "",
-                 auto_approve_reads: bool = True, ask_user: bool = False):
+                 auto_approve_reads: bool = True, ask_user: bool = False, time_limit: float = 0,
+                 result_format: str = "", no_approver: bool = False):
         self.base_url = api_base.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -1026,6 +1066,12 @@ class TempleAgent:
         self.instance_number = instance_number
         self.verify_command = verify_command  # must exit 0 before a completion signal is accepted
         self.ask_user = ask_user  # offer the ask_user tool (it waits for the user: not for unattended runs)
+        # seconds per request, 0: none (near the end the model is told to finish)
+        self.time_limit = time_limit if time_limit and 0 < time_limit < float("inf") else 0
+        self.result_format = result_format  # "", "text" or "json": the task_complete summary is the run's result
+        self.no_approver = no_approver  # nobody can approve: only what runs without approval runs
+        self.final_summary = ""  # the last request's result: its task_complete summary or its final answer
+        self._json_rejections = 0  # task_complete summaries refused as not JSON in this request
         self.loop_iteration = 0  # > 0 while run_loop() drives the runs
         self.start_cwd = _safe_cwd() or os.path.expanduser("~")
         self.cwd = self.start_cwd  # where the next command starts: follows the last command's `cd`
@@ -1110,8 +1156,12 @@ class TempleAgent:
         ]
         finish = ("Finish the task, once everything is done and verified. Call it on its own, never alongside "
                   "other tool calls.")
-        summary = {"type": "string", "description": "A short report for the user: what was done and how it "
-                                                    "was verified"}
+        summary = {"type": "string", "description": {
+            "text": "The complete result the task asks for, in full and in the form it asks for: it is the output "
+                    "of this run, read by someone who sees nothing else",
+            "json": "The result the task asks for as one JSON value (an object or an array) and nothing else: no "
+                    "prose and no code fence. It is the output of this run, parsed as JSON",
+        }.get(self.result_format, "A short report for the user: what was done and how it was verified")}
         self.tool_schemas.append(tool("task_complete", finish, ["summary"], summary=summary))
         self.loop_tool_schemas = self.tool_schemas[:-1] + [tool(  # --loop: is the whole objective done?
             "task_complete", finish, ["summary", "objective_complete"], summary=summary,
@@ -1776,7 +1826,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
 **Workflow:**
 1. Analyze the request; if complex, break it into steps and track them with the todo tool: keep exactly one item in_progress and mark items done as you finish them. The list is shown back to you after the context is compacted.
 2. Execute a step with your tools, then evaluate the results. Independent calls (reading several files, searching several places) can go in one turn: they run in order and their results come back together. A call that needs an earlier result (running the tests after an edit) waits for the next turn.
-3. If a step fails, adjust your approach and explain. When all steps are done and the goal is met, call task_complete with a short summary for the user.
+3. If a step fails, adjust your approach and explain. When all steps are done and the goal is met, call task_complete with {self._summary_words()}.
 4. Call task_complete only once you are certain every necessary action is complete and verified, and on its own, never alongside other tool calls.{self._verify_note()}
 
 **Working Directory:**
@@ -1787,7 +1837,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
 - The working directory carries over between execute_bash calls: a `cd` persists, but shell variables, `export`s and functions do not. Relative paths in the file tools resolve against it too.
 - Output is capped at {self.max_output_bytes} bytes. Longer output keeps its start and its end: the middle is cut, the cut marker names a file holding the full output, and the literal sentinel `{self.OUTPUT_TRUNCATION_SENTINEL}` is appended. If you see it, you are missing data — do NOT assume success or failure: grep or `sed -n 'start,end p'` the saved file instead of re-running the command. Prefer targeted commands (grep, wc, stat) over dumping large outputs.
 - Commands are killed after {self.command_timeout}s. For servers, watchers and long builds, call execute_bash with background=true: it returns at once with a log file to read, and you are told when the job exits. Otherwise split the work into smaller steps or set your own `timeout`.
-- {sandbox}
+- {sandbox}{self._approval_note()}{self._limit_note()}
 
 **Command Results:**
 - Never echo command execution metadata (e.g. "[EXECUTING]", "exit code X") into your response content; the tool system supplies that.
@@ -1815,16 +1865,42 @@ Workflow:
 - Break complex tasks into steps and track them with the todo tool.
 - Independent calls (reading several files) can go in one turn; a call that needs an earlier result waits for the next.
 - If a step fails, fix it and retry.
-- When the task is fully done and verified, call task_complete (on its own) with a short summary.{self._verify_note()}
+- When the task is fully done and verified, call task_complete (on its own) with {self._summary_words(short=True)}.{self._verify_note()}
 
 Rules:
 - Create a working directory named after the task (e.g. `work/<short-task-slug>/`) and keep temporary files there, not in the project root.
 - Commands run in {_SHELL_NAME}; the working directory carries over between calls (a `cd` persists).
 - Output is capped at {self.max_output_bytes} bytes; longer output keeps its start and end, names a file holding the full output, and ends with the sentinel `{self.OUTPUT_TRUNCATION_SENTINEL}`. If you see it, you are missing data — do not assume success or failure; grep the saved file.
-- Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}
+- Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}{self._approval_note()}{self._limit_note()}
 - Only report conclusions from real tool output; never fabricate results.
 {self._web_note()}
 - Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self._project_instructions()}"""
+
+    def _summary_words(self, short: bool = False) -> str:
+        """What the task_complete summary holds (--result-format), for the system prompt."""
+        return {"text": "the complete result the task asks for as its summary: it is this run's output, so put "
+                        "everything the task asks you to report there, in full",
+                "json": "the result as one JSON value (an object or an array, nothing else) as its summary: it is "
+                        "this run's output, parsed as JSON",
+                }.get(self.result_format, "a short summary" if short else "a short summary for the user")
+
+    def _approval_note(self) -> str:
+        """When nobody can approve tool calls (an unattended run without --auto-approve): what still runs."""
+        if self.auto_approve or not self.no_approver:
+            return ""
+        if not self.auto_approve_reads:
+            return ("\n- Nobody can approve tool calls in this session: commands and file tools are refused. Work "
+                    "from what the task gives you.")
+        return ("\n- Nobody can approve commands in this session: only read_file and read-only commands run. "
+                f"{_READ_ONLY_HINT} Anything else (writing files, running scripts, builds or tests, installing) is "
+                f"refused: plan your work with what runs.")
+
+    def _limit_note(self) -> str:
+        """The request's limits, for the system prompt."""
+        if not self.time_limit:
+            return ""
+        return (f"\n- This request has a time limit of {_minutes(self.time_limit)}: when it is near you are told to "
+                f"finish, and at the limit you must answer without tools. Spend the time on what matters most.")
 
     def _verify_note(self) -> str:
         if not self.verify_command:
@@ -2216,9 +2292,14 @@ Rules:
         A blank answer, EOF or Ctrl+C never approves."""
         if self.auto_approve:
             return True, None
+        if self.no_approver:
+            return False, None
         try:
             answer = (self.sink.confirm(command) or "").strip()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
+            self.no_approver = True  # the input is closed: nobody will ever answer
+            return False, None
+        except KeyboardInterrupt:
             return False, None
         if answer.lower() in ("y", "yes"):
             return True, None
@@ -2345,10 +2426,11 @@ Rules:
         approved, suggestion = ((True, None) if name == "read_file" and self.auto_approve_reads
                                 else self.get_user_confirmation(summary + ("\n\n" + preview if preview else "")))
         if not approved:
-            self._log("[INFO] Not approved by user.")
+            self._log("[INFO] Not approved" + (" (nobody can approve in this session)." if self.no_approver
+                                               else " by user."))
             if suggestion:
                 suggestions.append(suggestion)
-            return f"{name} skipped by user."
+            return self._refusal(name) if self.no_approver else f"{name} skipped by user."
         try:
             result, code = action(), 0
         except Exception as exc:
@@ -2444,7 +2526,8 @@ Rules:
     def call_llm_api(self, messages: list[dict[str, Any]], use_tools: bool = True,
                      stream_display: bool = True, stream_label: str | None = None,
                      enable_thinking: bool = True, show_thinking: bool | None = None,
-                     reasoning_effort: str | None = None, max_tokens: int | None = None) -> dict[str, Any]:
+                     reasoning_effort: str | None = None, max_tokens: int | None = None,
+                     tool_choice: str = "auto") -> dict[str, Any]:
         """Call the chat-completions API with streaming and return the assembled
         response.
 
@@ -2452,7 +2535,8 @@ Rules:
         internal calls pass False and either stream to the console pane
         (CONSOLE_STREAM, tagged once with ``stream_label``) or, without a label,
         stay silent. ``enable_thinking`` toggles the model's reasoning mode;
-        ``show_thinking`` overrides the instance flag for this call. Transient
+        ``show_thinking`` overrides the instance flag for this call; ``tool_choice``
+        "none" sends the tools but forbids calling them. Transient
         errors are retried with backoff; a stop request returns immediately.
         """
         if show_thinking is None:
@@ -2491,7 +2575,7 @@ Rules:
             params["extra_body"] = extra
         if use_tools:
             params["tools"] = self._tools()
-            params["tool_choice"] = "auto"
+            params["tool_choice"] = tool_choice
         self._emit_token_usage(self._estimate_input_tokens(messages), 0, estimate=True)
 
         max_attempts, attempt, extras_dropped = 5, 0, False
@@ -3072,12 +3156,13 @@ Rules:
                 result = ("Not accepted: call task_complete on its own, after you have seen the results of "
                           "your other tool calls.")
             elif name == "task_complete":
-                result = (self._verify() if self.verify_command else None) or "Task completion accepted."
-                if not result.startswith("[VERIFY FAILED]"):
+                summary, problem = self._result_of(args)
+                result = problem or (self._verify() if self.verify_command else None) or "Task completion accepted."
+                if not problem and not result.startswith("[VERIFY FAILED]"):
                     finish = args
-                    summary = str(args.get("summary") or "").strip()
                     if summary:  # (markdown: the TUI renders it as it does replies)
                         self.sink.emit("LOG", {"text": summary, "style": "cyan", "markdown": True})
+                    self._set_result(summary, "task_complete")
             elif command:
                 result = self._run_command(tcid, name, command, args, suggestions)
             elif name == "execute_bash":
@@ -3094,6 +3179,14 @@ Rules:
             self.save_session("tool_result")
         return finish
 
+    def _refusal(self, what: str) -> str:
+        """The tool result of a call (a command, or a file tool's name) nobody could approve."""
+        if what == "command" and self.auto_approve_reads:
+            return ("Not run: nobody can approve commands in this session, and this one is not read-only. "
+                    f"{_READ_ONLY_HINT} Get the information with such commands or read_file, or go on without it.")
+        return (f"Not run: nobody can approve {'commands' if what == 'command' else what} in this session"
+                + (" (only read_file and read-only commands run)." if self.auto_approve_reads else "."))
+
     def _run_command(self, tcid, name: str, command: str, args: dict, suggestions: list) -> str:
         """An execute_bash call through the approval gate; returns the tool result."""
         background = args.get("background") in (True, "true")  # some models send booleans as strings
@@ -3102,10 +3195,11 @@ Rules:
         approved, suggestion = ((True, None) if self.auto_approve_reads and not background
                                 and _is_read_only(command) else self.get_user_confirmation(label))
         if not approved:
-            self._log("[INFO] Command not approved by user.")
+            self._log("[INFO] Command not approved" + (" (nobody can approve commands in this session)."
+                                                       if self.no_approver else " by user."))
             if suggestion:
                 suggestions.append(suggestion)
-            return "Command execution skipped by user."
+            return self._refusal("command") if self.no_approver else "Command execution skipped by user."
         if background:
             return self._start_job(command)
         cwd, git = self.cwd, self._git_state(self.cwd)
@@ -3159,6 +3253,91 @@ Rules:
                 self._todo_quiet, self._todo_reminded = 0, [dict(t) for t in self.todos]
                 return
 
+    JSON_REJECTIONS = 3  # --result-format json: summaries refused as not JSON before one is taken as it is
+    WRAP_UP_SHARE = 0.15  # of --time-limit left when the model is told to finish
+
+    def _result_of(self, args: dict) -> tuple[str, str]:
+        """(summary, problem) of a task_complete call: with --result-format json the summary must be one JSON
+        value (a whole-text code fence is dropped); problem is the refusal, "" when it is taken."""
+        summary = str(args.get("summary") or "").strip()
+        if self.result_format != "json":
+            return summary, ""
+        text = _unfence(summary)
+        try:
+            value = json.loads(text)
+            if not isinstance(value, (dict, list)):
+                raise ValueError(f"a JSON {type(value).__name__}, not an object or an array")
+        except ValueError as exc:
+            self._json_rejections += 1
+            if self._json_rejections > self.JSON_REJECTIONS:
+                return summary, ""
+            return summary, (f"Not accepted: the summary must be one JSON value, an object or an array, and nothing "
+                             f"else ({exc}). Call task_complete again with only the JSON: no prose, no code fence.")
+        return text, ""
+
+    def _set_result(self, text: str, source: str) -> None:
+        """The request's result: the RESULT event (and SHUTDOWN's result). source: task_complete, marker,
+        time_limit or max_steps (the last two: the final answer at a limit)."""
+        self.final_summary = text
+        self.sink.emit("RESULT", {"text": text, "source": source, "complete": source in ("task_complete", "marker")})
+
+    def _wrap_up_note(self, step: int, deadline: float | None) -> bool:
+        """Near the end of the request's limits (the last WRAP_UP_SHARE of --time-limit, or the last max(3, 5%)
+        of --max-steps) the model is told to finish. True once told."""
+        steps_left = self.max_steps - step
+        time_left = deadline - time.monotonic() if deadline is not None else None
+        near_time = time_left is not None and time_left <= self.time_limit * self.WRAP_UP_SHARE
+        if not near_time and steps_left > max(3, self.max_steps // 20):
+            return False
+        left = f"about {_minutes(time_left)}" if near_time else f"{steps_left} step{'s' * (steps_left != 1)}"
+        self._log(f"[LIMIT] {left} left: the model is told to finish.", style="yellow")
+        self.conversation_history.append({"role": "user", "content": (
+            f"[SYSTEM NOTE] This request is near its limit: {left} left. Stop exploring and finish now: call "
+            f"task_complete with {self._summary_words()}, from what you have found so far, and say what you could "
+            f"not check.")})
+        return True
+
+    def _final_answer(self, status: str) -> None:
+        """At --time-limit or --max-steps: one last call where no tool can be called, whose reply is the
+        request's result."""
+        reason = (f"its time limit ({_minutes(self.time_limit)})" if status == "time_limit"
+                  else f"its step limit ({self.max_steps} steps)")
+        self._log(f"[LIMIT] The request reached {reason}: asking for a final answer without tools.", style="yellow")
+        what = {"text": "the complete result the task asks for, in full",
+                "json": "the result as one JSON value (an object or an array) and nothing else",
+                }.get(self.result_format, "what was done, what you found and what is left")
+        self.conversation_history = self._sanitize_tool_pairing(self.conversation_history)
+        self.conversation_history.append({"role": "user", "content": (
+            f"[SYSTEM NOTE] This request has reached {reason}: no more tool calls. Write your final answer now, "
+            f"from what you have found so far: {what}. Say what you could not check.")})
+        try:
+            self._context_compress()
+            self.conversation_history = self._sanitize_tool_pairing(self.conversation_history)
+            # The tools stay in the request, with tool_choice "none": some servers refuse a history with tool
+            # calls in a request without tools. A server that refuses tool_choice, or a model that calls a
+            # tool anyway, gets the request once more without them.
+            content = ""
+            for use_tools in (True, False):
+                try:
+                    response = self.call_llm_api(list(self.conversation_history), use_tools=use_tools,
+                                                 tool_choice="none")
+                except Exception:
+                    if not use_tools or self.stop_event.is_set():
+                        raise
+                    continue
+                content = self.process_llm_response(response)[0].strip()
+                if content or self.stop_event.is_set():
+                    break
+        except Exception as exc:  # the request ends without an answer, as before
+            self._log_error(f"[API ERROR] No final answer: {_describe_error(exc)}")
+            return
+        if not content:
+            return
+        self.conversation_history.append({"role": "assistant", "content": content})
+        if self.result_format == "json":
+            content = _unfence(content)
+        self._set_result(content, status)
+
     def _verify(self) -> str | None:
         """Run --verify after a completion signal: None when it passes, otherwise
         the feedback that sends the model back to work."""
@@ -3179,7 +3358,7 @@ Rules:
         """Run the agent loop for one request until it completes, is stopped or
         reaches max_steps. With persist_history the request extends the
         existing conversation. Returns the outcome: "complete", "loop_complete"
-        (the --loop marker), "max_steps", "stopped" or "error"."""
+        (the --loop marker), "max_steps", "time_limit", "stopped" or "error"."""
         if not self._started_banner_shown:
             self._started_banner_shown = True
             self.sink.emit("SYSTEM", {"text": "[TEMPLE-AGENT STARTED]", "api_base": self.base_url,
@@ -3204,14 +3383,23 @@ Rules:
         self._current_request = request
         self.save_session("user_request")  # the request survives even if the first call dies
 
-        step = empty_turns = overflow_retries = self._todo_quiet = 0
+        step = empty_turns = overflow_retries = self._todo_quiet = self._json_rejections = 0
         completed, status = False, "stopped"
+        self.final_summary = ""
         usage_before = dict(self.usage_totals)  # SHUTDOWN reports this run's share
+        deadline = time.monotonic() + self.time_limit if self.time_limit and self.time_limit > 0 else None
+        warned = False
         try:
             while step < self.max_steps and not self.stop_event.is_set():
                 self._wait_if_paused(step)
                 if self.stop_event.is_set():
                     break
+                if deadline is not None and time.monotonic() >= deadline:
+                    status = "time_limit"
+                    self._log(f"[LIMIT REACHED] Time limit ({_minutes(self.time_limit)}) reached.", style="yellow")
+                    break
+                if not warned:
+                    warned = self._wrap_up_note(step, deadline)
                 step += 1
                 self.step_count = step
                 self._status("llm_call", step)
@@ -3316,16 +3504,21 @@ Rules:
                         continue
                 if done and not self.stop_event.is_set():
                     completed, status = True, "loop_complete" if loop_done else "complete"
+                    self._set_result(_strip_markers(content, (self.COMPLETION_MARKER, self.LOOP_COMPLETE_MARKER)),
+                                     "marker")
                     break
             else:
                 if step >= self.max_steps:
                     status = "max_steps"
                     self._log(f"[LIMIT REACHED] Maximum steps ({self.max_steps}) reached.", style="yellow")
+            if status in ("time_limit", "max_steps") and not self.stop_event.is_set():
+                self._final_answer(status)
         finally:
             self.save_session("loop_terminated")
             self.sink.emit("SHUTDOWN", {"reason": "agent_loop_terminated", "steps": step, "completed": completed,
-                                        "status": status, "usage": {key: total - usage_before[key]
-                                                                    for key, total in self.usage_totals.items()}})
+                                        "status": status, "result": self.final_summary,
+                                        "usage": {key: total - usage_before[key]
+                                                  for key, total in self.usage_totals.items()}})
         self.sink.close()
         return status
 
@@ -3407,7 +3600,8 @@ if _TEXTUAL_AVAILABLE:
         return datetime.now().strftime("%H:%M:%S")
 
     _RUN_ENDS = {"complete": ("✓ task complete", _C_OK), "loop_complete": ("✓ loop complete", _C_OK),
-                 "max_steps": ("step limit reached", "#ffd75f"), "stopped": ("stopped", "#ffd75f"),
+                 "max_steps": ("step limit reached", "#ffd75f"), "time_limit": ("time limit reached", "#ffd75f"),
+                 "stopped": ("stopped", "#ffd75f"),
                  "error": ("✗ ended on an error", _C_FAIL)}
 
     def _fit_chars(text: str, start: int, cells: int) -> int:
@@ -7675,7 +7869,9 @@ def agent_from_args(args, sink: EventSink, **settings) -> TempleAgent:
         sandbox_write_dir=args.sandbox_write_dir, sandbox_read=getattr(args, "sandbox_read", None),
         sandbox_write=getattr(args, "sandbox_write", None), sandbox_ports=getattr(args, "sandbox_ports", None),
         verify_command=args.verify,
-        auto_approve_reads=not args.confirm_reads, ask_user=getattr(args, "ask", False), **settings)
+        auto_approve_reads=not args.confirm_reads, ask_user=getattr(args, "ask", False),
+        time_limit=getattr(args, "time_limit", 0) or 0, result_format=getattr(args, "result_format", None) or "",
+        no_approver=getattr(args, "no_approver", False), **settings)
     agent.max_tokens = getattr(args, "max_tokens", None) or agent.max_tokens
     agent.sampling.update({k: getattr(args, k) for k in _SAMPLING if hasattr(args, k)})
     return agent
@@ -7769,7 +7965,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Maximum output bytes returned from a command (default: 10240); the command "
                              "is killed after printing 5x as much")
     parser.add_argument("--max-steps", type=int, default=1000,
-                        help="Maximum agent loop steps per request (default: 1000)")
+                        help="Maximum agent loop steps per request (default: 1000); near the end the model is "
+                             "told to finish, and at the limit it answers in one last call without tools")
+    parser.add_argument("--time-limit", type=_seconds, default=0, metavar="SECONDS",
+                        help="Wall-clock limit of each request (default: 0, none), checked between steps: a "
+                             "command or reply under way finishes first. In its last 15%% the model is told to "
+                             "finish; at the limit it answers in one last call without tools, whose reply is the "
+                             "result (exit code 2, as at --max-steps)")
+    parser.add_argument("--result-format", choices=("text", "json"), default=None,
+                        help="The task_complete summary is the run's result, for programs that read it (the "
+                             "RESULT event, SHUTDOWN's result): 'text' asks for the complete result there instead "
+                             "of a short report; 'json' also requires one JSON value, an object or an array (a "
+                             "summary that is not is refused with the parse error, up to 3 times)")
     parser.add_argument("--debug", action="store_true", help="Dump the conversation history at every step")
     parser.add_argument("--nogui", action="store_true",
                         help="Plain CLI mode without the TUI (no session file unless --session is given)")
@@ -7866,11 +8073,14 @@ def main():
         sys.stderr.write(_quickstart(missing))
         sys.exit(2)
     args.nogui = args.nogui or args.json
+    args.no_approver = False
     if args.nogui and not args.request and not args.loop and not sys.stdin.isatty():
         args.request = [sys.stdin.read().strip()]  # cat PROMPT.md | temple-agent --nogui
+        args.no_approver = True  # the task used up the input: nobody can approve, unless there is a terminal
         if not _IS_WINDOWS:  # approvals and command input still need the terminal
             with contextlib.suppress(OSError):
                 sys.stdin = open("/dev/tty", encoding="utf-8")  # noqa: SIM115
+                args.no_approver = False
     if args.nogui and not "".join(args.request).strip() and not args.loop:
         parser.error("a task request (argument or stdin) or --loop is required with --nogui")
     if not args.nogui and not _TEXTUAL_AVAILABLE:

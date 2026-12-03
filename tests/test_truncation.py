@@ -37,6 +37,7 @@ Exits with a non-zero status if any test fails.
 """
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -3262,6 +3263,147 @@ class TestRunner:
                    "as soon as you finish an item" in next(t["function"]["description"] for t in c.tool_schemas
                                                            if t["function"]["name"] == "todo"))
 
+    def test_limits_end_with_an_answer(self):
+        # --time-limit: the step that passes it is the last; one call without tools gives the result
+        c, fake = self.make_fake_commander([self._call("execute_bash", {"command": "sleep 0.3"}),
+                                            self._done("The answer so far: x.")], time_limit=0.1)
+        status = c.run("task")
+        results = [e[1] for e in c.sink.events if e[0] == "RESULT"]
+        shutdown = [e[1] for e in c.sink.events if e[0] == "SHUTDOWN"][-1]
+        self.check("time limit: the request ends at the limit", status == "time_limit" and len(fake.calls) == 2,
+                   f"status={status} calls={len(fake.calls)}")
+        self.check("time limit: the last call keeps the tools but forbids calling them",
+                   fake.calls[0]["tool_choice"] == "auto" and "tools" in fake.calls[1]
+                   and fake.calls[1]["tool_choice"] == "none")
+        self.check("time limit: no 'continue' before the final note",
+                   aic._CONTINUE_PROMPT not in [m.get("content") for m in fake.calls[1]["messages"]])
+        self.check("time limit: the final answer is the result",
+                   results == [{"text": "The answer so far: x.", "source": "time_limit", "complete": False}]
+                   and shutdown["result"] == "The answer so far: x." and aic._EXIT_CODES["time_limit"] == 2,
+                   repr(results))
+        self.check("time limit: told to answer without tools",
+                   "no more tool calls" in fake.calls[1]["messages"][-1]["content"])
+        self.check("time limit: in the system prompt", "time limit of 6 seconds" not in c.get_system_prompt()
+                   and "time limit of" in c.get_system_prompt() and "time limit of" in
+                   self.make_commander(time_limit=600, fast=True).get_system_prompt()
+                   and "time limit" not in self.make_commander().get_system_prompt())
+        # near the limit the model is told to finish, once
+        c, fake = self.make_fake_commander([self._call("execute_bash", {"command": "sleep 2.65"}),
+                                            self._call("task_complete", {"summary": "done"}, id="c2")], time_limit=3)
+        status = c.run("task")
+        notes = [m for m in fake.calls[1]["messages"] if "near its limit" in str(m.get("content"))]
+        self.check("time limit: a wrap-up note near the end", status == "complete" and len(notes) == 1
+                   and "call task_complete" in notes[0]["content"], f"status={status}")
+        # --max-steps ends the same way
+        c, fake = self.make_fake_commander([self._call("execute_bash", {"command": "true"}),
+                                            self._call("execute_bash", {"command": "true"}, id="c2"),
+                                            self._done("partial")], max_steps=2)
+        status = c.run("task")
+        self.check("max steps: a final answer", status == "max_steps" and c.final_summary == "partial"
+                   and ("RESULT", {"text": "partial", "source": "max_steps", "complete": False}) in c.sink.events,
+                   f"status={status}")
+        self.check("max steps: told to finish before the limit",
+                   any("2 steps left" in str(m.get("content")) for m in fake.calls[0]["messages"]))
+        # the model need not answer: the request ends as before (after asking once more without tools)
+        c, fake = self.make_fake_commander([self._call("execute_bash", {"command": "true"}),
+                                            [fake_openai.usage_chunk(1, 1)], [fake_openai.usage_chunk(1, 1)]],
+                                           max_steps=1)
+        status = c.run("task")
+        self.check("max steps: no final answer, no result", status == "max_steps" and c.final_summary == ""
+                   and not any(e[0] == "RESULT" for e in c.sink.events) and len(fake.calls) == 3,
+                   f"status={status} calls={len(fake.calls)}")
+        # a server that refuses tool_choice, or a model that calls a tool anyway: once more without tools
+        for refusal in (ValueError("tool_choice 'none' is not supported"),
+                        self._call("execute_bash", {"command": "true"}, id="c9")):
+            c, fake = self.make_fake_commander([self._call("execute_bash", {"command": "true"}), refusal,
+                                                self._done("partial")], max_steps=1)
+            status = c.run("task")
+            self.check(f"max steps: the final answer without tools after "
+                       f"{'an error' if isinstance(refusal, Exception) else 'a tool call'}",
+                       status == "max_steps" and c.final_summary == "partial" and len(fake.calls) == 3
+                       and "tools" not in fake.calls[2], f"status={status} calls={len(fake.calls)}")
+        # --time-limit takes 0 or a positive, finite number of seconds
+        parser, taken = aic.build_parser(), []
+        for value in ("inf", "-5", "nan", "soon"):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    parser.parse_args(["--time-limit", value])
+                taken.append(value)
+            except SystemExit:
+                pass
+        self.check("time limit: only 0 or a positive, finite number of seconds",
+                   not taken and parser.parse_args(["--time-limit", "90"]).time_limit == 90.0
+                   and parser.parse_args([]).time_limit == 0, repr(taken))
+        self.check("time limit: the agent ignores an invalid one",
+                   self.make_commander(time_limit=float("inf")).time_limit == 0
+                   and "time limit" not in self.make_commander(time_limit=-5).get_system_prompt())
+
+    def test_nobody_to_approve(self):
+        c, fake = self.make_fake_commander([self._call("execute_bash", {"command": "rm -rf build"}),
+                                            self._call("execute_bash", {"command": "echo hi | wc -c"}, id="c2"),
+                                            self._call("write_file", {"path": "x.txt", "content": "x"}, id="c3"),
+                                            self._done()], auto_approve=False)
+        def closed(_command):
+            raise EOFError
+        c.sink.confirm = closed
+        c.run("task")
+        results = {m["tool_call_id"]: m["content"] for m in c.conversation_history if m.get("role") == "tool"}
+        self.check("no approver: found when the input is closed", c.no_approver)
+        self.check("no approver: the refusal says why and what runs",
+                   results.get("c1", "").startswith("Not run: nobody can approve commands")
+                   and "Read-only means" in results.get("c1", ""), repr(results.get("c1")))
+        self.check("no approver: read-only commands still run",
+                   results.get("c2", "").startswith("Command executed with exit code 0.\nOutput:\n3"),
+                   repr(results.get("c2")))
+        self.check("no approver: file changes refused",
+                   results.get("c3", "").startswith("Not run: nobody can approve write_file"), repr(results.get("c3")))
+        self.check("no approver: told in the system prompt",
+                   "Nobody can approve commands" in c.get_system_prompt()
+                   and "Nobody can approve commands" in self.make_commander(no_approver=True, auto_approve=False,
+                                                                            fast=True).get_system_prompt()
+                   and "Nobody can approve" not in self.make_commander(no_approver=True).get_system_prompt())
+        self.check("no approver: a user who says no is still a user",
+                   self.make_commander(auto_approve=False)._refusal("command").startswith("Not run")
+                   and not self.make_commander(auto_approve=False).no_approver)
+
+    def test_result_event_and_format(self):
+        c, fake = self.make_fake_commander([self._call("task_complete", {"summary": "All done."})])
+        c.run("task")
+        self.check("result: the task_complete summary is an event",
+                   ("RESULT", {"text": "All done.", "source": "task_complete", "complete": True}) in c.sink.events
+                   and [e[1] for e in c.sink.events if e[0] == "SHUTDOWN"][-1]["result"] == "All done.")
+        c, fake = self.make_fake_commander([self._done("Here it is.\nTASKCOMPLETE")])
+        c.run("task")
+        self.check("result: a completion marker's text, without the marker", c.final_summary == "Here it is.",
+                   repr(c.final_summary))
+        c, fake = self.make_fake_commander([
+            self._call("task_complete", {"summary": "The result is {a: 1}"}),
+            self._call("task_complete", {"summary": "42"}, id="c2"),
+            self._call("task_complete", {"summary": "```json\n{\"a\": 1}\n```"}, id="c3")], result_format="json")
+        status = c.run("task")
+        results = {m["tool_call_id"]: m["content"] for m in c.conversation_history if m.get("role") == "tool"}
+        self.check("json result: prose is refused with the parse error",
+                   results.get("c1", "").startswith("Not accepted: the summary must be one JSON value"), repr(results))
+        self.check("json result: a bare number is refused", "not an object or an array" in results.get("c2", ""))
+        self.check("json result: a fenced object is taken, without the fence",
+                   status == "complete" and c.final_summary == '{"a": 1}', f"{status} {c.final_summary!r}")
+        schema = next(t for t in c.tool_schemas if t["function"]["name"] == "task_complete")
+        self.check("json result: the tool and the prompt ask for JSON",
+                   "one JSON value" in schema["function"]["parameters"]["properties"]["summary"]["description"]
+                   and "one JSON value" in c.get_system_prompt() and "short summary" not in c.get_system_prompt())
+        c, fake = self.make_fake_commander([self._call("task_complete", {"summary": "no"}, id=f"t{i}")
+                                            for i in range(4)], result_format="json")
+        status = c.run("task")
+        self.check("json result: taken as it is after 3 refusals", status == "complete" and c.final_summary == "no"
+                   and len(fake.calls) == 4, f"{status} {len(fake.calls)}")
+        text = self.make_commander(result_format="text")
+        self.check("text result: the complete result, not a short summary",
+                   "complete result the task asks for" in text.get_system_prompt()
+                   and "short summary" not in text.get_system_prompt()
+                   and "short summary" in self.make_commander().get_system_prompt())
+        self.check("unfence: only a fence around everything", aic._unfence("```\n[1]\n```") == "[1]"
+                   and aic._unfence("a ```x``` b") == "a ```x``` b")
+
     def test_todo_and_task_complete(self):
         todo = {"items": [{"text": "one", "status": "done"}, {"text": "two", "status": "in_progress"}, "three"]}
         c, fake = self.make_fake_commander([
@@ -3661,6 +3803,9 @@ def main():
     runner.test_shell_and_cwd()
     runner.test_read_only_commands()
     runner.test_todo_and_task_complete()
+    runner.test_limits_end_with_an_answer()
+    runner.test_nobody_to_approve()
+    runner.test_result_event_and_format()
     runner.test_todo_reminder()
     runner.test_background_jobs()
     runner.test_review_fixes()

@@ -208,7 +208,9 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). |
 | `--max-tokens` | Maximum tokens per model reply, thinking included (default: `20000`, and at most half of `--max-prompt-len`); also reserved out of `--max-prompt-len`. Raise it if big edits get cut off. |
 | `--max-output-bytes` | Maximum output bytes returned from commands (default: `10240`). |
-| `--max-steps` | Maximum number of agent loop steps before stopping (default: `1000`). |
+| `--max-steps` | Maximum number of agent loop steps before stopping (default: `1000`). Near the end the model is told to finish; at the limit it answers in one last call without tools, and that reply is the run's result. |
+| `--time-limit SECONDS` | Wall-clock limit of each request (default: none), checked between steps: a command or reply under way finishes first. In its last 15% the model is told to finish; at the limit it answers in one last call without tools, whose reply is the result (exit status `2`). The system prompt names the limit. |
+| `--result-format text\|json` | The `task_complete` summary is the run's result, for programs that read it (the `RESULT` event, `SHUTDOWN`'s `result`). `text` asks for the complete result there instead of a short report; `json` also requires one JSON value, an object or an array: a summary that is not is refused with the parse error (up to 3 times), and a code fence around it is dropped. |
 | `--debug` | Dump the full conversation history before every LLM call (see [Debugging](#debugging)). |
 | `--nogui` | Run in direct CLI mode without TUI (original behaviour). No session file is read or written unless `--session` is given. |
 | `--no-mouse` | TUI without mouse capture, leaving selection and paste to the terminal itself. |
@@ -234,11 +236,11 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--loop FILE` | Ralph loop over a prompt file (see [Ralph loop mode](#ralph-loop-mode)). |
 | `--max-iterations` | Maximum `--loop` iterations (default: `10`; `0` = unlimited). |
 | `--verify CMD` | A command (e.g. `pytest -q`) that must exit 0 before a completion signal is accepted (see [The verification gate](#the-verification-gate)). |
-| `--json` | Emit every event as one JSON object per line on stdout (implies `--nogui`). Replies come as one `LLM_MESSAGE` event with the whole text, not token by token; there are no `TOKEN_USAGE` events, the run's token totals come in the final `SHUTDOWN` event (`usage`). |
+| `--json` | Emit every event as one JSON object per line on stdout (implies `--nogui`). Replies come as one `LLM_MESSAGE` event with the whole text, not token by token; there are no `TOKEN_USAGE` events, the run's token totals come in the final `SHUTDOWN` event (`usage`). The run's result comes as a `RESULT` event (`text`; `source`: `task_complete`, `marker`, or `time_limit`/`max_steps` for the final answer at a limit; `complete`) and again in `SHUTDOWN` (`result`, empty without one). |
 | `request` | The task request (positional). In `--nogui` mode it is required unless `--loop` is given; when stdin is piped it is read from there. |
 
 In `--nogui` mode the exit status tells scripts how the run ended: `0` task
-complete, `1` error, `2` step or iteration limit reached, `130` stopped.
+complete, `1` error, `2` step, time or iteration limit reached, `130` stopped.
 
 ### Example
 
@@ -542,7 +544,10 @@ than to `/dev/null`, background `&`, or writing option (`find -exec/-delete`,
 For a moment after the dialog opens its keys are ignored, so typing that was
 meant for the prompt can never approve a command by accident. In `--nogui`
 mode the same choices are asked on the terminal; a blank answer, end of input
-or `Ctrl+C` never approves.
+or `Ctrl+C` never approves. When nobody can approve (the task came on stdin and
+there is no terminal, or the input is closed), the model is told so in its
+system prompt: only `read_file` and the read-only commands run, and a refused
+call's result says why and what counts as read-only.
 
 You can toggle auto-approve at any time with `F2` or `/autoapprove` (`/aa`), or
 start with `--auto-approve`. When auto-approve is ON, all commands run without

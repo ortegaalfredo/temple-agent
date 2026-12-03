@@ -1,6 +1,30 @@
 Temple Agent changelog
 ======================
 
+3.0.9
+-----
+
+- --time-limit SECONDS: a wall-clock limit for each request. In its last 15%
+  the model is told to finish (also in the last 5% of --max-steps, at least
+  3 steps); at the limit, and at --max-steps, it answers in one last call
+  without tools, and that reply is the request's result instead of nothing.
+  The system prompt names the limit. A request that ends at the time limit
+  has the status time_limit (exit code 2, as max_steps). The limit is
+  checked between steps: a command or reply under way finishes first. The
+  last call keeps the tools in the request with tool_choice "none" (some
+  servers refuse tool calls in a history without them), and is sent once
+  more without tools if the server refuses that or the model calls one.
+- The result as an event: RESULT (text; source task_complete, marker,
+  time_limit or max_steps; complete), and SHUTDOWN carries it as result.
+  --result-format text asks for the complete result in the task_complete
+  summary instead of a short report; json also requires one JSON value (an
+  object or an array, a code fence around it is dropped): a summary that is
+  not is refused with the parse error, up to 3 times.
+- When nobody can approve (the task came on stdin and there is no terminal,
+  or the input is closed), the system prompt says only read_file and
+  read-only commands run, and a refused call's result says why and what
+  counts as read-only, instead of "skipped by user".
+
 3.0.8
 -----
 
