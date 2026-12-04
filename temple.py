@@ -808,7 +808,8 @@ class EventSink:
     CMD_OUTPUT, CMD_COMPLETE, APPROVAL_REQUEST, STATUS_UPDATE, TOKEN_USAGE,
     TASK_TITLE, TODO (the task list: items), CHANGES (a file the agent changed:
     path, count), QUESTION (the model asks the user: text), RESULT (the request's
-    result: text, source, complete), SYSTEM and SHUTDOWN.
+    result: text, source, complete), SUGGESTION_QUEUED (--nogui steering: a line
+    typed for the agent's next step: text), SYSTEM and SHUTDOWN.
     """
 
     def emit(self, kind: str, payload: dict):
@@ -826,6 +827,95 @@ class EventSink:
         pass
 
 
+class _InputRouter:
+    """--nogui steering: one thread owns the input (a terminal, or a pipe with --steer)
+    and routes each line. While an approval or a question waits, the line answers it;
+    while a command runs (from a terminal), it goes to the command, as typed keys always
+    did; otherwise it steers the agent at its next step (on_steer). A line starting
+    with /steer always steers. The descriptor is read directly (a read blocked in
+    sys.stdin would hold its lock at exit), and only while the process is in the
+    terminal's foreground (a read from the background stops it with SIGTTIN)."""
+
+    STEER = "/steer"
+
+    def __init__(self, fd: int, on_steer):
+        self.fd, self.on_steer, self.tty = fd, on_steer, os.isatty(fd)
+        self._forward: int | None = None  # the running command's terminal (attach)
+        self._lock = threading.Lock()
+        self._slot: queue.Queue | None = None  # the open prompt's answer
+        self._closed = False
+        threading.Thread(target=self._read, name="steer-input", daemon=True).start()
+
+    def answer(self) -> str:
+        """The next line, as the answer to a prompt; EOFError once the input is closed."""
+        slot: queue.Queue = queue.Queue()
+        with self._lock:
+            if self._closed:
+                raise EOFError
+            self._slot = slot
+        try:
+            line = slot.get()
+        finally:
+            with self._lock:
+                self._slot = None
+        if line is None:
+            raise EOFError
+        return line
+
+    def attach(self, fd: int | None) -> None:
+        """Send the typed lines to the running command's terminal *fd* (None: no command runs)."""
+        with self._lock:  # (a line is never written to the fd after it is detached and closed)
+            self._forward = fd
+
+    def _foreground(self) -> bool:
+        try:
+            return os.tcgetpgrp(self.fd) == os.getpgrp()
+        except OSError:  # not a terminal
+            return True
+
+    def _read(self) -> None:
+        pending = b""
+        while True:
+            try:
+                if not self._foreground():
+                    time.sleep(0.5)
+                    continue
+                if not select.select([self.fd], [], [], 0.5)[0]:
+                    continue
+                chunk = os.read(self.fd, 65536)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                chunk = b""
+            if not chunk:
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                self._route(line.decode("utf-8", "replace").rstrip("\r"))
+        if pending:
+            self._route(pending.decode("utf-8", "replace").rstrip("\r"))
+        with self._lock:
+            self._closed, slot = True, self._slot
+        if slot is not None:
+            slot.put(None)
+
+    def _route(self, line: str) -> None:
+        word, _, rest = line.strip().partition(" ")
+        steer = word == self.STEER
+        with self._lock:
+            slot = None if steer else self._slot
+            if slot is not None:
+                self._slot = None
+            elif not steer and self._forward is not None:
+                with contextlib.suppress(OSError):  # (non-blocking: a full buffer drops the line)
+                    os.write(self._forward, (line + "\n").encode())
+                return
+        if slot is not None:
+            slot.put(line)
+        elif (rest if steer else line).strip():
+            self.on_steer((rest if steer else line).strip())
+
+
 class ConsoleSink(EventSink):
     """Direct terminal output for --nogui mode."""
 
@@ -833,6 +923,8 @@ class ConsoleSink(EventSink):
                 "CONSOLE_STREAM": colors.YELLOW, "CMD_OUTPUT": colors.GREEN}
     _LOG_STYLES = {"yellow": colors.YELLOW, "green": colors.GREEN, "red": colors.RED,
                    "cyan": colors.CYAN, "dim": colors.DIM, "bold bright_yellow": colors.BOLD + colors.YELLOW}
+
+    router: _InputRouter | None = None  # steering: answers come from it
 
     def __init__(self):
         self._at_line_start = True
@@ -890,16 +982,24 @@ class ConsoleSink(EventSink):
                            f"api={payload.get('api_base')}", colors.BOLD + colors.BLUE)
             elif kind == "SHUTDOWN" and payload.get("completed"):
                 self._line("[TASK COMPLETE]", colors.BOLD + colors.GREEN)
+            elif kind == "SUGGESTION_QUEUED":
+                self._line("↳ queued: the agent reads it at its next step", colors.DIM)
             # STATUS_UPDATE, TOKEN_USAGE, TASK_TITLE, APPROVAL_REQUEST: TUI only
 
     def input(self, prompt: str) -> str:
         with self._lock:
             if not self._at_line_start:
                 self._write("\n")
-        with contextlib.suppress(ImportError):
-            import readline  # noqa: F401  (line editing for the answer)
-        answer = input(prompt)
-        if not sys.stdin.isatty():  # nothing echoed the answer's newline
+        if self.router:
+            sys.stdout.write(prompt)
+            sys.stdout.flush()
+            answer = self.router.answer()
+            tty = self.router.tty
+        else:
+            with contextlib.suppress(ImportError):
+                import readline  # noqa: F401  (line editing for the answer)
+            answer, tty = input(prompt), sys.stdin.isatty()
+        if not tty:  # nothing echoed the answer's newline
             print(answer)
         self._at_line_start = True
         return answer
@@ -919,6 +1019,7 @@ class JsonSink(EventSink):
     the per-call TOKEN_USAGE (which feed the TUI's live gauges)."""
 
     _SKIPPED = ("LLM_STREAM", "THINKING_STREAM", "CONSOLE_STREAM", "TOKEN_USAGE")
+    router: _InputRouter | None = None  # --steer: answers come from it
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -934,6 +1035,8 @@ class JsonSink(EventSink):
     def input(self, prompt: str) -> str:
         sys.stderr.write(prompt)
         sys.stderr.flush()
+        if self.router:
+            return self.router.answer()
         line = sys.stdin.readline()
         if not line:
             raise EOFError
@@ -2068,8 +2171,13 @@ Rules:
         held = ""  # escape sequence split across reads, completed by the next chunk
         limit = self._output_kill_limit()
         deadline = time.monotonic() + self.command_timeout
-        # --nogui: forward the user's keystrokes to the command (only from a real terminal).
-        watch_stdin = not isinstance(self.sink, TUISink) and sys.stdin is not None and sys.stdin.isatty()
+        # --nogui: forward the user's keystrokes to the command (only from a real terminal);
+        # with steering the router reads them and sends the command its lines.
+        router = getattr(self.sink, "router", None)
+        watch_stdin = (router is None and not isinstance(self.sink, TUISink) and sys.stdin is not None
+                       and sys.stdin.isatty())
+        if router is not None and router.tty:
+            router.attach(fd)
         exit_code: int | None = None
         timed_out = eof = False
         os.set_blocking(fd, False)
@@ -2126,6 +2234,8 @@ Rules:
             tail = held + decoder.decode(b"", final=True)
             if tail:
                 self.sink.emit("CMD_OUTPUT", {"text": tail, "command": command})
+            if router is not None:
+                router.attach(None)
             os.close(fd)
             if exit_code is None:  # an exception escaped the loop: do not leak the process
                 exit_code = self._kill_process_group(pid)
@@ -7877,6 +7987,28 @@ def agent_from_args(args, sink: EventSink, **settings) -> TempleAgent:
     return agent
 
 
+def _start_steering(args, agent: TempleAgent, sink: EventSink) -> _InputRouter | None:
+    """--nogui: steering messages from the input (a terminal, or a pipe with --steer); None without."""
+    if _IS_WINDOWS or args.no_approver or sys.stdin is None:
+        return None  # (Windows: select() cannot watch a console)
+    try:
+        fd = sys.stdin.fileno()
+        if not (args.steer or os.isatty(fd)):
+            return None
+    except (OSError, ValueError):
+        return None
+
+    def steer(text: str) -> None:
+        agent.inject_suggestion(text)
+        sink.emit("SUGGESTION_QUEUED", {"text": text})
+
+    router = sink.router = _InputRouter(fd, steer)
+    sink.emit("LOG", {"style": "dim", "text": "[STEER] Type a message and press Enter: the agent reads it at its "
+                      "next step" + (" (while a command runs, lines go to the command: start one with /steer to "
+                                     "steer the agent instead)" if router.tty else "") + "."})
+    return router
+
+
 def _on_signals(handler) -> None:
     """Route SIGTERM and SIGHUP (where they exist) to *handler*."""
     for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)):
@@ -8043,6 +8175,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "on failure its output goes back to the model")
     parser.add_argument("--json", action="store_true",
                         help="Emit every event as a JSON line on stdout (implies --nogui)")
+    parser.add_argument("--steer", action="store_true",
+                        help="--nogui: steer from stdin even when it is not a terminal (from a terminal it always "
+                             "does): a line answers an open approval or question, otherwise the agent reads it "
+                             "at its next step; a line starting with /steer always steers (not on Windows)")
     parser.add_argument("request", nargs="*", help="Task request (--nogui reads it from stdin when piped)")
     return parser
 
@@ -8142,6 +8278,7 @@ def main():
         commander.task_summary_enabled = args.json  # the plain console never shows the title
         commander.persist_history = commander.load_session()  # resume where the last run stopped
         atexit.register(commander.save_session, "process_exit")
+        _start_steering(args, commander, sink)
 
         def save_then_reraise(signum, _frame):
             """SIGTERM/SIGHUP skip atexit: save, then die with the default action."""
@@ -8160,6 +8297,12 @@ def main():
         except Exception:
             commander._log_error("[FATAL ERROR] An unexpected error occurred:\n" + traceback.format_exc())
             sys.exit(1)
+        unread = []  # steering typed after the agent's last step
+        with contextlib.suppress(queue.Empty):
+            while True:
+                unread.append(commander.suggestion_queue.get_nowait())
+        if unread:
+            commander._log("[STEER] The agent finished before reading: " + " · ".join(unread), style="yellow")
         sys.exit(_EXIT_CODES.get(status, 1))
 
     app = (CommanderApp if args.norton else TempleApp)(args, history)

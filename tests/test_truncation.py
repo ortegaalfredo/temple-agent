@@ -48,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 # This script lives in ./tests, so the repo root (where temple.py lives) is the
 # parent directory. Insert it at the front of sys.path so `import temple` works
@@ -3404,6 +3405,115 @@ class TestRunner:
         self.check("unfence: only a fence around everything", aic._unfence("```\n[1]\n```") == "[1]"
                    and aic._unfence("a ```x``` b") == "a ```x``` b")
 
+    def test_nogui_steering(self):
+        def until(cond, timeout=5.0):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and not cond():
+                time.sleep(0.01)
+            return cond()
+
+        def answer_in_thread(router):
+            got = {}
+            def run():
+                try:
+                    got["answer"] = router.answer()
+                except EOFError:
+                    got["eof"] = True
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            until(lambda: router._slot is not None)
+            return got, thread
+
+        r, w = os.pipe()
+        steered = []
+        router = aic._InputRouter(r, steered.append)
+        self.check("steer: a pipe is not a terminal", not router.tty and router._foreground())
+        os.write(w, b"use the fast path\n\n")
+        self.check("steer: a line with no prompt open steers (an empty one is dropped)",
+                   until(lambda: steered == ["use the fast path"]), repr(steered))
+        got, thread = answer_in_thread(router)
+        os.write(w, b"/steer and keep it short\n")
+        self.check("steer: /steer steers while a prompt is open, which keeps waiting",
+                   until(lambda: steered[-1:] == ["and keep it short"]) and "answer" not in got, repr(got))
+        os.write(w, "y\n".encode())
+        thread.join(5)
+        self.check("steer: the next line answers the prompt", got.get("answer") == "y", repr(got))
+        cmd_r, cmd_w = os.pipe()
+        router.attach(cmd_w)
+        os.write(w, b"secret\n/steer not for the command\n")
+        self.check("steer: while a command runs, lines go to it and /steer still steers",
+                   until(lambda: steered[-1:] == ["not for the command"])
+                   and os.read(cmd_r, 100) == b"secret\n", repr(steered))
+        router.attach(None)
+        os.close(cmd_r)
+        os.close(cmd_w)
+        got, thread = answer_in_thread(router)
+        os.write(w, "partial line, no newline".encode())
+        os.close(w)
+        thread.join(5)
+        self.check("steer: a last line without a newline still counts at EOF",
+                   got.get("answer") == "partial line, no newline", repr(got))
+        try:
+            router.answer()
+            closed = False
+        except EOFError:
+            closed = True
+        self.check("steer: once the input is closed, a prompt gets EOFError", closed)
+        os.close(r)
+        # a pending prompt learns of EOF too
+        r, w = os.pipe()
+        router = aic._InputRouter(r, steered.append)
+        got, thread = answer_in_thread(router)
+        os.close(w)
+        thread.join(5)
+        self.check("steer: a prompt open when the input closes gets EOFError", got.get("eof"), repr(got))
+        os.close(r)
+        # the console sink takes its answers from the router
+        r, w = os.pipe()
+        sink = aic.ConsoleSink()
+        sink.router = aic._InputRouter(r, steered.append)
+        os.write(w, b"n\n")
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            answer = sink.confirm("ls")
+        self.check("steer: the console sink asks through the router", answer == "n" and "Run it?" in shown.getvalue(),
+                   repr(answer))
+        os.close(w)
+        until(lambda: sink.router._closed)
+        os.close(r)
+        # end to end: a line typed before the step reaches the model as a suggestion
+        c, fake = self.make_fake_commander([self._call("task_complete", {"summary": "ok"})])
+        r, w = os.pipe()
+        aic._InputRouter(r, c.inject_suggestion)
+        os.write(w, b"use the fast path\n")
+        until(lambda: not c.suggestion_queue.empty())
+        c.run("task")
+        self.check("steer: the agent reads it at its next step",
+                   "[Suggestion from user] use the fast path" in [m.get("content") for m in fake.calls[0]["messages"]])
+        os.close(w)
+        time.sleep(0.05)
+        os.close(r)
+        # when it is on
+        parser = aic.build_parser()
+        args = parser.parse_args(["--nogui", "--steer", "x"])
+        args.no_approver = False
+        self.check("steer: --steer parses", args.steer and not parser.parse_args([]).steer)
+        r, w = os.pipe()
+        saved = sys.stdin
+        try:
+            sys.stdin = os.fdopen(r, "r", closefd=False)
+            c = self.make_commander()
+            off = aic._start_steering(argparse.Namespace(steer=False, no_approver=False), c, c.sink)
+            on = aic._start_steering(argparse.Namespace(steer=True, no_approver=False), c, c.sink)
+            none = aic._start_steering(argparse.Namespace(steer=True, no_approver=True), c, c.sink)
+        finally:
+            sys.stdin = saved
+        self.check("steer: a pipe only with --steer, never when nobody can answer",
+                   off is None and isinstance(on, aic._InputRouter) and none is None
+                   and any(e[0] == "LOG" and "[STEER]" in e[1].get("text", "") for e in c.sink.events))
+        os.close(w)
+        time.sleep(0.05)
+        os.close(r)
+
     def test_todo_and_task_complete(self):
         todo = {"items": [{"text": "one", "status": "done"}, {"text": "two", "status": "in_progress"}, "three"]}
         c, fake = self.make_fake_commander([
@@ -3806,6 +3916,7 @@ def main():
     runner.test_limits_end_with_an_answer()
     runner.test_nobody_to_approve()
     runner.test_result_event_and_format()
+    runner.test_nogui_steering()
     runner.test_todo_reminder()
     runner.test_background_jobs()
     runner.test_review_fixes()

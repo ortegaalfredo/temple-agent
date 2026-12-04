@@ -237,6 +237,7 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--max-iterations` | Maximum `--loop` iterations (default: `10`; `0` = unlimited). |
 | `--verify CMD` | A command (e.g. `pytest -q`) that must exit 0 before a completion signal is accepted (see [The verification gate](#the-verification-gate)). |
 | `--json` | Emit every event as one JSON object per line on stdout (implies `--nogui`). Replies come as one `LLM_MESSAGE` event with the whole text, not token by token; there are no `TOKEN_USAGE` events, the run's token totals come in the final `SHUTDOWN` event (`usage`). The run's result comes as a `RESULT` event (`text`; `source`: `task_complete`, `marker`, or `time_limit`/`max_steps` for the final answer at a limit; `complete`) and again in `SHUTDOWN` (`result`, empty without one). |
+| `--steer` | `--nogui`: steer from stdin even when it is not a terminal (from a terminal it always does; see [Steering in `--nogui` mode](#steering-in---nogui-mode)). With `--json` a program writes its steering lines to stdin and gets a `SUGGESTION_QUEUED` event for each. Not on Windows. |
 | `request` | The task request (positional). In `--nogui` mode it is required unless `--loop` is given; when stdin is piped it is read from there. |
 
 In `--nogui` mode the exit status tells scripts how the run ended: `0` task
@@ -548,6 +549,31 @@ or `Ctrl+C` never approves. When nobody can approve (the task came on stdin and
 there is no terminal, or the input is closed), the model is told so in its
 system prompt: only `read_file` and the read-only commands run, and a refused
 call's result says why and what counts as read-only.
+
+### Steering in `--nogui` mode
+
+As in the TUI, you can steer the agent while it works: type a message and press
+`Enter`, and it reads it at its next step (`↳ queued` confirms it, and
+`[USER SUGGESTION]` shows when it is delivered). Each line goes to what is
+waiting for input:
+
+- an open approval or question takes it as the answer;
+- a running command gets it, as typed keys always did (a password prompt, a
+  `[y/N]` question);
+- otherwise it is a steering message.
+
+A line starting with `/steer` is always a steering message, even while a prompt
+is open or a command runs. A line typed before a prompt opens steers instead of
+answering it, so typing ahead can never approve a command. A message the agent
+had no step left to read is printed when the run ends.
+
+From a terminal this is always on (a run started in the background with `&`
+reads nothing until it is brought to the foreground). A pipe steers only with
+`--steer`, so `yes | temple-agent --nogui ...` still answers every prompt. With
+`--json --steer` a program writes steering lines to stdin and gets a
+`SUGGESTION_QUEUED` event for each; it should answer an approval only once the
+question is on stderr, since a line sent earlier is a steering message. Not on
+Windows.
 
 You can toggle auto-approve at any time with `F2` or `/autoapprove` (`/aa`), or
 start with `--auto-approve`. When auto-approve is ON, all commands run without

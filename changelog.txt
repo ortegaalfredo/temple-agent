@@ -1,6 +1,18 @@
 Temple Agent changelog
 ======================
 
+Unreleased
+----------
+
+- --nogui steering: type a message and press Enter while the agent works,
+  and it reads it at its next step, as in the TUI. A line answers an open
+  approval or question, goes to a running command (as typed keys did), and
+  otherwise steers; a line starting with /steer always steers. Typing ahead
+  can no longer approve a command, and a message the agent had no step left
+  to read is printed at the end. On from a terminal; a pipe steers only with
+  --steer (with --json: a SUGGESTION_QUEUED event for each line), so
+  `yes |` still answers every prompt. Not on Windows.
+
 3.0.9
 -----
 
