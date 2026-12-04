@@ -238,6 +238,8 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--verify CMD` | A command (e.g. `pytest -q`) that must exit 0 before a completion signal is accepted (see [The verification gate](#the-verification-gate)). |
 | `--json` | Emit every event as one JSON object per line on stdout (implies `--nogui`). Replies come as one `LLM_MESSAGE` event with the whole text, not token by token; there are no `TOKEN_USAGE` events, the run's token totals come in the final `SHUTDOWN` event (`usage`). The run's result comes as a `RESULT` event (`text`; `source`: `task_complete`, `marker`, or `time_limit`/`max_steps` for the final answer at a limit; `complete`) and again in `SHUTDOWN` (`result`, empty without one). |
 | `--steer` | `--nogui`: steer from stdin even when it is not a terminal (from a terminal it always does; see [Steering in `--nogui` mode](#steering-in---nogui-mode)). With `--json` a program writes its steering lines to stdin and gets a `SUGGESTION_QUEUED` event for each. Not on Windows. |
+| `--swarm N` | Experimental: the first request goes to a team of up to N agents (see [Swarm mode](#swarm-mode-experimental)); in the TUI, `/swarm [N] TASK` starts another. |
+| `--swarm-timeout SECONDS` | Wall-clock limit of each swarm agent (default: `3600`). |
 | `request` | The task request (positional). In `--nogui` mode it is required unless `--loop` is given; when stdin is piped it is read from there. |
 
 In `--nogui` mode the exit status tells scripts how the run ended: `0` task
@@ -647,6 +649,41 @@ accepts it; anything else sends the output back to the model as
 `[VERIFY FAILED]` and the run continues.
 
 ---
+
+## Swarm mode (experimental)
+
+`--swarm N` sends the first request to a team of agents instead of one; in the
+TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
+`--swarm`'s, else 5). Requests without them run exactly as before.
+
+- **The orchestrator** reads the task, designs the team it needs (up to N
+  agents, each with a specialization and a system prompt of its choosing:
+  researcher, developer, tester...), starts them with `spawn_agent`,
+  coordinates them and checks their work before it answers. It cannot finish
+  while an agent still works.
+- **The agents** work in parallel, each with a context of its own and the
+  usual tools.
+- **The chat** is a file, `work/swarm/<id>/channel.md`, one message per line
+  (`developer-2: the patch is ready`). New messages reach every agent at its
+  next step, and `post_message` writes one. What you type while a swarm runs
+  goes there as `user: ...`.
+- **Writes**: swarm agents read anything but write only in their private
+  workspace, `work/swarm/<id>/`, and `/tmp`. With the sandbox on, Landlock
+  enforces it on their threads and on every command they run. To change the
+  project they work on a copy there and deliver a patch, which the agent (or
+  you) can then apply.
+- **Time**: each agent has an hour (`--swarm-timeout`). Near the end it is
+  told to finish, and at the end it answers without tools, as with
+  `--time-limit`.
+- **The answer**: the orchestrator's final answer joins the conversation as
+  the agent's reply to the request, so you can go on from it.
+- **Approvals**: swarm agents' commands ask like any other, one at a time,
+  naming the agent; `F2` and `--auto-approve` cover the whole swarm. `F9` or
+  `Ctrl+C` stops the whole team.
+- **In the TUI**, a **Swarm** tab in the right panel shows the team (each
+  agent's state, step and latest action) and the chat, and the agent log
+  tells who joined, said and ran what. In `--nogui` mode the same lines go to
+  the terminal; `--json` emits them as `SWARM` events.
 
 ## Context compression
 

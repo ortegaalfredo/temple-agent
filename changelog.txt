@@ -1,6 +1,22 @@
 Temple Agent changelog
 ======================
 
+3.1.0
+-----
+
+- Experimental --swarm N: the first request goes to a team of agents. An
+  orchestrator agent designs the team (up to N agents, each with a
+  specialization and system prompt of its choosing), starts them in
+  parallel, coordinates them over a chat file (work/swarm/<id>/channel.md,
+  "name: text" lines delivered to every agent at each step) and answers; its
+  answer joins the conversation as the agent's reply. In the TUI, /swarm [N]
+  TASK starts another swarm (N: --swarm's, else 5), and a Swarm tab shows the
+  team and the chat. Swarm agents write only in their private workspace
+  (work/swarm/<id>/) and /tmp, enforced by Landlock on their threads when the
+  sandbox is on; each has an hour (--swarm-timeout). Their approvals ask one
+  at a time, naming the agent; what you type goes to the chat as "user".
+  Without --swarm or /swarm nothing changes.
+
 3.0.10
 ------
 

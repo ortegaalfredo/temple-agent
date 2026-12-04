@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.0.10"
+__version__ = "3.1.0"
 
 import argparse
 import asyncio
@@ -288,6 +288,12 @@ def _call_args(tool_call) -> dict | None:
 def _is_continuation(msg) -> bool:
     return (isinstance(msg, dict) and msg.get("role") == "user"
             and isinstance(msg.get("content"), str) and msg["content"].startswith(_CONTINUATION_PREFIX))
+
+
+def _tool(name: str, description: str, required: list[str], /, **props) -> dict:
+    """An OpenAI function-tool schema."""
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": props, "required": required}}}
 
 
 def _marker_patterns(marker: str) -> tuple[str, str]:
@@ -819,8 +825,8 @@ class EventSink:
     def emit(self, kind: str, payload: dict):
         raise NotImplementedError
 
-    def confirm(self, command: str) -> str:
-        """Ask whether to run *command*; returns y / n / a free-text suggestion."""
+    def confirm(self, command: str, agent: str = "") -> str:
+        """Ask whether to run *command* (for *agent*, a swarm's); returns y / n / a free-text suggestion."""
         raise NotImplementedError
 
     def ask(self, question: str) -> str:
@@ -920,6 +926,14 @@ class _InputRouter:
             self.on_steer((rest if steer else line).strip())
 
 
+def _swarm_line(p: dict) -> tuple[str, str] | None:
+    """A SWARM event worth a line in the console or the TUI's agent log: (text, style), or None."""
+    name, event, text = p.get("agent", "?"), p.get("event"), " ".join(str(p.get("text") or "").split())
+    return {"MESSAGE": (f"[{name}] {text}", "cyan"), "START": (f"[{name}] joined: {text[:200]}", "bold bright_yellow"),
+            "CMD_EXEC": (f"[{name}] $ {' '.join(str(p.get('command', '')).split())[:300]}", "dim"),
+            "ERROR": (f"[{name}] {text}", "red")}.get(event)
+
+
 class ConsoleSink(EventSink):
     """Direct terminal output for --nogui mode."""
 
@@ -988,6 +1002,8 @@ class ConsoleSink(EventSink):
                 self._line("[TASK COMPLETE]", colors.BOLD + colors.GREEN)
             elif kind == "SUGGESTION_QUEUED":
                 self._line("↳ queued: the agent reads it at its next step", colors.DIM)
+            elif kind == "SWARM" and (line := _swarm_line(payload)):
+                self._line(line[0], self._LOG_STYLES.get(line[1], ""))
             # STATUS_UPDATE, TOKEN_USAGE, TASK_TITLE, APPROVAL_REQUEST: TUI only
 
     def input(self, prompt: str) -> str:
@@ -1008,8 +1024,9 @@ class ConsoleSink(EventSink):
         self._at_line_start = True
         return answer
 
-    def confirm(self, command: str) -> str:
-        return self.input(f"{colors.BOLD}{colors.YELLOW}{_RUN_IT}{colors.END}" if self._color else _RUN_IT)
+    def confirm(self, command: str, agent: str = "") -> str:
+        prompt = f"[{agent}] {_RUN_IT}" if agent else _RUN_IT
+        return self.input(f"{colors.BOLD}{colors.YELLOW}{prompt}{colors.END}" if self._color else prompt)
 
     def ask(self, question: str) -> str:
         self._line(f"[QUESTION] {question}", colors.BOLD + colors.YELLOW)
@@ -1046,8 +1063,8 @@ class JsonSink(EventSink):
             raise EOFError
         return line.rstrip("\n")
 
-    def confirm(self, command: str) -> str:
-        return self.input(f"{command}\n{_RUN_IT}")
+    def confirm(self, command: str, agent: str = "") -> str:
+        return self.input(f"{f'[{agent}] ' if agent else ''}{command}\n{_RUN_IT}")
 
     def ask(self, question: str) -> str:
         self.emit("QUESTION", {"text": question})
@@ -1071,10 +1088,10 @@ class TUISink(EventSink):
         self.queue.put({"kind": kind, "payload": {
             k: _strip_ansi(v) if isinstance(v, str) else v for k, v in payload.items()}})
 
-    def confirm(self, command: str) -> str:
+    def confirm(self, command: str, agent: str = "") -> str:
         if self.auto_approve:
             return "y"
-        return self._wait_for("APPROVAL_REQUEST", {"command": command}) or "n"
+        return self._wait_for("APPROVAL_REQUEST", {"command": command, **({"agent": agent} if agent else {})}) or "n"
 
     def ask(self, question: str) -> str:
         return self._wait_for("QUESTION", {"text": question}) or ""
@@ -1229,12 +1246,16 @@ class TempleAgent:
         self._token_ratio: float | None = None  # server tokens per estimated token (see _calibrate)
         self._client = None  # made on first use (see client)
         self.tool_schemas, self.loop_tool_schemas, self.ask_schema = self._tool_schemas()
+        # Set by a Swarm on its agents: tools of its own (name -> (schema, handler(args))), a call at each
+        # step's start (the chat's news), a system-prompt note, and a refusal of task_complete ("" accepts).
+        self.extra_tools: dict[str, tuple[dict, Any]] = {}
+        self.on_step = self.finish_check = None
+        self.swarm_note = ""
+        self.swarm: Swarm | None = None  # this agent's latest swarm (run_swarm), for the TUI
 
     def _tool_schemas(self) -> tuple[list[dict], list[dict], dict]:
         """The tools offered to the model: (the usual ones, the --loop ones, ask_user)."""
-        def tool(name, description, required, **props):
-            return {"type": "function", "function": {"name": name, "description": description, "parameters": {
-                "type": "object", "properties": props, "required": required}}}
+        tool = _tool
         path = {"type": "string", "description": "File path, relative to the working directory or absolute"}
         tool_schemas = [
             tool("execute_bash", f"Execute a shell command ({_SHELL_NAME}). The working directory carries over "
@@ -1998,7 +2019,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
 - Troubleshoot errors and try alternative approaches until the objective is met.
 - The ONLY way to finish is the task_complete tool, called AFTER verifying all objectives via actual command execution and result inspection. Partial completion is not completion.
 - Do not ask the user for clarification unless you have exhausted autonomous options.
-- Before calling task_complete, verify your last actions (check file contents, run tests, confirm services).{self._loop_note()}
+- Before calling task_complete, verify your last actions (check file contents, run tests, confirm services).{self._loop_note()}{self.swarm_note}
 
 Think carefully; response quality is the highest priority.{self._project_instructions()}"""
 
@@ -2020,7 +2041,7 @@ Rules:
 - Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}{self._approval_note()}{self._limit_note()}
 - Only report conclusions from real tool output; never fabricate results.
 {self._web_note()}
-- Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self._project_instructions()}"""
+- Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self.swarm_note}{self._project_instructions()}"""
 
     def _summary_words(self, short: bool = False) -> str:
         """What the task_complete summary holds (--result-format), for the system prompt."""
@@ -2805,7 +2826,8 @@ Rules:
     def _tools(self) -> list[dict]:
         """The tool schemas the model is offered."""
         tools = self.loop_tool_schemas if self.loop_iteration else self.tool_schemas
-        return tools + [self.ask_schema] if self.ask_user else tools
+        tools = tools + [self.ask_schema] if self.ask_user else tools
+        return tools + [schema for schema, _ in self.extra_tools.values()] if self.extra_tools else tools
 
     def _stream_completion(self, params: dict, stream_display: bool, stream_label: str | None,
                            show_thinking: bool) -> dict[str, Any]:
@@ -3307,6 +3329,8 @@ Rules:
                 result = self._todo(call.get("arguments"))
             elif name == "ask_user":
                 result = self._ask(args)
+            elif name in self.extra_tools:
+                result = self.extra_tools[name][1](args)
             elif name in self.FILE_TOOLS:
                 result = self._run_file_tool(name, args, suggestions)
             elif name == "task_complete" and len(calls) + len(malformed) > 1:
@@ -3314,6 +3338,7 @@ Rules:
                           "your other tool calls.")
             elif name == "task_complete":
                 summary, problem = self._result_of(args)
+                problem = problem or (self.finish_check() if self.finish_check else "")
                 result = problem or (self._verify() if self.verify_command else None) or "Task completion accepted."
                 if not problem and not result.startswith("[VERIFY FAILED]"):
                     finish = args
@@ -3520,11 +3545,9 @@ Rules:
                 f"failed (exit {code}), so the task is NOT complete. Fix the problems, then signal completion "
                 f"again.\nOutput:\n{output}")
 
-    def run(self, user_request: str) -> str:
-        """Run the agent loop for one request until it completes, is stopped or
-        reaches max_steps. With persist_history the request extends the
-        existing conversation. Returns the outcome: "complete", "loop_complete"
-        (the --loop marker), "max_steps", "time_limit", "stopped" or "error"."""
+    def _begin(self, user_request: str) -> int:
+        """A request's start: the banner, the request in the history (a fresh one unless it persists),
+        saved. Returns the title summarizer's generation."""
         if not self._started_banner_shown:
             self._started_banner_shown = True
             self.sink.emit("SYSTEM", {"text": "[TEMPLE-AGENT STARTED]", "api_base": self.base_url,
@@ -3534,7 +3557,6 @@ Rules:
         self.sink.emit("USER_REQUEST", {"text": user_request})
         self.initial_prompt = user_request
         self._summary_generation += 1
-        generation = self._summary_generation
         request = {"role": "user", "content": user_request}
         if self.persist_history and self.conversation_history:
             self._refresh_system_prompt()
@@ -3548,7 +3570,14 @@ Rules:
             self.todos, self.cwd = [], self.start_cwd
         self._current_request = request
         self.save_session("user_request")  # the request survives even if the first call dies
+        return self._summary_generation
 
+    def run(self, user_request: str) -> str:
+        """Run the agent loop for one request until it completes, is stopped or
+        reaches max_steps. With persist_history the request extends the
+        existing conversation. Returns the outcome: "complete", "loop_complete"
+        (the --loop marker), "max_steps", "time_limit", "stopped" or "error"."""
+        generation = self._begin(user_request)
         step = empty_turns = overflow_retries = self._todo_quiet = self._json_rejections = 0
         completed, status = False, "stopped"
         self.final_summary = ""
@@ -3573,6 +3602,8 @@ Rules:
                     self._dump_conversation_history()
                 self._report_jobs()
                 self._drain_suggestions()
+                if self.on_step:
+                    self.on_step()
                 if self._context_compress(force=overflow_retries > 0):
                     self._compaction_note()
                 # Compression can split an assistant/tool pair; repair before saving/sending.
@@ -3688,6 +3719,36 @@ Rules:
         self.sink.close()
         return status
 
+    def run_swarm(self, user_request: str, size: int, timeout: float) -> str:
+        """--swarm / /swarm: *user_request* goes to a team of agents (see Swarm) instead of one; the
+        swarm's answer joins the conversation as this agent's reply. Returns the outcome, as run() does."""
+        generation = self._begin(user_request)
+        if self.task_summary_enabled:
+            threading.Thread(target=self.generate_task_summary, args=(user_request, generation),
+                             daemon=True).start()
+        usage_before, status, self.final_summary, self.swarm = dict(self.usage_totals), "error", "", None
+        self._status("swarm")
+        try:
+            self.swarm = Swarm(self, size, timeout, user_request)
+            status, answer = self.swarm.run(user_request)
+            usage = self.swarm.usage
+            self._emit_token_usage(usage["input_tokens"], usage["output_tokens"], cached=usage["cached_tokens"])
+            if answer and status != "stopped":
+                self.conversation_history.append({"role": "assistant", "content": answer})
+                self.sink.emit("LOG", {"text": answer, "style": "cyan", "markdown": True})
+                self._set_result(answer, "task_complete" if status == "complete" else status)
+        except Exception as exc:  # (OSError: no workspace) the request ends without an answer
+            self._log_error(f"[SWARM] {_describe_error(exc)}")
+        finally:
+            self.save_session("swarm_done")
+            self.sink.emit("SHUTDOWN", {"reason": "swarm_terminated", "completed": status == "complete",
+                                        "steps": self.swarm.steps() if self.swarm else 0, "status": status,
+                                        "result": self.final_summary,
+                                        "usage": {key: total - usage_before[key]
+                                                  for key, total in self.usage_totals.items()}})
+        self.sink.close()
+        return status
+
     def run_loop(self, prompt_file: str, max_iterations: int = 10) -> str:
         """Ralph loop: run the prompt file again and again, each iteration with a
         fresh context (what persists is on disk: the files, AGENTS.md, the plan,
@@ -3726,6 +3787,259 @@ Rules:
             self.loop_iteration = 0
 
 
+# --- Swarm (--swarm N, /swarm) ------------------------------------------------------
+
+_SWARM_TOOLS = {
+    "post_message": _tool("post_message", "Post a message to the team's chat: every agent reads it at its next step.",
+                          ["text"], text={"type": "string", "description": "The message: short and specific"}),
+    "spawn_agent": _tool(
+        "spawn_agent", "Start a team member: a specialized agent working in parallel, with a context of its own.",
+        ["name", "system_prompt", "task"],
+        name={"type": "string", "description": "A short unique name, e.g. developer-1"},
+        system_prompt={"type": "string", "description": "Its specialization: the role and expertise it brings "
+                                                        "(it becomes part of its system prompt)"},
+        task={"type": "string", "description": "Its assignment: what to do, which files or parts, what to deliver"}),
+    "wait_for_team": _tool(
+        "wait_for_team", "Wait until the team has news (a chat message, an agent finishing), at most `seconds`; "
+                         "returns the news and the state of every agent.", [],
+        seconds={"type": "integer", "description": "The longest wait (default 120, at most 600)"}),
+}
+
+
+class SwarmSink(EventSink):
+    """A swarm agent's sink: its events reach the main sink as SWARM events with its name (whole replies,
+    not token streams: several agents at once would interleave them); its approvals go to the main sink,
+    one at a time."""
+
+    _SHOWN = ("LOG", "ERROR", "LLM_MESSAGE", "CMD_EXEC", "CMD_COMPLETE", "STATUS_UPDATE", "RESULT")
+
+    def __init__(self, swarm: Swarm, name: str):
+        self.swarm, self.name = swarm, name
+
+    def emit(self, kind: str, payload: dict):
+        if kind == "TOKEN_USAGE" and not payload.get("estimate"):
+            self.swarm.count(payload)
+        elif kind in self._SHOWN:
+            self.swarm.event(self.name, kind, payload)
+
+    def confirm(self, command: str, agent: str = "") -> str:
+        if self.swarm.parent.auto_approve:  # (the TUI's F2 turns it on and off for the whole swarm)
+            return "y"
+        with self.swarm.approvals:
+            return self.swarm.sink.confirm(command, self.name)
+
+
+class Swarm:
+    """--swarm N / /swarm: an orchestrator agent designs a team of up to N specialized agents for one
+    request, starts them (threads, each with a context of its own) and coordinates them over a chat file;
+    its final answer is the swarm's. They can read anything but write only in the swarm's private
+    workspace, work/swarm/<id>/ (the chat is there), and /tmp: when the sandbox is on, Landlock confines
+    the orchestrator's thread and every thread and command it starts."""
+
+    def __init__(self, parent: TempleAgent, size: int, timeout: float, request: str):
+        self.parent, self.sink, self.size, self.timeout = parent, parent.sink, max(1, size), timeout
+        slug = "-".join(re.findall(r"[a-z0-9]+", request.lower())[:6])[:40] or "task"
+        self.dir = os.path.join(parent.cwd, "work", "swarm", f"{datetime.now():%Y%m%d-%H%M%S}-{slug}")
+        os.makedirs(self.dir, exist_ok=True)
+        self.channel = os.path.join(self.dir, "channel.md")
+        with open(self.channel, "w", encoding="utf-8") as f:
+            f.write(f"# The swarm's chat. Task: {' '.join(request.split())[:300]}\n"
+                    f"# One message per line, \"name: text\" (its next lines indented).\n\n")
+        self.members: dict[str, dict] = {}  # name -> agent, role, state, action, read (chat offset), thread
+        self.lock, self.approvals, self.news = threading.Lock(), threading.Lock(), threading.Condition()
+        self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
+        self.started = time.monotonic()
+
+    # The chat ---------------------------------------------------------------------
+
+    def post(self, sender: str, text: str) -> None:
+        text = "\n  ".join(line.rstrip() for line in str(text).strip().splitlines()) or "(empty)"
+        with self.lock, open(self.channel, "a", encoding="utf-8") as f:
+            f.write(f"{sender}: {text}\n")
+        self.event(sender, "MESSAGE", {"text": text})
+        with self.news:
+            self.news.notify_all()
+
+    def unread(self, name: str) -> list[str]:
+        """The chat's lines since *name* last read them, without its own."""
+        member = self.members[name]
+        with self.lock, open(self.channel, "rb") as f:
+            f.seek(member["read"])
+            new = f.read().decode("utf-8", "replace")
+            member["read"] = f.tell()
+        lines, skip = [], False
+        for line in new.splitlines():
+            if not line.startswith("  "):  # (an indented line continues the message above it)
+                skip = not line.strip() or line.startswith(("#", f"{name}:"))
+            if not skip:
+                lines.append(line)
+        return lines
+
+    def transcript(self) -> list[str]:
+        with contextlib.suppress(OSError), open(self.channel, encoding="utf-8", errors="replace") as f:
+            return [line for line in f.read().splitlines() if line.strip() and not line.startswith("#")]
+        return []
+
+    def _deliver(self, name: str) -> None:
+        """At each step: the chat's news for *name* (the orchestrator first posts what the user typed)."""
+        if name == "orchestrator":
+            for text in self.parent.take_suggestions():
+                self.post("user", text)
+        if lines := self.unread(name):
+            self.members[name]["agent"].conversation_history.append(
+                {"role": "user", "content": "[Swarm chat] New messages:\n" + "\n".join(lines)})
+
+    # The team -----------------------------------------------------------------------
+
+    def _agent(self, name: str, role: str, note: str) -> TempleAgent:
+        p, left = self.parent, self.timeout - (time.monotonic() - self.started)
+        agent = TempleAgent(
+            api_base=p.base_url, model=p.model, api_key=p.api_key, show_thinking=p.show_thinking,
+            command_timeout=p.command_timeout, max_prompt_len=p.max_prompt_len, max_output_bytes=p.max_output_bytes,
+            sink=SwarmSink(self, name), max_steps=p.max_steps, compress_algorithm=p.compress_algorithm,
+            compress_target=p.compress_target, fast=p.fast, reasoning_effort=p.reasoning_effort,
+            sandbox_enabled=p.sandbox_enabled, sandbox_write_dir=self.dir, sandbox_read=p.sandbox_read,
+            sandbox_write=[self.dir, tempfile.gettempdir()], sandbox_ports=p.sandbox_ports,
+            auto_approve_reads=p.auto_approve_reads, no_approver=p.no_approver, time_limit=max(60.0, left))
+        agent.client, agent.max_tokens, agent.sampling = p.client, p.max_tokens, dict(p.sampling)
+        agent.task_summary_enabled, agent.start_cwd = False, p.cwd
+        agent.resume_event = p.resume_event  # (/pause holds the whole team)
+        agent.swarm_note, agent.on_step = note, lambda: self._deliver(name)
+        agent.extra_tools = {"post_message": (_SWARM_TOOLS["post_message"], lambda args: self._post(name, args))}
+        self.members[name] = {"name": name, "role": role, "agent": agent, "state": "running", "action": "",
+                              "read": 0, "thread": None}
+        return agent
+
+    def _run_member(self, name: str, task: str) -> None:
+        member = self.members[name]
+        agent = member["agent"]
+        try:
+            status = agent.run(task)
+        except Exception as exc:  # one agent crashing must not take the team down
+            status, agent.final_summary = "error", f"crashed: {exc!r}"
+        member["state"] = status
+        if name != "orchestrator":
+            self.post(name, f"[finished: {status}] {agent.final_summary or '(no summary)'}")
+
+    def _lead(self, request: str) -> None:
+        """The orchestrator's thread: limited to writing in the workspace and /tmp, with all it starts."""
+        if self.parent.sandbox_enabled:
+            try:
+                _landlock(None, [self.dir, tempfile.gettempdir(), "/tmp"]).apply()
+            except Exception as exc:
+                self.event("orchestrator", "ERROR", {"text": f"[SWARM] writes could not be limited: {exc}"})
+        self._run_member("orchestrator", request)
+
+    def run(self, request: str) -> tuple[str, str]:
+        """(the orchestrator's outcome, the swarm's answer)."""
+        orch = self._agent("orchestrator", "designs the team, coordinates it and answers", self._lead_note())
+        orch.time_limit += 300  # after the team's time is up: a few minutes to check its work and answer
+        orch.extra_tools.update(spawn_agent=(_SWARM_TOOLS["spawn_agent"], self._spawn),
+                                wait_for_team=(_SWARM_TOOLS["wait_for_team"], self._wait))
+        orch.finish_check = self._still_working
+        lead = threading.Thread(target=self._lead, args=(request,), daemon=True, name="swarm-orchestrator")
+        lead.start()
+        while lead.is_alive() and not self.parent.stop_event.wait(0.3):
+            pass
+        self.stop()  # stopped by the user, or the orchestrator is done: nobody works on
+        for thread in [lead, *(m["thread"] for m in list(self.members.values()) if m["thread"])]:
+            thread.join(30)
+        status = "stopped" if self.parent.stop_event.is_set() else self.members["orchestrator"]["state"]
+        return status, orch.final_summary
+
+    def stop(self) -> None:
+        for member in list(self.members.values()):
+            if member["state"] == "running":
+                member["agent"].request_stop()
+
+    def steps(self) -> int:
+        return self.members["orchestrator"]["agent"].step_count if "orchestrator" in self.members else 0
+
+    def event(self, name: str, kind: str, payload: dict) -> None:
+        """An agent's event: its latest action for the team view, then a SWARM event for the main sink."""
+        member = self.members.get(name)
+        if member is not None and kind in ("CMD_EXEC", "LLM_MESSAGE"):
+            member["action"] = " ".join(str(payload.get("command") or payload.get("text") or "").split())[:300]
+        self.sink.emit("SWARM", {**payload, "agent": name, "event": kind})
+
+    def count(self, usage: dict) -> None:
+        with self.lock:
+            for key in self.usage:
+                self.usage[key] += usage.get(key, 0) or 0
+
+    def status_text(self) -> str:
+        rows = [f"- {m['name']}: " + (f"working · {m['action'][:120] or 'starting'}" if m["state"] == "running"
+                                     else f"{m['state']} · {(m['agent'].final_summary or '')[:400]}")
+                for m in list(self.members.values()) if m["name"] != "orchestrator"]
+        return "Team:\n" + ("\n".join(rows) or "nobody yet: start agents with spawn_agent")
+
+    # The orchestrator's tools ---------------------------------------------------------
+
+    def _post(self, name: str, args: dict) -> str:
+        text = str(args.get("text") or "").strip()
+        if not text:
+            return "ERROR: post_message needs a 'text' string."
+        self.post(name, text)
+        return "Posted to the chat."
+
+    def _spawn(self, args: dict) -> str:
+        name = "-".join(re.findall(r"[a-z0-9]+", str(args.get("name") or "").lower()))[:30]
+        role, task = (str(args.get(key) or "").strip() for key in ("system_prompt", "task"))
+        workers = len(self.members) - 1
+        if not (name and role and task):
+            return "ERROR: spawn_agent needs a name, a system_prompt and a task."
+        if workers >= self.size:
+            return f"Not started: the team is full ({self.size} agents). Give the work to one of them on the chat."
+        if name in self.members or name == "user":
+            return f"Not started: the name {name} is taken."
+        agent = self._agent(name, role, self._member_note(name, role))
+        thread = self.members[name]["thread"] = threading.Thread(target=self._run_member, args=(name, task),
+                                                                 daemon=True, name=f"swarm-{name}")
+        thread.start()
+        self.event(name, "START", {"text": role})
+        return (f"Started {name} ({workers + 1} of at most {self.size}) with its task; it reads the chat at every "
+                f"step. Its {agent.time_limit / 60:.0f} minutes run out at the swarm's deadline.")
+
+    def _wait(self, args: dict) -> str:
+        try:
+            seconds = min(600, max(5, int(args.get("seconds") or 120)))
+        except (TypeError, ValueError):
+            seconds = 120
+        end, orch = time.monotonic() + seconds, self.members["orchestrator"]
+        with self.news:  # (2 s polls: a message appended with echo >> notifies nobody)
+            while (os.path.getsize(self.channel) <= orch["read"] and not orch["agent"].stop_event.is_set()
+                   and time.monotonic() < end):
+                self.news.wait(min(2.0, max(0.0, end - time.monotonic())))
+        lines = self.unread("orchestrator")
+        return ("New on the chat:\n" + "\n".join(lines) if lines else f"No news in {seconds} s.") + "\n\n" \
+            + self.status_text()
+
+    def _still_working(self) -> str:
+        busy = [m["name"] for m in list(self.members.values()) if m["name"] != "orchestrator" and m["state"] == "running"]
+        return (f"Not accepted: {', '.join(busy)} still working. Call wait_for_team until they finish (or ask them on "
+                f"the chat to wrap up), then task_complete." if busy else "")
+
+    # The system-prompt notes -------------------------------------------------------------
+
+    def _lead_note(self) -> str:
+        return f"""
+
+**Swarm orchestrator:** you lead a team of up to {self.size} agents working in parallel on the user's request, each with a context of its own, all on this machine. You design the team, coordinate it and give the final answer.
+- First understand the task (read the relevant code), then design the team it needs: as few agents as its size and complexity warrant, at most {self.size}, each specialized (e.g. researcher, architect, developer, bug fixer, tester, reviewer, documenter). Start each with spawn_agent: a short name (developer-1), a system prompt making it an expert in its role, and a concrete task (what to do, which files, what to deliver). Split the work so no two agents edit the same file at once.
+- Everyone, you included, can read anything but write only in the swarm's private workspace {self.dir} and in /tmp: everything else is read-only (Permission denied), so keep every file there. To change the project, have the team work on a copy in the workspace and deliver the change as a patch file there: git clone -q {self.parent.cwd} {self.dir}/repo in a git repository, else rsync -a --exclude=work {self.parent.cwd}/ {self.dir}/repo/ (the workspace is inside the project: a plain cp -r would copy it into itself).
+- The team chats in {self.channel}: post_message reaches everyone, so post the plan first (everyone reads the chat when they start); the team's messages reach you at every step. To wait for news (messages, agents finishing) call wait_for_team instead of polling. Messages from "user" come from the person who asked: follow them.
+- Steer the team on the chat: answer questions, settle conflicts, reassign work. When every agent has finished, check the result yourself (run the tests in the copy, read the patch), then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it)."""
+
+    def _member_note(self, name: str, role: str) -> str:
+        return f"""
+
+**Swarm:** you are {name}, one of a team of agents led by the orchestrator, working in parallel on one task.
+**Your role (from the orchestrator):** {role}
+- You can read anything but write only in the swarm's private workspace {self.dir} and in /tmp: keep every file there (no work/ directories elsewhere).
+- The team chats in {self.channel} (read it when you start: it has the plan): the others' messages reach you at every step, and post_message sends yours to everyone. Post briefly what you work on, findings the others need, and questions; agree on the chat before editing a file another agent works on.
+- Do your part only. When it is done and verified, call task_complete with what you did and where the results are: it goes to the chat for the orchestrator."""
+
+
 # --- The TUI --------------------------------------------------------------------
 
 if _TEXTUAL_AVAILABLE:
@@ -3735,7 +4049,7 @@ if _TEXTUAL_AVAILABLE:
     _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+")
     _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     _SLASH_COMMANDS = ("/help", "/autoapprove", "/aa", "/approve", "/reject", "/suggest ", "/clear", "/new",
-                       "/session", "/reload", "/copy", "/todo", "/loop ", "/stop", "/pause", "/resume", "/unpause", "/newtab", "/closetab", "/tab ",
+                       "/session", "/reload", "/copy", "/todo", "/loop ", "/stop", "/pause", "/resume", "/unpause", "/newtab", "/closetab", "/tab ", "/swarm ",
                        "/ask", "/settings", "/config", "/quit", "/exit")
     # Palette (Norton Commander blues).
     _C_USER, _C_ANSWER, _C_THINK = "bold #ffff5f", "#87d7ff", "italic #b2b28a"
@@ -5245,7 +5559,7 @@ if _TEXTUAL_AVAILABLE:
                     callback()
                     return
 
-    _PANES = ("status", "shell", "tools", "help")  # the right panel's tabs, in F3 order
+    _PANES = ("status", "shell", "tools", "help", "swarm")  # the right panel's tabs, in F3 order (swarm: once used)
     _CMD_ROWS = 3  # rows a tool call takes at most in the agent log (a click shows the rest)
     _CMD_FOLD_LINES = 200  # output lines a tool call's fold in the agent log keeps (the Tools pane has all)
     _RESULT_RE = re.compile(r"Command executed with exit code (-?\d+)\.\nOutput:\n?(.*)\Z", re.S)
@@ -5709,7 +6023,7 @@ if _TEXTUAL_AVAILABLE:
             text = self._begin()
             tab = self.app.tab
             active = tab.pane if tab else "status"
-            for pane in _PANES:
+            for pane in tab.panes() if tab else _PANES[:-1]:
                 label = f" {pane.title()} "
                 if tab and pane != active and pane == "status" and tab.unseen_changes():
                     label = f" Status ({tab.unseen_changes()}) "
@@ -5890,9 +6204,9 @@ if _TEXTUAL_AVAILABLE:
                     Binding("a", "decide('always')", show=False),
                     Binding("escape,ctrl+c", "decide('no')", show=False)]
 
-        def __init__(self, command: str, said: str = ""):
+        def __init__(self, command: str, said: str = "", agent: str = ""):
             super().__init__()
-            self.command = command
+            self.command, self.agent = command, agent  # agent: the swarm agent asking
             self.tool = command.partition(" ")[0]  # a file tool's name (its calls start with it)
             said = " ".join(said.replace("`", "").replace("**", "").split())  # what the agent said with the call
             self.said = said if len(said) <= 180 else said[:179] + "…"
@@ -5914,8 +6228,8 @@ if _TEXTUAL_AVAILABLE:
         def compose(self) -> ComposeResult:
             with Vertical(id="approval"):
                 file_tool = self.tool in TempleAgent.FILE_TOOLS
-                yield Static(Text("The agent wants to " + ("use a file tool:" if file_tool else "run this command:"),
-                                  style="bold #ffd75f"))
+                yield Static(Text(f"{self.agent or 'The agent'} wants to "
+                                  + ("use a file tool:" if file_tool else "run this command:"), style="bold #ffd75f"))
                 if self.said:
                     yield Static(Text(self.said, style="italic #c8d0e0"), id="approval-said")
                 with VerticalScroll(id="approval-cmd"):
@@ -6092,6 +6406,7 @@ if _TEXTUAL_AVAILABLE:
         ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /settings  /clear (/new)  /session  /reload  /copy  /todo  /stop  /pause (/resume, /unpause)  "
                      "/quit (/exit)  "
                      "·  /loop [file] runs a ralph loop over a prompt file (default PROMPT.md)  "
+                     "·  /swarm [N] task: a team of up to N agents (default 5) works on task  "
                      "·  /newtab  /closetab  /tab N  "
                      "·  /approve  /reject  /suggest <text> answer a pending approval"),
     )
@@ -6285,6 +6600,48 @@ if _TEXTUAL_AVAILABLE:
                     for action in build_parser()._actions
                     if action.option_strings and action.help != argparse.SUPPRESS]
 
+    class SwarmPane(VerticalScroll):
+        """The right panel's Swarm tab, once its agent tab ran a swarm: the team (each agent's state, step and
+        latest action) and the team's chat."""
+
+        def __init__(self, tab: AgentTab, **kwargs):
+            super().__init__(**kwargs)
+            self.tab, self._next = tab, 0.0
+
+        def compose(self) -> ComposeResult:
+            yield Static()
+
+        def update(self, force: bool = False) -> None:
+            now = time.monotonic()
+            if not self.is_mounted or (not force and now < self._next):
+                return
+            self._next, swarm, text = now + 0.5, self.tab.agent.swarm, Text()
+            if swarm is None:
+                text.append(" Starting the swarm…", _C_DIM)
+            else:
+                members = list(swarm.members.values())
+                working = sum(m["state"] == "running" for m in members[1:])
+                text.append(" Team", "bold #ffff5f").append(
+                    f" · {working} of {len(members) - 1} working · {_fmt_secs(now - swarm.started)}\n", "#87d7ff")
+                for m in members:
+                    running = m["state"] == "running"
+                    mark, color = ("●", "#ffd75f") if running else ("✓", _C_OK) if m["state"] == "complete" else ("✗", _C_FAIL)
+                    text.append(f" {mark} ", color).append(m["name"], "bold #e5e5e5").append(
+                        f" · step {m['agent'].step_count}" + ("" if running else f" · {m['state']}") + "\n", _C_DIM)
+                    text.append(f"   {(m['action'] or m['role'])[:300]}\n", "#c8d0e0")
+                text.append("\n Chat", "bold #ffff5f").append(
+                    f" · {os.path.relpath(swarm.channel, self.tab.agent.start_cwd)}\n", "#87d7ff")
+                for line in swarm.transcript()[-400:]:
+                    name, sep, rest = line.partition(": ")
+                    if sep and not line.startswith(" "):
+                        text.append(f" {name}", "bold #87d7ff").append(f": {rest}\n", "#e5e5e5")
+                    else:
+                        text.append(f" {line}\n", "#e5e5e5")
+            at_end = self.scroll_y >= self.max_scroll_y - 1
+            self.query_one(Static).update(text)
+            if at_end:  # following the chat
+                self.call_after_refresh(self.scroll_end, animate=False)
+
     class AgentTab:
         """One agent of the TUI: its TempleAgent (own session file, lock, queue
         and thread), its panes (agent log, console, shell) and run state. Its
@@ -6308,6 +6665,8 @@ if _TEXTUAL_AVAILABLE:
             self.shell = ShellWidget(id=f"shell-widget-{self.uid}")
             self.status = StatusPane(self, id=f"status-pane-{self.uid}")
             self.help = HelpPane(id=f"help-pane-{self.uid}")
+            self.swarm_pane = SwarmPane(self, id=f"swarm-pane-{self.uid}")
+            self.swarm_used = False  # a swarm ran in this tab: its Swarm pane is listed
             for widget in self.widgets:
                 widget.display = False
             self.pane = "status"  # what the right panel shows for this tab: one of _PANES
@@ -6323,6 +6682,7 @@ if _TEXTUAL_AVAILABLE:
             self.retry_text = self.current_command = ""
             self._run_started = self._cmd_started = time.monotonic()
             self.pending_approval: str | None = None  # a command waiting for the user's verdict
+            self.pending_agent = ""  # the swarm agent that asks for it ("": this tab's agent)
             self.pending_question: str | None = None  # an ask_user question waiting for the user's answer
             self.queued_suggestions: list[str] = []  # shown when typed, not read by the agent yet
             self.draft = ""  # the prompt text while another tab is on screen
@@ -6337,11 +6697,16 @@ if _TEXTUAL_AVAILABLE:
 
         @property
         def widgets(self) -> tuple:
-            return self.agent_log, self.console_log, self.shell, self.status, self.help
+            return self.agent_log, self.console_log, self.shell, self.status, self.help, self.swarm_pane
 
         @property
         def right_pane(self) -> Widget:
-            return {"status": self.status, "shell": self.shell, "help": self.help}.get(self.pane, self.console_log)
+            return {"status": self.status, "shell": self.shell, "help": self.help,
+                    "swarm": self.swarm_pane}.get(self.pane, self.console_log)
+
+        def panes(self) -> tuple:
+            """The right panel's tabs for this agent tab: the Swarm tab once it ran a swarm."""
+            return _PANES if self.swarm_used else _PANES[:-1]
 
         def unseen_changes(self) -> int:
             return max(0, len(self.agent.changes) - self.changes_seen)
@@ -6400,7 +6765,7 @@ if _TEXTUAL_AVAILABLE:
                 log.write_line(f"[SESSION] Could not restore the session: {exc}", _C_FAIL)
             if restored:
                 self.reopen_at = self.agent.selected_at  # the latest is the tab on screen at the last exit
-                self.pane = self.agent.pane if self.agent.pane in _PANES else self.pane
+                self.pane = self.agent.pane if self.agent.pane in _PANES[:-1] else self.pane
                 self.render_history()
             log.write_line("Commands run automatically (auto-approve is ON; F2 toggles)." if self.auto_approve
                            else "Every command asks for approval (F2 or /aa turns on auto-approve).",
@@ -6500,14 +6865,19 @@ if _TEXTUAL_AVAILABLE:
             else:
                 callback()
 
-        def start(self, prompt: str, loop_file: str = "") -> None:
+        def start(self, prompt: str, loop_file: str = "", swarm: int = 0) -> None:
+            """Run the agent on *prompt* (a --loop over *loop_file*; with *swarm*, a swarm of that size)."""
+            if swarm:
+                self.swarm_used = True
+                if self is self.app.tab:
+                    self.app.show_pane("swarm", focus=False)
             self.agent.stop_event.clear()
             self.agent.pause(False)
             self.agent.persist_history = True
             self.step = 0
             self._run_started = time.monotonic()
             self.set_phase("thinking")
-            self.thread = threading.Thread(target=self._main, args=(prompt, loop_file), daemon=True,
+            self.thread = threading.Thread(target=self._main, args=(prompt, loop_file, swarm), daemon=True,
                                            name=f"aic-agent-{self.uid}")
             self.thread.start()
 
@@ -6519,10 +6889,12 @@ if _TEXTUAL_AVAILABLE:
             else:
                 self.start("", loop_file=os.path.abspath(path))
 
-        def _main(self, prompt: str, loop_file: str = "") -> None:
+        def _main(self, prompt: str, loop_file: str = "", swarm: int = 0) -> None:
             try:
                 if loop_file:
                     self.agent.run_loop(loop_file, self.args.max_iterations)
+                elif swarm:
+                    self.agent.run_swarm(prompt, swarm, getattr(self.args, "swarm_timeout", 3600))
                 else:
                     self.agent.run(prompt)
             except BaseException as exc:  # never let the thread die silently
@@ -6540,6 +6912,8 @@ if _TEXTUAL_AVAILABLE:
             self._drain_events()
             if self.pane == "status" and self is self.app.tab:
                 self.status.update()
+            elif self.pane == "swarm" and self is self.app.tab:
+                self.swarm_pane.update()
             if self.thread is not None and not self.thread.is_alive():
                 self._drain_events()
                 self._on_finished()
@@ -6606,6 +6980,9 @@ if _TEXTUAL_AVAILABLE:
                 self._command_output(text)
                 self.cmd_tail = (self.cmd_tail + text)[-4096:]
                 self.tools_unseen = self.pane != "tools"
+            elif kind == "SWARM":
+                if line := _swarm_line(p):
+                    self.agent_log.write_line(line[0], _LOG_STYLES.get(line[1], "#c8d0e0"))
             elif kind == "CHANGES":
                 if self.pane == "status" and self is self.app.tab:  # seen as it happens
                     self.changes_seen = len(self.agent.changes)
@@ -6676,7 +7053,7 @@ if _TEXTUAL_AVAILABLE:
                 self.app._question_asked(self)
             elif kind == "APPROVAL_REQUEST":
                 self.set_phase("approval")
-                self.pending_approval = p.get("command", "")
+                self.pending_approval, self.pending_agent = p.get("command", ""), p.get("agent", "")
                 self.app._approval_requested(self)
             elif kind == "CMD_COMPLETE":
                 code, output = p.get("exit_code"), p.get("output") or ""
@@ -6836,8 +7213,8 @@ if _TEXTUAL_AVAILABLE:
         #status-bar { height: 1; background: #06989a; color: #000000; }
         #fkeys { height: 1; background: #000000; }
         StatusPane { border: solid #6f8fc0; height: 1fr; background: #12488b; }
-        HelpPane { border: solid #6f8fc0; height: 1fr; background: #12488b; padding: 0 1; }
-        HelpPane:focus { border: double #87d7ff; }
+        HelpPane, SwarmPane { border: solid #6f8fc0; height: 1fr; background: #12488b; padding: 0 1; }
+        HelpPane:focus, SwarmPane:focus { border: double #87d7ff; }
         HelpPane .url:hover { background: #0b2f5e; }
         StatusPane:focus-within { border: double #87d7ff; }
         StatusPane .head { height: 1; background: #0b2f5e; }
@@ -6876,6 +7253,7 @@ if _TEXTUAL_AVAILABLE:
             super().__init__()
             self.args = args
             self.history = history or PromptHistory()
+            self._first_swarm = getattr(args, "swarm", 0) or 0  # --swarm: the session's first request is a swarm
             self.tabs: list[AgentTab] = []
             self.tab: AgentTab | None = None  # the one on screen
             self._approval_screen: ApprovalScreen | None = None
@@ -6980,7 +7358,7 @@ if _TEXTUAL_AVAILABLE:
             tab = AgentTab(self, session_file, instance_number, session_msg)
             self.tabs.append(tab)
             await self.query_one("#agent-stack").mount(tab.agent_log)
-            await self.query_one("#switcher").mount(tab.status, tab.console_log, tab.shell, tab.help)
+            await self.query_one("#switcher").mount(tab.status, tab.console_log, tab.shell, tab.help, tab.swarm_pane)
             tab.start_up()
             if select:
                 self.select_tab(tab)
@@ -7133,6 +7511,8 @@ if _TEXTUAL_AVAILABLE:
             if tab is not self.tab or tab.pending_approval is None or self._approval_screen is not None:
                 return
 
+            agent = tab.pending_agent
+
             def done(result) -> None:
                 if self._approval_screen is screen:
                     self._approval_screen = None
@@ -7150,10 +7530,10 @@ if _TEXTUAL_AVAILABLE:
                     tab.show_queued_suggestion(suggestion)  # the agent reads it after the turn's other calls
                 else:
                     tab.agent_log.write_outside_fold(lambda: tab.agent_log.write_line("  ✗ rejected", "#ffd75f"))
-                tab.set_phase("running" if approved else "thinking")
-            said = next((_content_text(m.get("content")) for m in reversed(tab.agent.conversation_history)
-                         if m.get("role") == "assistant"), "")  # (its turn: the agent waits for this answer)
-            screen = self._approval_screen = ApprovalScreen(tab.pending_approval, said)
+                tab.set_phase("swarm" if agent else "running" if approved else "thinking")
+            said = "" if agent else next((_content_text(m.get("content")) for m in reversed(tab.agent.conversation_history)
+                                          if m.get("role") == "assistant"), "")  # (its turn: the agent waits for this)
+            screen = self._approval_screen = ApprovalScreen(tab.pending_approval, said, agent)
             self.push_screen(screen, done)
 
         def _approval_closed(self, tab: AgentTab) -> None:
@@ -7255,7 +7635,22 @@ if _TEXTUAL_AVAILABLE:
             if self.tab.busy():
                 self.tab.queue_suggestion(text)
                 return
-            self.tab.start(text)
+            swarm, self._first_swarm = self._first_swarm, 0  # --swarm: the session's first request
+            self.tab.start(text, swarm=swarm)
+
+        def _start_swarm(self, arg: str) -> None:
+            """/swarm [N] TASK: a swarm of up to N agents (default: --swarm's, else 5) works on TASK."""
+            first, _, rest = arg.partition(" ")
+            size, task = ((int(first), rest.strip()) if first.isdigit() and int(first) > 0
+                          else (getattr(self.args, "swarm", 0) or 5, arg))
+            if not task:
+                self.agent_log.write_line("Usage: /swarm [N] TASK: a team of up to N agents (default 5) works on "
+                                          "TASK; its answer joins the conversation.", _C_FAIL)
+            elif self.tab.busy():
+                self.agent_log.write_line("Stop the agent (F9) before starting a swarm.", _C_FAIL)
+            else:
+                self.history.add(f"/swarm {arg}")
+                self.tab.start(task, swarm=size)
 
         def _slash_command(self, text: str) -> None:
             command, _, arg = text.partition(" ")
@@ -7269,7 +7664,7 @@ if _TEXTUAL_AVAILABLE:
                 "/session": self._report_session, "/reload": self._reload_session,
                 "/copy": self._copy_answer, "/todo": self._report_todos, "/stop": self.action_stop,
                 "/pause": self.action_pause, "/resume": resume, "/unpause": resume,
-                "/loop": lambda: self.tab.start_loop(arg or "PROMPT.md"),
+                "/loop": lambda: self.tab.start_loop(arg or "PROMPT.md"), "/swarm": lambda: self._start_swarm(arg),
                 "/newtab": lambda: self.call_later(self.action_new_tab), "/closetab": self.action_close_tab,
                 "/tab": lambda: self.action_select_tab(int(arg)) if arg.isdigit() else self.agent_log.write_line(
                     f"Usage: /tab N (1-{len(self.tabs)})", _C_FAIL),
@@ -7509,7 +7904,8 @@ if _TEXTUAL_AVAILABLE:
             self.query_one("#tabs", PaneTabs).refresh()
 
         def action_toggle_pane(self) -> None:
-            self.show_pane(_PANES[(_PANES.index(self.tab.pane) + 1) % len(_PANES)])
+            panes = self.tab.panes()
+            self.show_pane(panes[(panes.index(self.tab.pane) + 1) % len(panes)])
 
         def action_copy(self) -> None:
             text = self.screen.get_selected_text()
@@ -7764,7 +8160,7 @@ if _TEXTUAL_AVAILABLE:
             return out
 
     _TOS_LABELS = {"agent-log": "agent", "console-log": "tools", "shell-widget": "term", "status-pane": "status",
-                   "help-pane": "help"}  # pane (by widget id) -> its name on its left border
+                   "help-pane": "help", "swarm-pane": "swarm"}  # pane (by widget id) -> its name on its left border
     _widget_render_lines = Widget.render_lines
 
     def _tos_render_lines(widget, crop) -> list:
@@ -7815,14 +8211,14 @@ if _TEXTUAL_AVAILABLE:
     Splitter:hover, Splitter.-drag {{ color: {_B} !important; background: {_Y} !important; }}
     #panels.-joined #agent-stack > OutputLog {{ border-right: none !important; }}
     #panels.-joined #switcher > * {{ border-left: none !important; }}
-    OutputLog, ShellWidget, StatusPane, HelpPane, PromptArea, FindBar {{
+    OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, PromptArea, FindBar {{
         background: {_W} !important; color: {_B} !important; border: double {_K} !important; }}
-    OutputLog, ShellWidget, StatusPane, HelpPane, PromptArea, FindBar, TodoPanel, #switcher-box, #models,
+    OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, PromptArea, FindBar, TodoPanel, #switcher-box, #models,
     #approval, #quit, #search, #settings, #help {{ border-title-color: {_B} !important;
         border-title-background: {_L} !important; border-title-style: bold !important;
         border-subtitle-color: {_B} !important; border-subtitle-background: {_L} !important; }}
     PromptArea {{ border-title-color: #001400 !important; }}
-    OutputLog:focus, ShellWidget:focus, StatusPane:focus-within, HelpPane:focus, PromptArea:focus,
+    OutputLog:focus, ShellWidget:focus, StatusPane:focus-within, HelpPane:focus, SwarmPane:focus, PromptArea:focus,
     ContextScreen OutputLog {{ border: double {_K} !important; }}
     StatusPane OutputLog, StatusPane OutputLog:focus {{ border: none !important; }}
     PromptArea .text-area--cursor-line {{ background: {_W} !important; }}
@@ -7904,6 +8300,24 @@ def _custom_limits(read, write, ports) -> bool:
     return not (read is None and write is None and ports is None)
 
 
+def _landlock(read: list[str] | None, write: list[str]):
+    """A Landlock ruleset (py-landlock), not applied yet: execution anywhere; reads anywhere, or only from
+    *read*, *write* and _system_read_paths(); writes only to *write* and /dev (PTYs need /dev, /dev/pts)."""
+    from py_landlock import AccessFs, Landlock
+    file_rights = AccessFs.EXECUTE | AccessFs.READ_FILE | AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.IOCTL_DEV
+    ll = Landlock(strict=False).allow_execute("/").allow_all_network().allow_all_scope()
+
+    def allow(paths: list[str], access) -> None:  # a file takes only the rights that apply to files
+        for path in paths:
+            if os.path.exists(path):
+                ll.add_path_rule(path, access=access if os.path.isdir(path) else access & file_rights)
+    allow(["/"] if read is None else [*read, *write, *_system_read_paths()], AccessFs.READ_FILE | AccessFs.READ_DIR)
+    allow([*write, "/dev", "/dev/pts"], AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.MAKE_REG
+          | AccessFs.MAKE_DIR | AccessFs.MAKE_SYM | AccessFs.REMOVE_FILE | AccessFs.REMOVE_DIR)
+    ll.add_path_rule("/dev", "/dev/pts", "/dev/tty", access=AccessFs.IOCTL_DEV)
+    return ll
+
+
 def enable_sandbox(read: list[str] | None = None, write: list[str] | None = None,
                    ports: list[int] | None = None) -> tuple[bool, str]:
     """Apply a Landlock sandbox (Linux, py-landlock): writes only to *write* (default: the cwd
@@ -7916,24 +8330,14 @@ def enable_sandbox(read: list[str] | None = None, write: list[str] | None = None
     if sys.platform != "linux":
         return False, "[SANDBOX] Not running on Linux; no OS-level sandbox applied"
     try:
-        from py_landlock import AccessFs, AccessNet, Landlock
+        from py_landlock import AccessNet
         from py_landlock.landlock_sys import NetPortAttr, RulesetAttr, add_rule, create_ruleset, restrict_self
     except ImportError:
         return False, "[SANDBOX] py-landlock not installed; running unsandboxed"
     custom = _custom_limits(read, write, ports)
     write = [os.getcwd(), "/tmp"] if write is None else write
-    file_rights = AccessFs.EXECUTE | AccessFs.READ_FILE | AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.IOCTL_DEV
     try:
-        ll = Landlock(strict=False).allow_execute("/").allow_all_network().allow_all_scope()
-
-        def allow(paths: list[str], access) -> None:  # a file takes only the rights that apply to files
-            for path in paths:
-                if os.path.exists(path):
-                    ll.add_path_rule(path, access=access if os.path.isdir(path) else access & file_rights)
-        allow(["/"] if read is None else [*read, *write, *_system_read_paths()], AccessFs.READ_FILE | AccessFs.READ_DIR)
-        allow([*write, "/dev", "/dev/pts"], AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.MAKE_REG
-              | AccessFs.MAKE_DIR | AccessFs.MAKE_SYM | AccessFs.REMOVE_FILE | AccessFs.REMOVE_DIR)
-        ll.add_path_rule("/dev", "/dev/pts", "/dev/tty", access=AccessFs.IOCTL_DEV)
+        ll = _landlock(read, write)
         if ports is not None and ll.abi_version < 4:
             return False, "[SANDBOX] Landlock on this kernel cannot restrict the network (it needs Linux 6.7)"
         ll.apply()
@@ -8242,6 +8646,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "on failure its output goes back to the model")
     parser.add_argument("--json", action="store_true",
                         help="Emit every event as a JSON line on stdout (implies --nogui)")
+    parser.add_argument("--swarm", type=int, default=0, metavar="N",
+                        help="Experimental: the first request goes to a swarm: an orchestrator agent designs a team "
+                             "of up to N specialized agents that work on it in parallel, talking over a chat file, "
+                             "and its answer joins the conversation. They write only in their private workspace, "
+                             "work/swarm/<id>/, and /tmp. Later requests run normally; in the TUI, /swarm [N] TASK "
+                             "starts another swarm")
+    parser.add_argument("--swarm-timeout", type=_seconds, default=3600, metavar="SECONDS",
+                        help="Wall-clock limit of each swarm agent (default: 3600)")
     parser.add_argument("--steer", action="store_true",
                         help="--nogui: steer from stdin even when it is not a terminal (from a terminal it always "
                              "does): a line answers an open approval or question, otherwise the agent reads it "
@@ -8314,6 +8726,7 @@ def _run_nogui(args) -> None:
     _on_signals(save_then_reraise)
     try:
         status = (commander.run_loop(os.path.abspath(args.loop), args.max_iterations) if args.loop
+                  else commander.run_swarm(" ".join(args.request), args.swarm, args.swarm_timeout) if args.swarm
                   else commander.run(" ".join(args.request)))
     except KeyboardInterrupt:
         commander._log("[INTERRUPTED] Temple Agent stopped by user")
@@ -8337,6 +8750,8 @@ def main():
     args.sandbox_write = _sandbox_paths(parser, "--sandbox-write", args.sandbox_write)
     args.sandbox_ports = [] if args.sandbox_disable_network else _sandbox_ports(parser, args.sandbox_allow_ports)
     sandbox_custom = _custom_limits(args.sandbox_read, args.sandbox_write, args.sandbox_ports)
+    if args.swarm < 0 or (args.swarm and args.loop):
+        parser.error("--swarm takes a number of agents, and cannot be used with --loop")
     if sandbox_custom and args.disable_sandbox:
         parser.error("--sandbox-read, --sandbox-write, --sandbox-allow-ports and --sandbox-disable-network "
                      "cannot be used with --disable-sandbox")

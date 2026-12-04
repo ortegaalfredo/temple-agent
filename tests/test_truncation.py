@@ -3613,6 +3613,129 @@ class TestRunner:
         time.sleep(0.05)
         os.close(r)
 
+    def test_swarm(self):
+        """--swarm / /swarm: an orchestrator starts a team, which talks over the chat file, writes only in the
+        swarm's workspace (and /tmp), and whose answer joins the main conversation; the user steers it."""
+        import re as _re
+        import shutil as _shutil
+        import tempfile as _tempfile
+        from types import SimpleNamespace as NS
+        base = os.path.join(os.path.expanduser("~"), ".cache")  # outside /tmp and /dev, where swarms may write
+        try:
+            os.makedirs(base, exist_ok=True)
+            project = os.path.realpath(_tempfile.mkdtemp(prefix="temple-swarm-test-", dir=base))
+        except OSError:
+            base, project = None, os.path.realpath(_tempfile.mkdtemp())
+        main = self.make_commander()
+        main.cwd = main.start_cwd = project
+        main.sandbox_enabled = bool(base and aic.sys.platform == "linux")  # the swarm's writes are confined
+
+        def call(name, args, i=0):
+            return {"id": f"{name}{i}{time.monotonic_ns()}", "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)}}
+
+        def reply(content="", calls=()):
+            msg = NS(content=content, tool_calls=None, reasoning_content=None)
+            chunks = [NS(usage=None, choices=[NS(finish_reason="stop", delta=msg)])] if content else []
+            for i, c in enumerate(calls):
+                tc = NS(index=i, id=c["id"], function=NS(name=c["function"]["name"], arguments=c["function"]["arguments"]))
+                chunks.append(NS(usage=None, choices=[NS(finish_reason=None, delta=NS(content=None, tool_calls=[tc],
+                                                                                     reasoning_content=None))]))
+            return chunks + [NS(usage=NS(prompt_tokens=100, completion_tokens=10), choices=[])]
+
+        class Team:
+            """One fake endpoint for every agent: it answers by the name in the system prompt."""
+            def __init__(self):
+                self.chat = self.completions = self
+                self.prompts = {}
+
+            def create(self, **params):
+                msgs = params["messages"]
+                system = msgs[0]["content"]
+                name = ("orchestrator" if "Swarm orchestrator" in system
+                        else _re.search(r"\*\*Swarm:\*\* you are (\S+),", system).group(1))
+                self.prompts[name] = system
+                turn = sum(m["role"] == "assistant" for m in msgs)
+                seen = " ".join(str(m.get("content")) for m in msgs)
+                workspace = _re.search(r"private workspace (\S+) and", system).group(1)
+                if name == "orchestrator":
+                    if turn == 0:
+                        return iter(reply("Planning.", [
+                            call("post_message", {"text": "Plan: researcher-1 finds the bug, developer-2 fixes it."}),
+                            call("spawn_agent", {"name": "researcher-1", "system_prompt": "You are a code researcher.",
+                                                 "task": "Find why add() is wrong."}, 1),
+                            call("spawn_agent", {"name": "developer-2", "system_prompt": "You are a developer.",
+                                                 "task": "Write the fix as a patch."}, 2)]))
+                    if turn == 1:
+                        main.inject_suggestion("also mention the docs")  # the user steering the swarm
+                        return iter(reply(calls=[call("task_complete", {"summary": "too early"})]))
+                    if seen.count("[finished:") >= 2:
+                        return iter(reply(calls=[call("task_complete", {"summary": "The fix is in the workspace."})]))
+                    return iter(reply(calls=[call("wait_for_team", {"seconds": 20})]))
+                if name == "developer-2" and turn == 0:
+                    time.sleep(1.5)  # still working when the orchestrator tries to finish
+                if name == "researcher-1" and turn == 0:
+                    return iter(reply(calls=[
+                        call("post_message", {"text": "Found it: add() subtracts."}),
+                        call("write_file", {"path": f"{workspace}/notes.md", "content": "add() subtracts\n"}, 1),
+                        call("execute_bash", {"command": f"echo x > {project}/not-here.txt"}, 2)]))
+                return iter(reply(calls=[call("task_complete", {"summary": f"{name} done"})]))
+
+        team = Team()
+        main.client = team
+        try:
+            status = main.run_swarm("fix add() in utils.py", 3, 600)
+            swarm = main.swarm
+            chat = open(swarm.channel, encoding="utf-8").read()
+            orch = swarm.members["orchestrator"]["agent"]
+            results = [m["content"] for m in orch.conversation_history if m.get("role") == "tool"]
+            researcher = swarm.members["researcher-1"]["agent"]
+            r_results = [m["content"] for m in researcher.conversation_history if m.get("role") == "tool"]
+            self.check("swarm: completes, the answer joins the main conversation as a reply",
+                       status == "complete" and main.conversation_history[-1] == {
+                           "role": "assistant", "content": "The fix is in the workspace."}
+                       and main.conversation_history[-2]["content"] == "fix add() in utils.py", f"status={status}")
+            self.check("swarm: the workspace is a private directory under work/swarm/",
+                       swarm.dir.startswith(os.path.join(project, "work", "swarm", "")) and os.path.isfile(swarm.channel))
+            self.check("swarm: the chat has everyone's messages, by name",
+                       "orchestrator: Plan: researcher-1" in chat and "researcher-1: Found it" in chat
+                       and "researcher-1: [finished: complete]" in chat and "developer-2: [finished: complete]" in chat,
+                       chat)
+            self.check("swarm: what the user types reaches the chat as user", "user: also mention the docs" in chat, chat)
+            self.check("swarm: task_complete is refused while the team works",
+                       any(r.startswith("Not accepted:") and "developer-2" in r and "still working" in r
+                           for r in results), repr(results[:4]))
+            self.check("swarm: the specializations are the orchestrator's",
+                       "**Your role (from the orchestrator):** You are a code researcher." in team.prompts["researcher-1"]
+                       and "spawn_agent" not in json.dumps(researcher._tools()))
+            self.check("swarm: workers see the chat's news at their steps",
+                       any("[Swarm chat] New messages:" in str(m.get("content")) and "Plan: researcher-1" in str(m.get("content"))
+                           for m in researcher.conversation_history))
+            if main.sandbox_enabled:
+                self.check("swarm: writes in the workspace work, elsewhere are denied",
+                           os.path.isfile(os.path.join(swarm.dir, "notes.md"))
+                           and not os.path.exists(os.path.join(project, "not-here.txt"))
+                           and any("Permission denied" in r for r in r_results), repr(r_results))
+                probe = os.path.join(project, "main-still-writes.txt")
+                open(probe, "w").close()  # the limit was the swarm's threads', not this one's
+                self.check("swarm: the main thread is not confined", os.path.isfile(probe))
+            self.check("swarm: the team's tokens count in the session",
+                       main.usage_totals["input_tokens"] >= 300 and any(e[0] == "SWARM" for e in main.sink.events))
+            self.check("swarm: the result is the swarm's answer",
+                       ("RESULT", {"text": "The fix is in the workspace.", "source": "task_complete", "complete": True})
+                       in main.sink.events)
+        finally:
+            _shutil.rmtree(project, ignore_errors=True)
+        too_big = aic.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                args = too_big.parse_args(["--swarm", "3", "--swarm-timeout", "90", "x"])
+                ok = args.swarm == 3 and args.swarm_timeout == 90.0 and too_big.parse_args([]).swarm == 0
+            except SystemExit:
+                ok = False
+        self.check("swarm: --swarm N and --swarm-timeout parse (default: off, an hour)",
+                   ok and too_big.parse_args([]).swarm_timeout == 3600)
+
     def test_todo_and_task_complete(self):
         todo = {"items": [{"text": "one", "status": "done"}, {"text": "two", "status": "in_progress"}, "three"]}
         c, fake = self.make_fake_commander([
@@ -4018,6 +4141,7 @@ def main():
     runner.test_nobody_to_approve()
     runner.test_result_event_and_format()
     runner.test_nogui_steering()
+    runner.test_swarm()
     runner.test_todo_reminder()
     runner.test_background_jobs()
     runner.test_review_fixes()
