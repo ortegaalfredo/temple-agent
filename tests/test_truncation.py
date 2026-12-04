@@ -1349,6 +1349,59 @@ class TestRunner:
                        roles[-1] == "assistant"
                        and c.conversation_history[-1].get("content") == "dangling", str(roles))
 
+    def test_session_repair_keeps_results_next_to_calls(self):
+        """A tool result must directly follow its call (OpenAI and DeepSeek reject the request
+        otherwise). Versions before 2.0 saved a suggestion between a turn's results, and hand edits
+        can move messages: on load the turn's results go first, a result outside its turn is dropped."""
+        import json
+        import tempfile
+
+        def call(i):
+            return {"id": i, "type": "function", "function": {"name": "execute_bash", "arguments": '{"command": "ls"}'}}
+
+        def shape(messages):
+            return [(m["role"], m.get("tool_call_id") or [tc["id"] for tc in m.get("tool_calls") or []])
+                    for m in messages]
+
+        cases = [
+            ("a suggestion saved between two results goes after them",
+             [{"role": "user", "content": "task"},
+              {"role": "assistant", "content": None, "tool_calls": [call("a"), call("b")]},
+              {"role": "tool", "tool_call_id": "a", "content": "Command execution skipped by user."},
+              {"role": "user", "content": "I suggest you keep x"},
+              {"role": "tool", "tool_call_id": "b", "content": "ok"}],
+             [("system", []), ("user", []), ("assistant", ["a", "b"]), ("tool", "a"), ("tool", "b"), ("user", [])]),
+            ("a result moved past a later turn is dropped, and its call with it",
+             [{"role": "user", "content": "task"},
+              {"role": "assistant", "content": "x", "tool_calls": [call("a")]},
+              {"role": "user", "content": "go on"},
+              {"role": "assistant", "content": None, "tool_calls": [call("b")]},
+              {"role": "tool", "tool_call_id": "b", "content": "ok"},
+              {"role": "tool", "tool_call_id": "a", "content": "late"}],
+             [("system", []), ("user", []), ("assistant", []), ("user", []), ("assistant", ["b"]), ("tool", "b")]),
+        ]
+        for name, saved, want in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                c, path = self._session_commander(tmp)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(saved, f)
+                c.load_session(notify=False)
+                got = shape(c._validate_messages(c.conversation_history))
+                self.check(f"session repair: {name}", got == want, repr(got))
+        # a valid history loads unchanged
+        with tempfile.TemporaryDirectory() as tmp:
+            c, path = self._session_commander(tmp)
+            valid = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"},
+                     {"role": "assistant", "content": None, "tool_calls": [call("a"), call("b")]},
+                     {"role": "tool", "tool_call_id": "b", "content": "1"},
+                     {"role": "tool", "tool_call_id": "a", "content": "2"},
+                     {"role": "user", "content": "I suggest you y"}, {"role": "assistant", "content": "done"}]
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(valid, f)
+            c.load_session(notify=False)
+            self.check("session repair: a valid history loads unchanged", c.conversation_history == valid,
+                       repr(shape(c.conversation_history)))
+
     def test_session_list_content_survives_reload(self):
         """Multi-part (list) content must not abort the session restore.
 
@@ -1549,6 +1602,12 @@ class TestRunner:
                        third == os.path.join(tmp, ".aicsession3") and n3 == 3, f"{third} n={n3}")
             self.check("session lock: lock files written",
                        os.path.exists(first + ".lock"), os.listdir(tmp))
+            for stray in (".aicsession", ".aicsession2", ".aicsession3",  # the sessions, and files that are not
+                          ".aicsession\u00b2", ".aicsession2.tmp.7", ".aicsession.corrupt.1"):
+                open(os.path.join(tmp, stray), "w").close()
+            listed = aic.saved_session_files(os.path.join(tmp, ".aicsession"))
+            self.check("session files: other files next to them are not sessions (no crash on '\u00b2')",
+                       [n for _, n in listed] == [1, 2, 3], repr(listed))
 
             # Cross-process: a holder in another live process pushes the next
             # instance onto the numbered fallback, and the name is free again
@@ -2856,6 +2915,32 @@ class TestRunner:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
+    def test_git_changes_staged_rename(self):
+        """git mv: the new path is a new file and the old one is listed as gone (git status
+        reports a staged rename as one entry followed by the original path)."""
+        if not shutil.which("git"):
+            self.check("git rename: skipped (git missing)", True)
+            return
+        import tempfile
+        repo = os.path.realpath(tempfile.mkdtemp())
+        try:
+            with open(os.path.join(repo, "old.txt"), "w") as f:
+                f.write("mv me\n")
+            git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+            for cmd in (["init", "-q"], ["add", "old.txt"], ["commit", "-qm", "init"]):
+                subprocess.run(git + cmd, cwd=repo, check=True)
+            agent = self.make_commander()
+            agent.cwd = agent.start_cwd = repo
+            for command in ("git mv old.txt new.txt", "echo more >> new.txt"):
+                state = agent._git_state(agent.cwd)
+                agent.execute_bash_command(command)
+                agent._note_git_changes(state)
+            got = {os.path.relpath(p, repo): c["before"] for p, c in agent.changes.items()}
+            self.check("git rename: the old path is listed as changed, with its text",
+                       got == {"new.txt": None, "old.txt": "mv me\n"}, repr(got))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
     def test_model_choice(self):
         """No --model: the server's models, picked in the terminal (--nogui) or in a
         dialog before the TUI opens its tabs."""
@@ -3858,6 +3943,7 @@ def main():
     runner.test_session_final_answer_with_marker_saved()
     runner.test_session_picks_up_external_edits()
     runner.test_session_bare_array_and_repair()
+    runner.test_session_repair_keeps_results_next_to_calls()
     runner.test_session_list_content_survives_reload()
     runner.test_session_closes_unanswered_tool_call()
     runner.test_session_corrupt_file()
@@ -3902,6 +3988,7 @@ def main():
     runner.test_tui_ask()
     runner.test_tui_status()
     runner.test_git_changes_many_untracked()
+    runner.test_git_changes_staged_rename()
     runner.test_model_choice()
     runner.test_tui_clipped_commands()
     runner.test_completion_marker()

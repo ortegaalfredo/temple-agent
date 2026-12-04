@@ -12,6 +12,15 @@ Unreleased
   to read is printed at the end. On from a terminal; a pipe steers only with
   --steer (with --json: a SUGGESTION_QUEUED event for each line), so
   `yes |` still answers every prompt. Not on Windows.
+- Fix: a session whose tool results no longer directly follow their call
+  (a suggestion saved between them by versions before 2.0, or a hand edit
+  before /reload) is repaired on load: the turn's results go first, and a
+  result outside its turn is dropped with its call. OpenAI and DeepSeek
+  rejected every request of such a session.
+- Fix: after `git mv`, the renamed-away file is listed among the changed
+  files (only the new name was).
+- Fix: a file named like .aicsession² next to the session files no longer
+  crashes the TUI at startup.
 
 3.0.9
 -----

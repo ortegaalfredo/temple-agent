@@ -770,7 +770,7 @@ def saved_session_files(session_path: str | None = None) -> list[tuple[str, int]
     except OSError:
         return []
     found = [(os.path.join(folder, e), int(e[len(name):] or 1)) for e in entries
-             if e.startswith(name) and (e == name or e[len(name):].isdigit())]
+             if e.startswith(name) and re.fullmatch(r"[0-9]*", e[len(name):])]
     return sorted(found, key=lambda item: item[1])
 
 
@@ -1491,6 +1491,8 @@ class TempleAgent:
             cleaned.insert(0, {"role": "system", "content": self.get_system_prompt()})
             notes.append("prepended a fresh system prompt")
         cleaned = self._merge_assistant_runs(cleaned)
+        cleaned, moved = self._results_after_calls(cleaned)
+        notes += moved
         if cleaned[-1].get("role") == "assistant":
             answered = {m.get("tool_call_id") for m in cleaned if m.get("role") == "tool"}
             for tc in cleaned[-1].get("tool_calls") or []:
@@ -1505,6 +1507,38 @@ class TempleAgent:
                           f"before retrying it."))
                 notes.append(f"closed an unanswered tool call ({fn})")
         return cleaned, notes
+
+    @staticmethod
+    def _results_after_calls(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+        """Each assistant turn's tool results right after it, then the other messages found among
+        them (a suggestion as versions before 2.0 saved it, a hand edit); a tool result outside its
+        turn is dropped (its call then goes too): APIs reject one that does not directly follow its
+        call. Returns (messages, notes)."""
+        out: list[dict[str, Any]] = []
+        notes: list[str] = []
+        i = 0
+        while i < len(messages):
+            msg = messages[i]
+            i += 1
+            if msg.get("role") == "tool":  # (a turn's own results are taken with it, below)
+                notes.append("dropped a tool result that did not follow its call")
+                continue
+            out.append(msg)
+            ids = {tc.get("id") for tc in msg.get("tool_calls") or [] if isinstance(tc, dict)}
+            if msg.get("role") != "assistant" or not ids:
+                continue
+            start = i
+            while i < len(messages) and messages[i].get("role") != "assistant":
+                i += 1
+            turn = messages[start:i]
+            results = [m for m in turn if m.get("role") == "tool" and m.get("tool_call_id") in ids]
+            others = [m for m in turn if m.get("role") != "tool"]
+            if len(results) + len(others) < len(turn):
+                notes.append("dropped a tool result that did not follow its call")
+            if any(a is not b for a, b in zip(results + others, turn)):
+                notes.append("moved messages that sat between a turn's tool results after them")
+            out += results + others
+        return out, notes
 
     def load_session(self, notify: bool = True) -> bool:
         """Restore the history, id, counters and title from ``self.session_file``.
@@ -3073,12 +3107,17 @@ Rules:
                 return None  # too many to watch cheaply
             excluded += more
         self._git_excluded[root] = excluded
-        state, untracked, skip = {}, set(), False
+        state, untracked, origin = {}, set(), ""
         for entry in entries:
-            if skip or len(entry) < 4:
-                skip = False
+            if origin:  # the original path of a rename or copy (it has no status letters)
+                if origin == "R":  # renamed away: watched as gone, so the change lists it
+                    gone = os.path.normpath(os.path.join(root, entry))
+                    state[gone] = self._stat(gone)
+                origin = ""
                 continue
-            skip = entry[0] in "RC"  # a rename's original path follows
+            if len(entry) < 4:
+                continue
+            origin = entry[0] if entry[0] in "RC" else ""
             if entry.endswith("/"):
                 continue  # a nested repository
             path = os.path.normpath(os.path.join(root, entry[3:]))
