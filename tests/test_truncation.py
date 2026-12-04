@@ -2213,6 +2213,7 @@ class TestRunner:
             self.check("tui: skipped (textual missing)", True)
             return
         import asyncio
+        import html
         import time
         args = argparse.Namespace(
             api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=False,
@@ -2224,7 +2225,8 @@ class TestRunner:
         script = [
             [fake_openai.content_chunk("Hello there. TASK"), fake_openai.content_chunk("COMPLETE"),
              fake_openai.usage_chunk(10, 3)],
-            [fake_openai.tool_call_chunk(0, id="c1", name="execute_bash",
+            [fake_openai.content_chunk("Printing `tui-output` to check the console."),
+             fake_openai.tool_call_chunk(0, id="c1", name="execute_bash",
                                          arguments='{"command": "echo tui-output"}'),
              fake_openai.usage_chunk(10, 3)],
             [fake_openai.content_chunk("Done. TASKCOMPLETE"), fake_openai.usage_chunk(10, 3)],
@@ -2253,11 +2255,23 @@ class TestRunner:
                 results["approval dialog"] = await until(
                     pilot, lambda: type(app.screen).__name__ == "ApprovalScreen")
                 await pilot.pause(0.5)  # keys are ignored right after the dialog opens
+                dialog = app.screen
+                said = [str(w.render()) for w in dialog.query("#approval-said")]
+                results["approval dialog: titled by what it approves"] = (
+                    dialog.query_one("#approval").border_title == "Approve command")
+                results["approval dialog: the agent's words for the call"] = (
+                    said == ["Printing tui-output to check the console."])
                 await pilot.press("y")
                 await until(pilot, lambda: not app.tab.busy())
                 await pilot.pause(0.2)
                 results["command output shown"] = "tui-output" in app.console_log.plain_text
                 results["exit summary"] = "✓ exit 0" in app.console_log.plain_text
+                title = "list[int] and the [/] tag"  # a task title is the model's text, never markup
+                app.tab.set_title(title)
+                await pilot.pause(0.2)
+                results["task title shown as written"] = f"Agent · {title}" in " ".join(
+                    html.unescape(s).replace("\xa0", " ") for s in re.findall(r"<text[^>]*>([^<]*)</text>",
+                                                                              app.export_screenshot()))
                 app.copy_to_clipboard("pasted text")
                 await pilot.click("#prompt-input", offset=(4, 1), button=3)
                 results["right-click paste"] = await until(pilot, lambda: app.prompt.text == "pasted text", 3)

@@ -1,8 +1,8 @@
 Temple Agent changelog
 ======================
 
-Unreleased
-----------
+3.0.10
+------
 
 - --nogui steering: type a message and press Enter while the agent works,
   and it reads it at its next step, as in the TUI. A line answers an open
@@ -21,6 +21,17 @@ Unreleased
   files (only the new name was).
 - Fix: a file named like .aicsession² next to the session files no longer
   crashes the TUI at startup.
+- The approval dialog's title names what is approved (a command, a file
+  edit, writing or reading a file). In the Norton skin the dialog also shows
+  what the agent said with the call (up to two lines), which the dialog used
+  to cover in the log.
+- Fix: a task title with square brackets (list[int], [red], [/]) was read as
+  markup in the agent panel's border: parts of it vanished, and [/] raised an
+  error. It shows as written now.
+- Code cleanup, with no change in behaviour: logic written several times now
+  lives in one place (completion markers, refused calls, the steering queue,
+  the custom sandbox limits, the help tables), and main() is split into its
+  steps.
 
 3.0.9
 -----

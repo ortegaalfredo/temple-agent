@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.0.9"
+__version__ = "3.0.10"
 
 import argparse
 import asyncio
@@ -290,20 +290,24 @@ def _is_continuation(msg) -> bool:
             and isinstance(msg.get("content"), str) and msg["content"].startswith(_CONTINUATION_PREFIX))
 
 
-def _has_marker(text: str, marker: str) -> bool:
-    """True when *marker* (optionally <promise>-wrapped) stands on a line of its
-    own or ends the message, so merely mentioning it ("I will emit X once the
-    tests pass") does not count."""
+def _marker_patterns(marker: str) -> tuple[str, str]:
+    """Where a completion *marker* (optionally <promise>-wrapped) counts: on a line of
+    its own, or at the end of the message."""
     tag = rf"(?:<promise>\s*)?{re.escape(marker)}(?:\s*</promise>)?"
-    return bool(re.search(rf"(?m)^[^\w\n]*{tag}[^\w\n]*$", text) or re.search(rf"(?<!\w){tag}\W*\Z", text))
+    return rf"(?m)^[^\w\n]*{tag}[^\w\n]*$", rf"(?<!\w){tag}\W*\Z"
+
+
+def _has_marker(text: str, marker: str) -> bool:
+    """True when *marker* stands on a line of its own or ends the message, so merely
+    mentioning it ("I will emit X once the tests pass") does not count."""
+    return any(re.search(pattern, text) for pattern in _marker_patterns(marker))
 
 
 def _strip_markers(text: str, markers) -> str:
     """*text* without the completion markers that end it or stand on their own lines (see _has_marker)."""
     for marker in markers:
-        tag = rf"(?:<promise>\s*)?{re.escape(marker)}(?:\s*</promise>)?"
-        text = re.sub(rf"(?m)^[^\w\n]*{tag}[^\w\n]*$", "", text)
-        text = re.sub(rf"(?<!\w){tag}\W*\Z", "", text)
+        for pattern in _marker_patterns(marker):
+            text = re.sub(pattern, "", text)
     return text.strip()
 
 
@@ -1164,7 +1168,7 @@ class TempleAgent:
         self.sandbox_write_dir = sandbox_write_dir
         # --sandbox-read/-write paths and allowed TCP ports ([]: no network); None: the default limits
         self.sandbox_read, self.sandbox_write, self.sandbox_ports = sandbox_read, sandbox_write, sandbox_ports
-        self.sandbox_custom = not (sandbox_read is None and sandbox_write is None and sandbox_ports is None)
+        self.sandbox_custom = _custom_limits(sandbox_read, sandbox_write, sandbox_ports)
         self.session_file = session_file  # "" disables persistence
         self.instance_number = instance_number
         self.verify_command = verify_command  # must exit 0 before a completion signal is accepted
@@ -1224,11 +1228,15 @@ class TempleAgent:
         self._token_param: str | None = ""  # the reply-cap parameter an endpoint asked for ("": by model name)
         self._token_ratio: float | None = None  # server tokens per estimated token (see _calibrate)
         self._client = None  # made on first use (see client)
+        self.tool_schemas, self.loop_tool_schemas, self.ask_schema = self._tool_schemas()
+
+    def _tool_schemas(self) -> tuple[list[dict], list[dict], dict]:
+        """The tools offered to the model: (the usual ones, the --loop ones, ask_user)."""
         def tool(name, description, required, **props):
             return {"type": "function", "function": {"name": name, "description": description, "parameters": {
                 "type": "object", "properties": props, "required": required}}}
         path = {"type": "string", "description": "File path, relative to the working directory or absolute"}
-        self.tool_schemas = [
+        tool_schemas = [
             tool("execute_bash", f"Execute a shell command ({_SHELL_NAME}). The working directory carries over "
                                  f"between calls.", ["command"],
                  command={"type": "string", "description": "The command to execute"},
@@ -1265,17 +1273,18 @@ class TempleAgent:
             "json": "The result the task asks for as one JSON value (an object or an array) and nothing else: no "
                     "prose and no code fence. It is the output of this run, parsed as JSON",
         }.get(self.result_format, "A short report for the user: what was done and how it was verified")}
-        self.tool_schemas.append(tool("task_complete", finish, ["summary"], summary=summary))
-        self.loop_tool_schemas = self.tool_schemas[:-1] + [tool(  # --loop: is the whole objective done?
+        tool_schemas.append(tool("task_complete", finish, ["summary"], summary=summary))
+        loop_tool_schemas = tool_schemas[:-1] + [tool(  # --loop: is the whole objective done?
             "task_complete", finish, ["summary", "objective_complete"], summary=summary,
             objective_complete={"type": "boolean", "description": "True only if the ENTIRE objective of the "
                                 "prompt is complete and verified with nothing left to do; false when this "
                                 "iteration's item is done but work remains"})]
-        self.ask_schema = tool(
+        ask_schema = tool(
             "ask_user", "Ask the user a question and wait for the answer. Use it only when you cannot reasonably "
                         "go on without them: an ambiguous requirement, a choice only they can make, missing access "
                         "or credentials. Otherwise decide yourself and keep working.", ["question"],
             question={"type": "string", "description": "The question, with the options you see if there are any"})
+        return tool_schemas, loop_tool_schemas, ask_schema
 
     @property
     def client(self):
@@ -2570,18 +2579,17 @@ Rules:
         approved, suggestion = ((True, None) if name == "read_file" and self.auto_approve_reads
                                 else self.get_user_confirmation(summary + ("\n\n" + preview if preview else "")))
         if not approved:
-            self._log("[INFO] Not approved" + (" (nobody can approve in this session)." if self.no_approver
-                                               else " by user."))
-            if suggestion:
-                suggestions.append(suggestion)
-            return self._refusal(name) if self.no_approver else f"{name} skipped by user."
+            return self._not_approved(name, suggestion, suggestions)
         try:
             result, code = action(), 0
         except Exception as exc:
             result, code = f"ERROR: {exc}", 1
-        self.sink.emit("CMD_OUTPUT", {"text": result.rstrip("\n") + "\n", "command": summary})
-        self.sink.emit("CMD_COMPLETE", {"command": summary, "exit_code": code, "output": result,
-                                        "duration": time.monotonic() - self._command_started})
+        return self._show_result(summary, result, code, time.monotonic() - self._command_started)
+
+    def _show_result(self, label: str, result: str, code: int, duration: float) -> str:
+        """Report a result that was not streamed (a file tool's, a background job's start) and return it."""
+        self.sink.emit("CMD_OUTPUT", {"text": result.rstrip("\n") + "\n", "command": label})
+        self.sink.emit("CMD_COMPLETE", {"command": label, "exit_code": code, "output": result, "duration": duration})
         return result
 
     # --- Messages and the LLM call -----------------------------------------------
@@ -2958,12 +2966,16 @@ Rules:
         if suggestion and suggestion.strip():
             self.suggestion_queue.put(suggestion.strip())
 
+    def take_suggestions(self) -> list[str]:
+        """The steering messages queued so far, emptying the queue."""
+        taken = []
+        with contextlib.suppress(queue.Empty):
+            while True:
+                taken.append(self.suggestion_queue.get_nowait())
+        return taken
+
     def _drain_suggestions(self):
-        while True:
-            try:
-                suggestion = self.suggestion_queue.get_nowait()
-            except queue.Empty:
-                return
+        for suggestion in self.take_suggestions():
             self.conversation_history.append({"role": "user", "content": f"[Suggestion from user] {suggestion}"})
             self._log_suggestion(suggestion)
 
@@ -3202,11 +3214,7 @@ Rules:
     def _start_job(self, command: str) -> str:
         """Start *command* in the background, logging to a file; its exit is reported by _report_jobs."""
         self._command_started, label = time.monotonic(), f"{command} &"
-
-        def done(result: str, code: int) -> str:
-            self.sink.emit("CMD_OUTPUT", {"text": result + "\n", "command": label})
-            self.sink.emit("CMD_COMPLETE", {"command": label, "exit_code": code, "output": result, "duration": 0.0})
-            return result
+        done = lambda result, code: self._show_result(label, result, code, 0.0)  # noqa: E731
         scratch = self._scratch_dir()
         if not scratch:
             return done("ERROR: no writable temp directory for the job's log; run it with nohup ... & instead.", 1)
@@ -3328,6 +3336,19 @@ Rules:
             self.save_session("tool_result")
         return finish
 
+    def _not_approved(self, what: str, suggestion: str | None, suggestions: list) -> str:
+        """The tool result of a call (a command, or a file tool's name) that was not approved; a
+        suggestion typed instead joins *suggestions*, which go after the turn's results."""
+        command = what == "command"
+        self._log(f"[INFO] {'Command not' if command else 'Not'} approved"
+                  + (f" (nobody can approve {'commands ' if command else ''}in this session)." if self.no_approver
+                     else " by user."))
+        if suggestion:
+            suggestions.append(suggestion)
+        if self.no_approver:
+            return self._refusal(what)
+        return "Command execution skipped by user." if command else f"{what} skipped by user."
+
     def _refusal(self, what: str) -> str:
         """The tool result of a call (a command, or a file tool's name) nobody could approve."""
         if what == "command" and self.auto_approve_reads:
@@ -3344,11 +3365,7 @@ Rules:
         approved, suggestion = ((True, None) if self.auto_approve_reads and not background
                                 and _is_read_only(command) else self.get_user_confirmation(label))
         if not approved:
-            self._log("[INFO] Command not approved" + (" (nobody can approve commands in this session)."
-                                                       if self.no_approver else " by user."))
-            if suggestion:
-                suggestions.append(suggestion)
-            return self._refusal("command") if self.no_approver else "Command execution skipped by user."
+            return self._not_approved("command", suggestion, suggestions)
         if background:
             return self._start_job(command)
         cwd, git = self.cwd, self._git_state(self.cwd)
@@ -3984,10 +4001,8 @@ if _TEXTUAL_AVAILABLE:
             self._lingering = keep
             if removed:
                 self._cache.clear()
-                self.virtual_size = Size(self._width, len(self._rows))
-                if follow:
-                    self.scroll_end(animate=False, immediate=True, x_axis=False)
-                else:
+                self._rows_changed(follow)
+                if not follow:
                     self.scroll_to(y=max(0, top - removed), animate=False, immediate=True)
                 self.refresh()
 
@@ -4031,9 +4046,7 @@ if _TEXTUAL_AVAILABLE:
                 self._rows[pos:pos + shown[0]] = rows[:target]
                 shown[0] = target
                 self._cache.clear()
-                self.virtual_size = Size(self._width, len(self._rows))
-                if follow:
-                    self.scroll_end(animate=False, immediate=True, x_axis=False)
+                self._rows_changed(follow)
                 self.refresh()
                 return step >= total
 
@@ -4161,9 +4174,7 @@ if _TEXTUAL_AVAILABLE:
             if self._bulk:
                 return
             self._roll_up_unseen(follow)
-            self.virtual_size = Size(self._width, len(self._rows))
-            if follow:
-                self.scroll_end(animate=False, immediate=True, x_axis=False)
+            self._rows_changed(follow)
             self.refresh()
 
         def _trim(self, count: int) -> None:
@@ -4208,13 +4219,17 @@ if _TEXTUAL_AVAILABLE:
                 self._rows.extend(self._line_rows(i))
             self._retail()
             self._cache.clear()
-            self.virtual_size = Size(self._width, len(self._rows))
-            if follow:
-                self.scroll_end(animate=False, immediate=True, x_axis=False)
-            elif top:
+            self._rows_changed(follow)
+            if not follow and top:
                 row = bisect.bisect_right(self._rows, (top[0], top[1], 1 << 60)) - 1
                 self.scroll_to(y=max(0, row), animate=False, immediate=True)
             self.refresh()
+
+        def _rows_changed(self, follow: bool) -> None:
+            """After the rows changed: the new virtual size, and the view kept on the last row if *follow*."""
+            self.virtual_size = Size(self._width, len(self._rows))
+            if follow:
+                self.scroll_end(animate=False, immediate=True, x_axis=False)
 
         # Rendering and selection ---------------------------------------------
 
@@ -5865,6 +5880,7 @@ if _TEXTUAL_AVAILABLE:
         ApprovalScreen { align: center middle; background: #000000 50%; }
         #approval { width: 96; max-width: 96%; height: auto; max-height: 90%; border: double #ffd75f;
                     background: #0b2f5e; padding: 0 1; }
+        #approval-said { margin: 1 0 0 0; max-height: 2; }
         #approval-cmd { height: auto; max-height: 16; margin: 1 0; background: #000000; }
         #approval-buttons { height: auto; align: center middle; }
         #approval-buttons Button { margin: 0 1; min-width: 16; }
@@ -5874,9 +5890,12 @@ if _TEXTUAL_AVAILABLE:
                     Binding("a", "decide('always')", show=False),
                     Binding("escape,ctrl+c", "decide('no')", show=False)]
 
-        def __init__(self, command: str):
+        def __init__(self, command: str, said: str = ""):
             super().__init__()
             self.command = command
+            self.tool = command.partition(" ")[0]  # a file tool's name (its calls start with it)
+            said = " ".join(said.replace("`", "").replace("**", "").split())  # what the agent said with the call
+            self.said = said if len(said) <= 180 else said[:179] + "…"
             self._opened = 0.0
             self._retired = False
 
@@ -5894,9 +5913,11 @@ if _TEXTUAL_AVAILABLE:
 
         def compose(self) -> ComposeResult:
             with Vertical(id="approval"):
-                file_tool = self.command.partition(" ")[0] in TempleAgent.FILE_TOOLS
+                file_tool = self.tool in TempleAgent.FILE_TOOLS
                 yield Static(Text("The agent wants to " + ("use a file tool:" if file_tool else "run this command:"),
                                   style="bold #ffd75f"))
+                if self.said:
+                    yield Static(Text(self.said, style="italic #c8d0e0"), id="approval-said")
                 with VerticalScroll(id="approval-cmd"):
                     yield Static(Syntax(self.command, "diff" if file_tool else "bash", theme="ansi_dark",
                                         word_wrap=True, background_color="#000000"))
@@ -5908,7 +5929,10 @@ if _TEXTUAL_AVAILABLE:
 
         def on_mount(self) -> None:
             self._opened = time.monotonic()
-            self.query_one("#approval").border_title = "Approve command"
+            self.query_one("#approval").border_title = {"read_file": "Approve reading a file",
+                                                        "edit_file": "Approve a file edit",
+                                                        "write_file": "Approve writing a file"}.get(
+                self.tool, "Approve command")
             self.query_one("#yes").focus()
 
         def action_decide(self, verdict: str) -> None:
@@ -6144,6 +6168,15 @@ if _TEXTUAL_AVAILABLE:
                     return
             self.dismiss(values)
 
+    def _help_table(rows) -> Table:
+        """(name, text) rows as two columns, the names highlighted (/help and the Help tab)."""
+        table = Table.grid(padding=(0, 2))
+        table.add_column(style="bold #87d7ff", no_wrap=True)
+        table.add_column(style="#e5e5e5")
+        for name, text in rows:
+            table.add_row(name, text)
+        return table
+
     class HelpScreen(ModalScreen):
         CSS = """
         HelpScreen { align: center middle; background: #000000 50%; }
@@ -6195,13 +6228,8 @@ if _TEXTUAL_AVAILABLE:
             with VerticalScroll(id="help"):
                 for heading, rows in (("This session (/settings changes it)", self._session()),
                                       ("Keys, mouse and commands", _HELP)):
-                    table = Table.grid(padding=(0, 2))
-                    table.add_column(style="bold #87d7ff", no_wrap=True)
-                    table.add_column(style="#e5e5e5")
-                    for section, text in rows:
-                        table.add_row(section, text)
                     yield Static(Text(heading, style=f"bold {_C_ANSWER}"))
-                    yield Static(table)
+                    yield Static(_help_table(rows))
                     yield Static("")
                 yield Static(Text("Esc closes this help.", style=_C_DIM))
 
@@ -6242,13 +6270,8 @@ if _TEXTUAL_AVAILABLE:
             yield Static(Text("Getting started", style=f"bold {head}"))
             yield Static(steps)
             for heading, rows in (("Keys, mouse and commands", _HELP), ("Command-line options", self._options())):
-                table = Table.grid(padding=(0, 2))
-                table.add_column(style="bold #87d7ff", no_wrap=True)
-                table.add_column(style="#e5e5e5")
-                for name, text in rows:
-                    table.add_row(name, text)
                 yield Static(Text(f"\n{heading}", style=f"bold {head}"))
-                yield Static(table)
+                yield Static(_help_table(rows))
 
         def on_click(self, event: events.Click) -> None:
             if event.widget is not None and event.widget.has_class("url"):
@@ -6441,7 +6464,7 @@ if _TEXTUAL_AVAILABLE:
                 self.set_title(agent.task_summary)
 
         def set_title(self, summary: str) -> None:
-            self.agent_log.border_title = f"Agent · {summary}" if summary else "Agent"
+            self.agent_log.border_title = f"Agent · {escape_markup(summary)}" if summary else "Agent"
 
         def show_todos(self, todos: list) -> None:
             """The task list's progress and current item, in the agent panel's bottom border."""
@@ -6527,10 +6550,7 @@ if _TEXTUAL_AVAILABLE:
             self.pending_approval = self.pending_question = None
             self.app._approval_closed(self)
             self.set_phase("idle")
-            unread = []  # steering messages typed after the agent's last step
-            with contextlib.suppress(queue.Empty):
-                while True:
-                    unread.append(self.agent.suggestion_queue.get_nowait())
+            unread = self.agent.take_suggestions()  # steering messages typed after the agent's last step
             for text in unread:  # (read ones are still to be marked: their events may come after this)
                 with contextlib.suppress(ValueError):
                     self.queued_suggestions.remove(text)
@@ -7131,7 +7151,9 @@ if _TEXTUAL_AVAILABLE:
                 else:
                     tab.agent_log.write_outside_fold(lambda: tab.agent_log.write_line("  ✗ rejected", "#ffd75f"))
                 tab.set_phase("running" if approved else "thinking")
-            screen = self._approval_screen = ApprovalScreen(tab.pending_approval)
+            said = next((_content_text(m.get("content")) for m in reversed(tab.agent.conversation_history)
+                         if m.get("role") == "assistant"), "")  # (its turn: the agent waits for this answer)
+            screen = self._approval_screen = ApprovalScreen(tab.pending_approval, said)
             self.push_screen(screen, done)
 
         def _approval_closed(self, tab: AgentTab) -> None:
@@ -7813,6 +7835,7 @@ if _TEXTUAL_AVAILABLE:
     TodoPanel, #switcher-box, #models, #approval, #quit, #search, #settings, #help {{
         background: {_G} !important; color: {_B} !important; border: double {_K} !important; }}
     #approval-cmd {{ background: {_W} !important; }}
+    #approval-said {{ display: none !important; }}
     OptionList, OptionList:focus {{ background: {_G} !important; color: {_B} !important; }}
     OptionList > .option-list--option-highlighted {{ background: {_B} !important; color: {_W} !important; }}
     OptionList > .option-list--option-hover {{ background: {_Y} !important; }}
@@ -7876,6 +7899,11 @@ def _system_read_paths() -> list[str]:
             os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "git")]
 
 
+def _custom_limits(read, write, ports) -> bool:
+    """Whether any --sandbox-read/-write/-allow-ports/-disable-network limit applies (None: not given)."""
+    return not (read is None and write is None and ports is None)
+
+
 def enable_sandbox(read: list[str] | None = None, write: list[str] | None = None,
                    ports: list[int] | None = None) -> tuple[bool, str]:
     """Apply a Landlock sandbox (Linux, py-landlock): writes only to *write* (default: the cwd
@@ -7892,7 +7920,7 @@ def enable_sandbox(read: list[str] | None = None, write: list[str] | None = None
         from py_landlock.landlock_sys import NetPortAttr, RulesetAttr, add_rule, create_ruleset, restrict_self
     except ImportError:
         return False, "[SANDBOX] py-landlock not installed; running unsandboxed"
-    custom = not (read is None and write is None and ports is None)
+    custom = _custom_limits(read, write, ports)
     write = [os.getcwd(), "/tmp"] if write is None else write
     file_rights = AccessFs.EXECUTE | AccessFs.READ_FILE | AccessFs.WRITE_FILE | AccessFs.TRUNCATE | AccessFs.IOCTL_DEV
     try:
@@ -8222,6 +8250,84 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _reserve_session(args) -> None:
+    """Reserve the session file before anything can fail; the lock lives as long
+    as the process (the kernel drops it if the process dies)."""
+    args.instance_number = 1
+    if args.no_session or (args.nogui and not args.session):
+        args.session_file = ""
+        args.session_msg = ("[SESSION] Persistence disabled (--no-session)" if args.no_session
+                            else "[SESSION] Persistence disabled (--nogui without --session)")
+    else:
+        args.session_file, args.instance_number = acquire_session_file(args.session)
+        if not args.session_file:
+            args.session_msg = "[SESSION] WARNING: could not lock a session file; running without persistence"
+        elif args.instance_number > 1:
+            args.session_msg = (f"[SESSION] WARNING: another Temple Agent instance is already using "
+                                f"{_SESSION_BASENAME} in this directory; this instance uses "
+                                f"{os.path.basename(args.session_file)} (instance {args.instance_number})")
+        else:
+            args.session_msg = f"[SESSION] Persisting session to {args.session_file}"
+
+
+def _apply_sandbox(args, sandbox_custom: bool) -> None:
+    """The sandbox must cover the whole process before any agent thread starts."""
+    args.sandbox_write_dir = os.getcwd()
+    if args.disable_sandbox:
+        args.sandbox_enabled, args.sandbox_msg = False, "[SANDBOX] Sandbox disabled via --disable-sandbox"
+    else:
+        if args.sandbox_write is not None:  # temp files (saved outputs, job logs, the commands') need no /tmp
+            tmp = tempfile.mkdtemp(prefix="aic-tmp-")
+            atexit.register(shutil.rmtree, tmp, True)
+            os.environ["TMPDIR"] = tempfile.tempdir = tmp
+            args.sandbox_write.append(tmp)
+        args.sandbox_enabled, args.sandbox_msg = enable_sandbox(args.sandbox_read, args.sandbox_write,
+                                                                args.sandbox_ports)
+        if sandbox_custom and not args.sandbox_enabled:
+            sys.exit(f"{args.sandbox_msg}\nRefusing to run without the requested --sandbox-* limits.")
+    session_dir = os.path.dirname(args.session_file)
+    if args.sandbox_enabled and args.session_file and not _can_write_in(session_dir):
+        writable = ", ".join(args.sandbox_write if args.sandbox_write is not None else [os.getcwd(), "/tmp"])
+        args.session_msg = (f"[SESSION] WARNING: the sandbox blocks writes to {session_dir}, so the session "
+                            f"will not be saved: use a --session path under {writable}, or --disable-sandbox")
+
+
+def _run_nogui(args) -> None:
+    """--nogui (and --json): run the request or the --loop on the terminal, then exit with its status."""
+    sink = JsonSink() if args.json else ConsoleSink()
+    sink.emit("LOG", {"text": args.sandbox_msg, "style": "green" if args.sandbox_enabled else "red"})
+    sink.emit("LOG", {"text": args.session_msg, "style": "green" if args.session_file and args.instance_number == 1
+                      and "WARNING" not in args.session_msg else "yellow"})
+    commander = agent_from_args(args, sink, session_file=args.session_file,
+                                instance_number=args.instance_number)
+    commander.task_summary_enabled = args.json  # the plain console never shows the title
+    commander.persist_history = commander.load_session()  # resume where the last run stopped
+    atexit.register(commander.save_session, "process_exit")
+    _start_steering(args, commander, sink)
+
+    def save_then_reraise(signum, _frame):
+        """SIGTERM/SIGHUP skip atexit: save, then die with the default action."""
+        commander.save_session(f"signal_{signum}")
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    _on_signals(save_then_reraise)
+    try:
+        status = (commander.run_loop(os.path.abspath(args.loop), args.max_iterations) if args.loop
+                  else commander.run(" ".join(args.request)))
+    except KeyboardInterrupt:
+        commander._log("[INTERRUPTED] Temple Agent stopped by user")
+        commander.save_session("interrupted")
+        sys.exit(130)
+    except Exception:
+        commander._log_error("[FATAL ERROR] An unexpected error occurred:\n" + traceback.format_exc())
+        sys.exit(1)
+    unread = commander.take_suggestions()  # steering typed after the agent's last step
+    if unread:
+        commander._log("[STEER] The agent finished before reading: " + " · ".join(unread), style="yellow")
+    sys.exit(_EXIT_CODES.get(status, 1))
+
+
 def main():
     _enable_windows_console_vt()
     _check_openai_version()
@@ -8230,7 +8336,7 @@ def main():
     args.sandbox_read = _sandbox_paths(parser, "--sandbox-read", args.sandbox_read)
     args.sandbox_write = _sandbox_paths(parser, "--sandbox-write", args.sandbox_write)
     args.sandbox_ports = [] if args.sandbox_disable_network else _sandbox_ports(parser, args.sandbox_allow_ports)
-    sandbox_custom = not (args.sandbox_read is None and args.sandbox_write is None and args.sandbox_ports is None)
+    sandbox_custom = _custom_limits(args.sandbox_read, args.sandbox_write, args.sandbox_ports)
     if sandbox_custom and args.disable_sandbox:
         parser.error("--sandbox-read, --sandbox-write, --sandbox-allow-ports and --sandbox-disable-network "
                      "cannot be used with --disable-sandbox")
@@ -8261,23 +8367,7 @@ def main():
     if not args.nogui and not _TEXTUAL_AVAILABLE:
         sys.exit("The Textual library is not installed (pip install textual). Use --nogui for the plain CLI.")
 
-    # Reserve the session file before anything can fail; the lock lives as
-    # long as the process (the kernel drops it if the process dies).
-    args.instance_number = 1
-    if args.no_session or (args.nogui and not args.session):
-        args.session_file = ""
-        args.session_msg = ("[SESSION] Persistence disabled (--no-session)" if args.no_session
-                            else "[SESSION] Persistence disabled (--nogui without --session)")
-    else:
-        args.session_file, args.instance_number = acquire_session_file(args.session)
-        if not args.session_file:
-            args.session_msg = "[SESSION] WARNING: could not lock a session file; running without persistence"
-        elif args.instance_number > 1:
-            args.session_msg = (f"[SESSION] WARNING: another Temple Agent instance is already using "
-                                f"{_SESSION_BASENAME} in this directory; this instance uses "
-                                f"{os.path.basename(args.session_file)} (instance {args.instance_number})")
-        else:
-            args.session_msg = f"[SESSION] Persisting session to {args.session_file}"
+    _reserve_session(args)
     args.model_choices, args.model_preferred = [], ""
     if not args.model:
         args.model = _model_from_server(args, parser)
@@ -8287,62 +8377,9 @@ def main():
         history = PromptHistory(os.path.join(os.path.expanduser("~"), ".aic_history"))
         history.load()
 
-    # The sandbox must cover the whole process before any agent thread starts.
-    args.sandbox_write_dir = os.getcwd()
-    if args.disable_sandbox:
-        args.sandbox_enabled, args.sandbox_msg = False, "[SANDBOX] Sandbox disabled via --disable-sandbox"
-    else:
-        if args.sandbox_write is not None:  # temp files (saved outputs, job logs, the commands') need no /tmp
-            tmp = tempfile.mkdtemp(prefix="aic-tmp-")
-            atexit.register(shutil.rmtree, tmp, True)
-            os.environ["TMPDIR"] = tempfile.tempdir = tmp
-            args.sandbox_write.append(tmp)
-        args.sandbox_enabled, args.sandbox_msg = enable_sandbox(args.sandbox_read, args.sandbox_write,
-                                                                args.sandbox_ports)
-        if sandbox_custom and not args.sandbox_enabled:
-            sys.exit(f"{args.sandbox_msg}\nRefusing to run without the requested --sandbox-* limits.")
-    session_dir = os.path.dirname(args.session_file)
-    if args.sandbox_enabled and args.session_file and not _can_write_in(session_dir):
-        writable = ", ".join(args.sandbox_write if args.sandbox_write is not None else [os.getcwd(), "/tmp"])
-        args.session_msg = (f"[SESSION] WARNING: the sandbox blocks writes to {session_dir}, so the session "
-                            f"will not be saved: use a --session path under {writable}, or --disable-sandbox")
-
+    _apply_sandbox(args, sandbox_custom)
     if args.nogui:
-        sink = JsonSink() if args.json else ConsoleSink()
-        sink.emit("LOG", {"text": args.sandbox_msg, "style": "green" if args.sandbox_enabled else "red"})
-        sink.emit("LOG", {"text": args.session_msg, "style": "green" if args.session_file and args.instance_number == 1
-                          and "WARNING" not in args.session_msg else "yellow"})
-        commander = agent_from_args(args, sink, session_file=args.session_file,
-                                    instance_number=args.instance_number)
-        commander.task_summary_enabled = args.json  # the plain console never shows the title
-        commander.persist_history = commander.load_session()  # resume where the last run stopped
-        atexit.register(commander.save_session, "process_exit")
-        _start_steering(args, commander, sink)
-
-        def save_then_reraise(signum, _frame):
-            """SIGTERM/SIGHUP skip atexit: save, then die with the default action."""
-            commander.save_session(f"signal_{signum}")
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
-
-        _on_signals(save_then_reraise)
-        try:
-            status = (commander.run_loop(os.path.abspath(args.loop), args.max_iterations) if args.loop
-                      else commander.run(" ".join(args.request)))
-        except KeyboardInterrupt:
-            commander._log("[INTERRUPTED] Temple Agent stopped by user")
-            commander.save_session("interrupted")
-            sys.exit(130)
-        except Exception:
-            commander._log_error("[FATAL ERROR] An unexpected error occurred:\n" + traceback.format_exc())
-            sys.exit(1)
-        unread = []  # steering typed after the agent's last step
-        with contextlib.suppress(queue.Empty):
-            while True:
-                unread.append(commander.suggestion_queue.get_nowait())
-        if unread:
-            commander._log("[STEER] The agent finished before reading: " + " · ".join(unread), style="yellow")
-        sys.exit(_EXIT_CODES.get(status, 1))
+        _run_nogui(args)  # (exits)
 
     app = (CommanderApp if args.norton else TempleApp)(args, history)
 
