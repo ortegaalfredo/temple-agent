@@ -1968,6 +1968,16 @@ class TestRunner:
                    any("output limit" in t for t in logs) and not any("Empty assistant" in t for t in logs), repr(logs))
         self.check("cut-off: the model is told to split the work", len(note) == 1 and "split" in note[0]["content"])
         self.check("cut-off: the run continues and completes", status == "complete" and len(fake.calls) == 2)
+        # vLLM sends the half-written call instead: it is the same cut-off, not a JSON mistake to re-issue
+        half = [fake_openai.tool_call_chunk(0, id="w1", name="write_file", arguments='{"path": "big.js", "content": "lo'),
+                fake_openai.usage_chunk(10, 50)]
+        c, fake = self.make_fake_commander([half, done])
+        c.max_tokens = 50
+        status = c.run("write a big file")
+        note = [m for m in fake.calls[1]["messages"] if "output limit" in str(m.get("content"))]
+        self.check("cut-off: a half-written tool call is reported as the output limit (split the work)",
+                   status == "complete" and len(note) == 1 and "split" in note[0]["content"]
+                   and not any(m.get("role") == "tool" for m in fake.calls[1]["messages"]), repr(note))
 
     def test_context_overflow_is_retried(self):
         class ContextError(Exception):
@@ -3629,6 +3639,8 @@ class TestRunner:
         main = self.make_commander()
         main.cwd = main.start_cwd = project
         main.sandbox_enabled = bool(base and aic.sys.platform == "linux")  # the swarm's writes are confined
+        import subprocess as _subprocess
+        outsider = _subprocess.Popen(["sleep", "60"])  # one of the user's processes: the swarm cannot signal it
 
         def call(name, args, i=0):
             return {"id": f"{name}{i}{time.monotonic_ns()}", "type": "function",
@@ -3657,7 +3669,7 @@ class TestRunner:
                 self.prompts[name] = system
                 turn = sum(m["role"] == "assistant" for m in msgs)
                 seen = " ".join(str(m.get("content")) for m in msgs)
-                workspace = _re.search(r"private workspace (\S+) and", system).group(1)
+                workspace = _re.search(r"private workspace (\S+?)\.? ", system).group(1)
                 if name == "orchestrator":
                     if turn == 0:
                         return iter(reply("Planning.", [
@@ -3678,7 +3690,10 @@ class TestRunner:
                     return iter(reply(calls=[
                         call("post_message", {"text": "Found it: add() subtracts."}),
                         call("write_file", {"path": f"{workspace}/notes.md", "content": "add() subtracts\n"}, 1),
-                        call("execute_bash", {"command": f"echo x > {project}/not-here.txt"}, 2)]))
+                        call("execute_bash", {"command": f"echo x > {project}/not-here.txt"}, 2),
+                        call("execute_bash", {"command": f"pwd; kill {outsider.pid}"}, 3),
+                        call("execute_bash", {"command": "mkfifo fifo && python3 -c \"import socket; socket.socket("
+                                                         "socket.AF_UNIX).bind('sock')\" && echo SOCKETS-OK"}, 4)]))
                 return iter(reply(calls=[call("task_complete", {"summary": f"{name} done"})]))
 
         team = Team()
@@ -3719,13 +3734,86 @@ class TestRunner:
                 probe = os.path.join(project, "main-still-writes.txt")
                 open(probe, "w").close()  # the limit was the swarm's threads', not this one's
                 self.check("swarm: the main thread is not confined", os.path.isfile(probe))
+                self.check("swarm: agents cannot signal processes they did not start",
+                           outsider.poll() is None and any("not permitted" in r for r in r_results), repr(r_results))
+                self.check("swarm: the sandbox allows FIFOs and Unix sockets (tmux, browsers) where it allows writes",
+                           any("SOCKETS-OK" in r for r in r_results), repr(r_results))
+            self.check("swarm: agents are not promised a private $TMPDIR they lack",
+                       "$TMPDIR" not in researcher.get_system_prompt() or os.environ.get("TMPDIR") in researcher.sandbox_write)
+            self.check("swarm: agents' commands start in the workspace",
+                       any(r.startswith("Command executed") and swarm.dir in r for r in r_results), repr(r_results))
             self.check("swarm: the team's tokens count in the session",
                        main.usage_totals["input_tokens"] >= 300 and any(e[0] == "SWARM" for e in main.sink.events))
             self.check("swarm: the result is the swarm's answer",
                        ("RESULT", {"text": "The fix is in the workspace.", "source": "task_complete", "complete": True})
                        in main.sink.events)
         finally:
+            outsider.kill()
             _shutil.rmtree(project, ignore_errors=True)
+
+        class Solo:
+            """An orchestrator that would rather do the work itself: it only ever calls task_complete."""
+            def __init__(self):
+                self.chat = self.completions = self
+
+            def create(self, **params):
+                return iter(reply(calls=[call("task_complete", {"summary": "I did it myself."})]))
+        project = _tempfile.mkdtemp()
+        main = self.make_commander()
+        main.cwd = main.start_cwd = project
+        main.client = Solo()
+        try:
+            status = main.run_swarm("make it", 3, 600)
+            results = [m["content"] for m in main.swarm.members["orchestrator"]["agent"].conversation_history
+                       if m.get("role") == "tool"]
+            self.check("swarm: finishing without a team is refused once (then accepted)",
+                       status == "complete" and len(results) == 2 and "started no team" in results[0], repr(results))
+        finally:
+            _shutil.rmtree(project, ignore_errors=True)
+        project = _tempfile.mkdtemp()
+        main = self.make_commander()
+        main.cwd = main.start_cwd = project
+        try:
+            swarm = aic.Swarm(main, 2, 600, "t")
+            worker = swarm._agent("dev-1", "a role", "")
+            swarm.post("orchestrator", "a long message " * 20)
+            swarm.unread("dev-1")
+            with open(swarm.channel, "w", encoding="utf-8") as f:  # an agent rewrote the chat with write_file
+                f.write("orchestrator: PLAN in short\n")
+            swarm.post("orchestrator", "after the rewrite")
+            seen = swarm.unread("dev-1")
+            self.check("swarm: a rewritten chat file is read again from its start",
+                       seen == ["orchestrator: PLAN in short", "orchestrator: after the rewrite"], repr(seen))
+
+            def failing(task):
+                worker.sink.emit("ERROR", {"text": "[API ERROR] context length exceeded"})
+                return "error"
+            worker.run = failing
+            swarm._run_member("dev-1", "x")
+            self.check("swarm: an agent that fails says why on the chat",
+                       "dev-1: [finished: error] [API ERROR] context length exceeded" in swarm.transcript(),
+                       repr(swarm.transcript()))
+        finally:
+            _shutil.rmtree(project, ignore_errors=True)
+        # a swarm agent's commands never read the keyboard: it belongs to the TUI (or the steering reader)
+        r, w = os.pipe()
+        tty = NS(isatty=lambda: True, fileno=lambda: r)
+        workdir = _tempfile.mkdtemp()
+        main = self.make_commander()
+        main.cwd = main.start_cwd = workdir
+        worker = aic.Swarm(main, 1, 600, "t")._agent("worker-1", "a role", "")
+        saved, sys.stdin = sys.stdin, tty
+        try:
+            os.write(w, b"keys")
+            worker.execute_bash_command("sleep 0.4")
+        finally:
+            sys.stdin = saved
+        import select as _select
+        left = os.read(r, 10) if _select.select([r], [], [], 0)[0] else b""
+        os.close(r)
+        os.close(w)
+        _shutil.rmtree(workdir, ignore_errors=True)
+        self.check("swarm: agents' commands leave the keyboard to the TUI", left == b"keys", repr(left))
         too_big = aic.build_parser()
         with contextlib.redirect_stderr(io.StringIO()):
             try:
@@ -3733,8 +3821,8 @@ class TestRunner:
                 ok = args.swarm == 3 and args.swarm_timeout == 90.0 and too_big.parse_args([]).swarm == 0
             except SystemExit:
                 ok = False
-        self.check("swarm: --swarm N and --swarm-timeout parse (default: off, an hour)",
-                   ok and too_big.parse_args([]).swarm_timeout == 3600)
+        self.check("swarm: --swarm N and --swarm-timeout parse (default: off, 4 hours)",
+                   ok and too_big.parse_args([]).swarm_timeout == 14400)
 
     def test_todo_and_task_complete(self):
         todo = {"items": [{"text": "one", "status": "done"}, {"text": "two", "status": "in_progress"}, "three"]}

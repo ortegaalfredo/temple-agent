@@ -239,7 +239,7 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--json` | Emit every event as one JSON object per line on stdout (implies `--nogui`). Replies come as one `LLM_MESSAGE` event with the whole text, not token by token; there are no `TOKEN_USAGE` events, the run's token totals come in the final `SHUTDOWN` event (`usage`). The run's result comes as a `RESULT` event (`text`; `source`: `task_complete`, `marker`, or `time_limit`/`max_steps` for the final answer at a limit; `complete`) and again in `SHUTDOWN` (`result`, empty without one). |
 | `--steer` | `--nogui`: steer from stdin even when it is not a terminal (from a terminal it always does; see [Steering in `--nogui` mode](#steering-in---nogui-mode)). With `--json` a program writes its steering lines to stdin and gets a `SUGGESTION_QUEUED` event for each. Not on Windows. |
 | `--swarm N` | Experimental: the first request goes to a team of up to N agents (see [Swarm mode](#swarm-mode-experimental)); in the TUI, `/swarm [N] TASK` starts another. |
-| `--swarm-timeout SECONDS` | Wall-clock limit of each swarm agent (default: `3600`). |
+| `--swarm-timeout SECONDS` | Wall-clock limit of each swarm agent (default: `14400`, 4 hours). |
 | `request` | The task request (positional). In `--nogui` mode it is required unless `--loop` is given; when stdin is piped it is read from there. |
 
 In `--nogui` mode the exit status tells scripts how the run ended: `0` task
@@ -659,8 +659,8 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
 - **The orchestrator** reads the task, designs the team it needs (up to N
   agents, each with a specialization and a system prompt of its choosing:
   researcher, developer, tester...), starts them with `spawn_agent`,
-  coordinates them and checks their work before it answers. It cannot finish
-  while an agent still works.
+  coordinates them and checks their work before it answers: the team does the
+  work, even for a small task. It cannot finish while an agent still works.
 - **The agents** work in parallel, each with a context of its own and the
   usual tools.
 - **The chat** is a file, `work/swarm/<id>/channel.md`, one message per line
@@ -669,10 +669,11 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
   goes there as `user: ...`.
 - **Writes**: swarm agents read anything but write only in their private
   workspace, `work/swarm/<id>/`, and `/tmp`. With the sandbox on, Landlock
-  enforces it on their threads and on every command they run. To change the
+  enforces it on their threads and on every command they run, and they can
+  signal (`kill`, `pkill`) only processes they started. To change the
   project they work on a copy there and deliver a patch, which the agent (or
   you) can then apply.
-- **Time**: each agent has an hour (`--swarm-timeout`). Near the end it is
+- **Time**: each agent has 4 hours (`--swarm-timeout`). Near the end it is
   told to finish, and at the end it answers without tools, as with
   `--time-limit`.
 - **The answer**: the orchestrator's final answer joins the conversation as

@@ -1,6 +1,27 @@
 Temple Agent changelog
 ======================
 
+3.1.1
+-----
+
+Fixes from an end-to-end swarm test against a real model:
+
+- Swarm: --swarm-timeout defaults to 4 hours (was 1).
+- Swarm: the orchestrator delegates: it starts a team even for a small task
+  (finishing without one is refused once) instead of doing the work alone.
+- Swarm: agents' commands no longer read the keyboard, which made the TUI
+  hard to type in while a swarm ran (and raced --nogui steering).
+- Swarm: agents can signal only processes they started (Landlock signal
+  scope): a `pkill` can no longer reach the user's own programs.
+- Swarm: agents start in the swarm's workspace; a rewritten chat file is
+  read again from its start; an agent that fails says why on the chat; no
+  promise of a private $TMPDIR they lack. The Swarm tab redraws less.
+- Sandbox: Unix sockets and named pipes can be created where writes are
+  allowed (tmux, ssh-agent, headless Chrome failed), and files can be moved
+  between directories (os.rename failed with EXDEV).
+- A reply cut off at the output limit in the middle of a tool call is now
+  reported as the limit (split the work), not as malformed JSON to resend.
+
 3.1.0
 -----
 
