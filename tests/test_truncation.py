@@ -3693,7 +3693,10 @@ class TestRunner:
                         call("execute_bash", {"command": f"echo x > {project}/not-here.txt"}, 2),
                         call("execute_bash", {"command": f"pwd; kill {outsider.pid}"}, 3),
                         call("execute_bash", {"command": "mkfifo fifo && python3 -c \"import socket; socket.socket("
-                                                         "socket.AF_UNIX).bind('sock')\" && echo SOCKETS-OK"}, 4)]))
+                                                         "socket.AF_UNIX).bind('sock')\" && echo SOCKETS-OK"}, 4),
+                        call("execute_bash", {"command": "touch \"$TMPDIR/t\" && echo TMP=$TMPDIR; "
+                                                         f"touch /tmp/{os.path.basename(project)}-probe"}, 5),
+                        call("execute_bash", {"command": "nohup sleep 300 >/dev/null 2>&1 & echo LEFTOVER=$!"}, 6)]))
                 return iter(reply(calls=[call("task_complete", {"summary": f"{name} done"})]))
 
         team = Team()
@@ -3738,8 +3741,29 @@ class TestRunner:
                            outsider.poll() is None and any("not permitted" in r for r in r_results), repr(r_results))
                 self.check("swarm: the sandbox allows FIFOs and Unix sockets (tmux, browsers) where it allows writes",
                            any("SOCKETS-OK" in r for r in r_results), repr(r_results))
-            self.check("swarm: agents are not promised a private $TMPDIR they lack",
-                       "$TMPDIR" not in researcher.get_system_prompt() or os.environ.get("TMPDIR") in researcher.sandbox_write)
+            tmp_out = next((r for r in r_results if "TMP=" in r), "")
+            self.check("swarm: agents' temp files go to the swarm's $TMPDIR, removed at its end",
+                       f"TMP={swarm.tmp}" in tmp_out and "$TMPDIR" in researcher.get_system_prompt()
+                       and swarm.tmp in researcher.get_system_prompt() and not os.path.exists(swarm.tmp), tmp_out)
+            if main.sandbox_enabled:
+                probe = f"/tmp/{os.path.basename(project)}-probe"
+                self.check("swarm: /tmp is read-only to the swarm", not os.path.exists(probe)
+                           and "Permission denied" in tmp_out, tmp_out)
+                with contextlib.suppress(OSError):
+                    os.remove(probe)
+            leftover = int(_re.search(r"LEFTOVER=(\d+)", " ".join(r_results)).group(1))
+            try:
+                state = open(f"/proc/{leftover}/stat").read().split(") ")[1][0]
+            except OSError:
+                state = "gone"
+            self.check("swarm: processes the team leaves running are stopped at its end",
+                       state in ("gone", "Z", "X"), state)
+            lead = team.prompts["orchestrator"]
+            self.check("swarm: the prompts teach a check first, races, fresh reviews, early versions, handoffs",
+                       "First make the check" in lead and "the floor, not the check" in lead and "a race:" in lead
+                       and "compare them all side by side" in lead and "One review-and-fix round" in lead and "fresh=true" in lead
+                       and "first third of the time" in lead and "what you can measure" in team.prompts["researcher-1"]
+                       and "handoff" in team.prompts["researcher-1"])
             self.check("swarm: agents' commands start in the workspace",
                        any(r.startswith("Command executed") and swarm.dir in r for r in r_results), repr(r_results))
             self.check("swarm: the team's tokens count in the session",
@@ -3776,6 +3800,7 @@ class TestRunner:
         try:
             swarm = aic.Swarm(main, 2, 600, "t")
             worker = swarm._agent("dev-1", "a role", "")
+            swarm._agent("dev-2", "a role", "")
             swarm.post("orchestrator", "a long message " * 20)
             swarm.unread("dev-1")
             with open(swarm.channel, "w", encoding="utf-8") as f:  # an agent rewrote the chat with write_file
@@ -3784,6 +3809,34 @@ class TestRunner:
             seen = swarm.unread("dev-1")
             self.check("swarm: a rewritten chat file is read again from its start",
                        seen == ["orchestrator: PLAN in short", "orchestrator: after the rewrite"], repr(seen))
+
+            swarm.members["dev-1"]["read"] = os.path.getsize(swarm.channel)
+            for sender, text in (("dev-2", "a detail for nobody"), ("dev-2", "@dev-1 your turn\ndetails"),
+                                 ("dev-2", "@dev-10 not you"), ("orchestrator", "for everyone"),
+                                 ("dev-2", "[finished: complete] done")):
+                swarm.post(sender, text)
+            swarm._deliver("dev-1")
+            got = worker.conversation_history[-1]["content"]
+            self.check("swarm: agents get the lead's messages, finish notices and those naming them, not the rest",
+                       "@dev-1 your turn\n  details" in got and "for everyone" in got and "[finished:" in got
+                       and "nobody" not in got and "@dev-10" not in got and "(2 more between other agents" in got, got)
+            swarm._run_member = lambda name, task: None  # (no model behind these)
+            full = swarm._spawn({"name": "dev-3", "system_prompt": "r", "task": "t"})
+            swarm.members["dev-1"]["state"] = "complete"
+            swarm.post("orchestrator", "the plan, which a reviewer must not see")
+            started = swarm._spawn({"name": "reviewer", "system_prompt": "You review.", "task": "Review x.",
+                                    "fresh": True})
+            swarm.post("orchestrator", "@all the plan again")
+            swarm.post("orchestrator", "@reviewer check y too")
+            swarm._deliver("reviewer")
+            reviewer = swarm.members["reviewer"]["agent"]
+            seen = " ".join(str(m.get("content")) for m in reviewer.conversation_history)
+            self.check("swarm: a fresh reviewer gets no plan or chat, only what names it; finished agents free slots",
+                       full.startswith("Not started") and started.startswith("Started reviewer")
+                       and "check y too" in seen and "must not see" not in seen and "plan again" not in seen
+                       and "fresh pair of eyes" in reviewer.swarm_note and "not a verdict" in reviewer.swarm_note and "it has the plan" not in reviewer.swarm_note,
+                       f"{full!r} {started!r} {seen!r}")
+            del swarm._run_member
 
             def failing(task):
                 worker.sink.emit("ERROR", {"text": "[API ERROR] context length exceeded"})
@@ -3794,6 +3847,7 @@ class TestRunner:
                        "dev-1: [finished: error] [API ERROR] context length exceeded" in swarm.transcript(),
                        repr(swarm.transcript()))
         finally:
+            swarm.cleanup()
             _shutil.rmtree(project, ignore_errors=True)
         # a swarm agent's commands never read the keyboard: it belongs to the TUI (or the steering reader)
         r, w = os.pipe()
@@ -3801,7 +3855,8 @@ class TestRunner:
         workdir = _tempfile.mkdtemp()
         main = self.make_commander()
         main.cwd = main.start_cwd = workdir
-        worker = aic.Swarm(main, 1, 600, "t")._agent("worker-1", "a role", "")
+        kb_swarm = aic.Swarm(main, 1, 600, "t")
+        worker = kb_swarm._agent("worker-1", "a role", "")
         saved, sys.stdin = sys.stdin, tty
         try:
             os.write(w, b"keys")
@@ -3812,6 +3867,7 @@ class TestRunner:
         left = os.read(r, 10) if _select.select([r], [], [], 0)[0] else b""
         os.close(r)
         os.close(w)
+        kb_swarm.cleanup()
         _shutil.rmtree(workdir, ignore_errors=True)
         self.check("swarm: agents' commands leave the keyboard to the TUI", left == b"keys", repr(left))
         too_big = aic.build_parser()

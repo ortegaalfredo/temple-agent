@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.1.1"
+__version__ = "3.1.2"
 
 import argparse
 import asyncio
@@ -19,6 +19,7 @@ import codecs
 import collections
 import contextlib
 import difflib
+import glob
 import json
 import os
 import queue
@@ -1216,6 +1217,7 @@ class TempleAgent:
         self.pane = ""  # the TUI's right-panel tab for this session (status, shell or tools)
         self._job_count = self._output_count = 0
         self._scratch: str | None = None  # temp dir for the cwd file, saved outputs and job logs
+        self.command_env: dict[str, str] = {}  # added to its commands' environment (a swarm's TMPDIR and tag)
 
         self.conversation_history: list[dict[str, Any]] = []
         self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2120,8 +2122,9 @@ Rules:
                "or web search)" if not ports else
                f"network access only to TCP port{'s' * (len(ports) > 1)} {', '.join(map(str, ports))} (on any "
                f"host); connections to other ports fail")
-        tmp = (" (temporary files: $TMPDIR, removed at exit)"  # (--sandbox-write's private one; a swarm's has none)
-               if self.sandbox_write is not None and os.environ.get("TMPDIR") in self.sandbox_write else "")
+        tmp = (" (temporary files: $TMPDIR, removed at exit)"  # (--sandbox-write's private one, or a swarm's)
+               if self.sandbox_write is not None
+               and (self.command_env.get("TMPDIR") or os.environ.get("TMPDIR")) in self.sandbox_write else "")
         return (f"You are running inside an OS-level sandbox with these limits: you may WRITE only to {write}{tmp}; "
                 f"you may {reads}; you may execute programs anywhere; you have {net}. Anything outside these "
                 f"limits fails with 'Permission denied': work within them, and tell the user if the task needs more.")
@@ -2177,7 +2180,7 @@ Rules:
         removed at exit; "" when none can be made."""
         if self._scratch is None:
             self._scratch = ""
-            for base in (None, "/tmp"):  # /tmp: a $TMPDIR outside the sandbox
+            for base in (self.command_env.get("TMPDIR"), None, "/tmp"):  # /tmp: a $TMPDIR outside the sandbox
                 with contextlib.suppress(OSError):
                     self._scratch = tempfile.mkdtemp(prefix="aic-", dir=base)
                     break
@@ -2210,7 +2213,7 @@ Rules:
     def _execute_posix(self, command: str, cwd: str, cwd_file: str) -> tuple[str, int]:
         # Everything is prepared before the fork: other threads run in this process, so
         # the child only makes system calls (setting os.environ there takes libc's lock).
-        env = {**os.environ, **_COMMAND_ENV, "PWD": cwd, "AIC_CWD_FILE": cwd_file}
+        env = {**os.environ, **_COMMAND_ENV, **self.command_env, "PWD": cwd, "AIC_CWD_FILE": cwd_file}
         argv = [_POSIX_SHELL, "-c", _SHELL_PRELUDE + (_CWD_TRAP if cwd_file else "") + command]
         winsize = struct.pack("HHHH", 50, 200, 0, 0)  # a wide window: fewer wrapped lines
         try:
@@ -2408,7 +2411,7 @@ Rules:
         try:
             proc = subprocess.Popen(_powershell_argv(command, bool(cwd_file)), stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=cwd,
-                                    env={**os.environ, "AIC_CWD_FILE": cwd_file},
+                                    env={**os.environ, **self.command_env, "AIC_CWD_FILE": cwd_file},
                                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except OSError as exc:
             return self._finish_command(bytearray(f"Failed to start shell: {exc}\n".encode()), command, 1, False)
@@ -3250,7 +3253,8 @@ Rules:
             with open(log, "wb") as out:
                 proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=subprocess.STDOUT, start_new_session=not _IS_WINDOWS,
-                                        env={**os.environ, **_COMMAND_ENV, "PWD": cwd}, preexec_fn=_confine_command,
+                                        env={**os.environ, **_COMMAND_ENV, **self.command_env, "PWD": cwd},
+                                        preexec_fn=_confine_command,
                                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except (OSError, subprocess.SubprocessError) as exc:
             return done(f"ERROR: the background job could not start: {exc}", 1)
@@ -3800,7 +3804,10 @@ _SWARM_TOOLS = {
         name={"type": "string", "description": "A short unique name, e.g. developer-1"},
         system_prompt={"type": "string", "description": "Its specialization: the role and expertise it brings "
                                                         "(it becomes part of its system prompt)"},
-        task={"type": "string", "description": "Its assignment: what to do, which files or parts, what to deliver"}),
+        task={"type": "string", "description": "Its assignment: what to do, which files or parts, what to deliver"},
+        fresh={"type": "boolean", "description": "true for a reviewer: it sees neither the plan nor the chat, only "
+                                                 "its task and the messages naming it (@name), to judge the result "
+                                                 "with fresh eyes"}),
     "wait_for_team": _tool(
         "wait_for_team", "Wait until the team has news (a chat message, an agent finishing), at most `seconds`; "
                          "returns the news and the state of every agent.", [],
@@ -3835,8 +3842,9 @@ class Swarm:
     """--swarm N / /swarm: an orchestrator agent designs a team of up to N specialized agents for one
     request, starts them (threads, each with a context of its own) and coordinates them over a chat file;
     its final answer is the swarm's. They can read anything but write only in the swarm's private
-    workspace, work/swarm/<id>/ (the chat is there), and /tmp: when the sandbox is on, Landlock confines
-    the orchestrator's thread and every thread and command it starts."""
+    workspace, work/swarm/<id>/ (the chat is there), and its $TMPDIR: when the sandbox is on, Landlock
+    confines the orchestrator's thread and every thread and command it starts. When it ends, the processes
+    its commands left running (they carry its tag in their environment) are stopped and $TMPDIR removed."""
 
     def __init__(self, parent: TempleAgent, size: int, timeout: float, request: str):
         self.parent, self.sink, self.size, self.timeout = parent, parent.sink, max(1, size), timeout
@@ -3851,6 +3859,9 @@ class Swarm:
         self.lock, self.approvals, self.news = threading.Lock(), threading.Lock(), threading.Condition()
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
         self.started, self.nudged = time.monotonic(), False
+        self.tmp = tempfile.mkdtemp(prefix="temple-swarm-")  # (short: a Unix socket's path is at most 107 bytes)
+        self.tag = os.path.basename(self.tmp)
+        atexit.register(shutil.rmtree, self.tmp, True)  # (cleanup() removes it, unless the program quits first)
 
     # The chat ---------------------------------------------------------------------
 
@@ -3884,18 +3895,42 @@ class Swarm:
             return [line for line in f.read().splitlines() if line.strip() and not line.startswith("#")]
         return []
 
+    def _for(self, name: str, lines: list[str]) -> tuple[list[str], int]:
+        """The messages among *lines* that *name* gets at its steps, and how many others it was spared: the
+        orchestrator gets all; an agent, the orchestrator's and the user's, finish notices and those naming it
+        (@name, @all); a fresh reviewer, only those naming it by name."""
+        msgs: list[list[str]] = []
+        for line in lines:
+            if line.startswith("  ") and msgs:
+                msgs[-1].append(line)
+            else:
+                msgs.append([line])
+        mine, other = [], 0
+        for msg in msgs:
+            sender, _, text = msg[0].partition(": ")
+            whole = "\n".join(msg)
+            if (name == "orchestrator" or re.search(rf"@{re.escape(name)}(?![\w-])", whole)
+                    or not self.members[name].get("fresh") and (sender in ("orchestrator", "user")
+                                                               or text.startswith("[finished:") or "@all" in whole)):
+                mine += msg
+            else:
+                other += 1
+        return mine, other
+
     def _deliver(self, name: str) -> None:
         """At each step: the chat's news for *name* (the orchestrator first posts what the user typed)."""
         if name == "orchestrator":
             for text in self.parent.take_suggestions():
                 self.post("user", text)
-        if lines := self.unread(name):
+        lines, other = self._for(name, self.unread(name))
+        if lines:
+            more = f"\n({other} more between other agents: in {self.channel})" if other else ""
             self.members[name]["agent"].conversation_history.append(
-                {"role": "user", "content": "[Swarm chat] New messages:\n" + "\n".join(lines)})
+                {"role": "user", "content": "[Swarm chat] New messages:\n" + "\n".join(lines) + more})
 
     # The team -----------------------------------------------------------------------
 
-    def _agent(self, name: str, role: str, note: str) -> TempleAgent:
+    def _agent(self, name: str, role: str, note: str, fresh: bool = False) -> TempleAgent:
         p, left = self.parent, self.timeout - (time.monotonic() - self.started)
         agent = TempleAgent(
             api_base=p.base_url, model=p.model, api_key=p.api_key, show_thinking=p.show_thinking,
@@ -3903,15 +3938,16 @@ class Swarm:
             sink=SwarmSink(self, name), max_steps=p.max_steps, compress_algorithm=p.compress_algorithm,
             compress_target=p.compress_target, fast=p.fast, reasoning_effort=p.reasoning_effort,
             sandbox_enabled=p.sandbox_enabled, sandbox_write_dir=self.dir, sandbox_read=p.sandbox_read,
-            sandbox_write=[self.dir, tempfile.gettempdir()], sandbox_ports=p.sandbox_ports,
+            sandbox_write=[self.dir, self.tmp], sandbox_ports=p.sandbox_ports,
             auto_approve_reads=p.auto_approve_reads, no_approver=p.no_approver, time_limit=max(60.0, left))
         agent.client, agent.max_tokens, agent.sampling = p.client, p.max_tokens, dict(p.sampling)
         agent.task_summary_enabled, agent.start_cwd = False, self.dir  # (commands start there)
+        agent.command_env = {"TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
         agent.resume_event = p.resume_event  # (/pause holds the whole team)
         agent.swarm_note, agent.on_step = note, lambda: self._deliver(name)
         agent.extra_tools = {"post_message": (_SWARM_TOOLS["post_message"], lambda args: self._post(name, args))}
         self.members[name] = {"name": name, "role": role, "agent": agent, "state": "running", "action": "",
-                              "read": 0, "thread": None}
+                              "read": 0, "thread": None, "fresh": fresh}
         return agent
 
     def _run_member(self, name: str, task: str) -> None:
@@ -3926,11 +3962,11 @@ class Swarm:
             self.post(name, f"[finished: {status}] {agent.final_summary or member.get('error') or '(no summary)'}")
 
     def _lead(self, request: str) -> None:
-        """The orchestrator's thread: limited to writing in the workspace and /tmp and to signalling its own
+        """The orchestrator's thread: limited to writing in the workspace and $TMPDIR and to signalling its own
         processes (a pkill cannot reach the user's), with all it starts."""
         if self.parent.sandbox_enabled:
             try:
-                _landlock(None, [self.dir, tempfile.gettempdir(), "/tmp"], signals=False).apply()
+                _landlock(None, [self.dir, self.tmp], signals=False).apply()
             except Exception as exc:
                 self.event("orchestrator", "ERROR", {"text": f"[SWARM] writes could not be limited: {exc}"})
         self._run_member("orchestrator", request)
@@ -3949,8 +3985,34 @@ class Swarm:
         self.stop()  # stopped by the user, or the orchestrator is done: nobody works on
         for thread in [lead, *(m["thread"] for m in list(self.members.values()) if m["thread"])]:
             thread.join(30)
+        self.cleanup()
         status = "stopped" if self.parent.stop_event.is_set() else self.members["orchestrator"]["state"]
         return status, orch.final_summary
+
+    def _tagged(self) -> list[int]:
+        """The processes started by the team's commands, their children included: they inherit the tag."""
+        tag, pids = f"TEMPLE_SWARM={self.tag}".encode(), []
+        for path in glob.glob("/proc/[0-9]*/environ"):
+            with contextlib.suppress(OSError, ValueError), open(path, "rb") as f:
+                if tag in f.read().split(b"\0"):
+                    pids.append(int(path.split("/")[2]))
+        return pids
+
+    def cleanup(self) -> None:
+        """At the end: stop what the team left running (servers, browsers, nohup jobs), remove $TMPDIR."""
+        left = self._tagged()
+        for sig, grace in ((signal.SIGTERM, 3.0), (getattr(signal, "SIGKILL", signal.SIGTERM), 1.0)):
+            for pid in self._tagged():
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig)
+            end = time.monotonic() + grace
+            while self._tagged() and time.monotonic() < end:
+                time.sleep(0.1)
+        if left:
+            alive = self._tagged()
+            self.event("orchestrator", "LOG", {"text": f"[SWARM] Stopped {len(left) - len(alive)} processes the team "
+                       f"left running" + (f"; these resist: {alive}" if alive else "")})
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def stop(self) -> None:
         for member in list(self.members.values()):
@@ -3991,20 +4053,25 @@ class Swarm:
     def _spawn(self, args: dict) -> str:
         name = "-".join(re.findall(r"[a-z0-9]+", str(args.get("name") or "").lower()))[:30]
         role, task = (str(args.get(key) or "").strip() for key in ("system_prompt", "task"))
-        workers = len(self.members) - 1
+        fresh = args.get("fresh") in (True, "true", "True", 1)
+        workers = sum(m["state"] == "running" for m in list(self.members.values()) if m["name"] != "orchestrator")
         if not (name and role and task):
             return "ERROR: spawn_agent needs a name, a system_prompt and a task."
         if workers >= self.size:
-            return f"Not started: the team is full ({self.size} agents). Give the work to one of them on the chat."
+            return (f"Not started: {self.size} agents are at work, the most at once. Give the work to one of them "
+                    f"on the chat, or wait for one to finish.")
         if name in self.members or name == "user":
             return f"Not started: the name {name} is taken."
-        agent = self._agent(name, role, self._member_note(name, role))
+        agent = self._agent(name, role, self._member_note(name, role, fresh), fresh)
+        if fresh:  # (it starts reading the chat from here: only what names it from now on)
+            self.members[name]["read"] = os.path.getsize(self.channel)
         thread = self.members[name]["thread"] = threading.Thread(target=self._run_member, args=(name, task),
                                                                  daemon=True, name=f"swarm-{name}")
         thread.start()
         self.event(name, "START", {"text": role})
-        return (f"Started {name} ({workers + 1} of at most {self.size}) with its task; it reads the chat at every "
-                f"step. Its {agent.time_limit / 60:.0f} minutes run out at the swarm's deadline.")
+        return (f"Started {name} ({workers + 1} at work, at most {self.size}) with its task; "
+                + ("it sees only messages naming it (@" + name + ")" if fresh else "it reads the chat at every step")
+                + f". Its {agent.time_limit / 60:.0f} minutes run out at the swarm's deadline.")
 
     def _wait(self, args: dict) -> str:
         try:
@@ -4032,23 +4099,39 @@ class Swarm:
     # The system-prompt notes -------------------------------------------------------------
 
     def _lead_note(self) -> str:
-        team = "one agent" if self.size == 1 else f"2 to {self.size} agents"
+        team = "one agent" if self.size == 1 else f"up to {self.size} agents at once"
         return f"""
 
-**Swarm orchestrator:** the user asked for a swarm: you lead a team of up to {self.size} agents working in parallel on the request, each with a context of its own, all on this machine. You design the team, coordinate it and give the final answer; the team does the work.
-- Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant code; the project is {self.parent.cwd}), then design the team and start it before doing any of the work yourself: {team}, as many as the task's size and complexity warrant, each specialized (e.g. researcher, architect, developer, bug fixer, tester, reviewer, documenter). Start each with spawn_agent: a short name (developer-1), a system prompt making it an expert in its role, and a concrete task (what to do, which files, what to deliver). Split the work so no two agents edit the same file at once.
-- Commands start in the swarm's private workspace {self.dir}. Everyone, you included, can read anything but write only there and in /tmp: everything else is read-only (Permission denied), so keep every file there. To change the project, have the team work on a copy in the workspace and deliver the change as a patch file there: git clone -q {self.parent.cwd} {self.dir}/repo in a git repository, else rsync -a --exclude=work {self.parent.cwd}/ {self.dir}/repo/ (the workspace is inside the project: a plain cp -r would copy it into itself).
-- The team chats in {self.channel}: post_message reaches everyone, so post the plan first (everyone reads the chat when they start; a long plan goes in a file in the workspace, named in the post). Write to the chat only with post_message, never by editing the file. The team's messages reach you at every step. To wait for news (messages, agents finishing) call wait_for_team instead of polling. Messages from "user" come from the person who asked: follow them.
-- Steer the team on the chat: answer questions, settle conflicts, reassign work. When every agent has finished, check the result yourself (run the tests in the copy, read the patch), then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it)."""
+**Swarm orchestrator:** the user asked for a swarm: you lead a team of agents working in parallel on the request, each with a context of its own, all on this machine. You design the team, coordinate it and give the final answer; the team does the work.
+- Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant code; the project is {self.parent.cwd}), then start the team before doing any of the work yourself: {team} (an agent's slot frees when it finishes). Start each with spawn_agent: a short name (developer-1), a system prompt making it an expert in its role, and a brief: the goal, its files, what to deliver, what is out of scope, and how it is checked. Give goals and limits, not the implementation.
+- First make the check: decide how the result will be judged and turn that into a script in the workspace (e.g. check.sh) that tests the deliverable and prints numbers against targets. That it runs without errors is the floor, not the check: measure the qualities the user asked for, on the actual output (the behavior under tests, the content of a document, the shapes and proportions of a rendered scene), so a poor result scores low. Write it yourself or make it one agent's first task, and name it in the plan: every agent runs it before reporting, and it ranks alternatives. When a review finds a defect the check missed, add it to the check.
+- Size the team to the task: a small change, one builder and a reviewer; one hard piece that decides the result (the model in a 3D scene, a core algorithm, a tricky bug), a race: 2 or 3 builders make it independently, each in a directory of its own and with a different approach, post their check scores to @all as they improve and may copy what works from the best (never editing another's files), and the winner is chosen by comparing them all (below), not by which finishes first; parts of similar difficulty that are truly independent, one agent each. Any one file has one writer.
+- Review: when a deliverable is ready, start a reviewer with fresh=true: it sees neither the plan nor the chat, only its task (what to review, the check, the criteria), so it judges with fresh eyes. In a race, wait for every entry (or until a third of the time is left), then have one fresh reviewer compare them all side by side, against the same criteria and the user's request, and rank them with reasons. Pass its findings to the writer, who decides what to fix. One review-and-fix round is the norm: after the fixes, run the check and finish; start another round only if the check fails or the review found a defect the user would plainly notice, not for polish.
+- Scope the work to what the team can finish well in its time: a simple version that works beats an ambitious one that does not. Ask for something working end to end within the first third of the time, then improve it in rounds; integrate and check the pieces as they land, not at the end. Do not edit a file an agent is working on: post the fix to it.
+- Commands start in the swarm's private workspace {self.dir}. Everyone, you included, can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: everything else is read-only (Permission denied), so keep every file in the workspace. To change the project, have the team work on a copy in the workspace and deliver the change as a patch file there: git clone -q {self.parent.cwd} {self.dir}/repo in a git repository, else rsync -a --exclude=work {self.parent.cwd}/ {self.dir}/repo/ (the workspace is inside the project: a plain cp -r would copy it into itself).
+- The team chats in {self.channel} with post_message (never by editing the file). You get every message at your steps; an agent gets yours, the user's, finish notices and those naming it (@name, or @all), so name whom a message is for. Post the plan first (a long plan goes in a file in the workspace, named in the post). To wait for news (messages, agents finishing) call wait_for_team instead of polling. Messages from "user" come from the person who asked: follow them.
+- Steer the team: answer questions, settle conflicts, reassign work. When every agent has finished, run the check yourself, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
 
-    def _member_note(self, name: str, role: str) -> str:
+    def _member_note(self, name: str, role: str, fresh: bool = False) -> str:
+        chat = (f"- You are a fresh pair of eyes: you see neither the plan nor the chat ({self.channel}; do not read it), "
+                f"only your task and messages naming you (@{name}). Judge the result as it is, by running it and the "
+                f"checks, against the criteria you were given; a passing check is not a verdict: measure the qualities "
+                f"the criteria name yourself, on the actual output. When you compare entries, use the same measures "
+                f"for all and rank them with reasons. Question the criteria if the result shows they are wrong."
+                if fresh else
+                f"- The team chats in {self.channel} (read it when you start: it has the plan). At your steps you get "
+                f"the orchestrator's messages, finish notices and messages naming you (@{name}, or @all); the rest "
+                f"stays in the file, to read when you need it. post_message (never editing the file) sends yours: "
+                f"name whom it is for. Post briefly what you work on, findings the others need, and questions; "
+                f"agree on the chat before editing a file another agent works on.")
         return f"""
 
 **Swarm:** you are {name}, one of a team of agents led by the orchestrator, working in parallel on one task.
 **Your role (from the orchestrator):** {role}
-- Commands start in the swarm's private workspace {self.dir} (the project is {self.parent.cwd}). You can read anything but write only there and in /tmp: keep every file there (no work/ directories elsewhere).
-- The team chats in {self.channel} (read it when you start: it has the plan): the others' messages reach you at every step, and post_message (never editing the file) sends yours to everyone. Post briefly what you work on, findings the others need, and questions; agree on the chat before editing a file another agent works on.
-- Do your part only. When it is done and verified, call task_complete with what you did and where the results are: it goes to the chat for the orchestrator."""
+- Commands start in the swarm's private workspace {self.dir} (the project is {self.parent.cwd}). You can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: keep every file in the workspace (no work/ directories elsewhere).
+{chat}
+- Get a simple version of your part working first, then improve it. Check it with what you can measure and print (the team's check script, test results, error counts, sizes, positions, timings), not by describing it, and fix what the numbers show.
+- Do your part only. When it is done and verified, call task_complete with a handoff for the orchestrator: what you did, the files, the commands you ran to check it and their results, your assumptions, and what is left undone. Processes you leave running are stopped when the swarm ends."""
 
 
 # --- The TUI --------------------------------------------------------------------

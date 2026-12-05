@@ -1,6 +1,29 @@
 Temple Agent changelog
 ======================
 
+3.1.2
+-----
+
+A new swarm strategy, from research on agent teams and end-to-end tests:
+
+- Swarm: the orchestrator first makes a check (a script that measures the
+  result against the user's request, not just that it runs), then sizes the
+  team to the task: one builder and a reviewer, a race of 2 or 3 builders
+  with different approaches (they share check scores and may copy what
+  works), or one agent per independent part. Any one file has one writer.
+- Swarm: spawn_agent fresh=true starts a reviewer that sees neither the plan
+  nor the chat; in a race it compares every entry side by side and ranks
+  them. One review-and-fix round is the norm, then the swarm finishes.
+- Swarm: targeted chat. Agents get the orchestrator's and user's messages,
+  finish notices and messages naming them (@name, @all), with a count of
+  the rest; the orchestrator still gets everything.
+- Swarm: N is the most agents at work at once; a finished agent frees its
+  slot. Briefs give goal, files, deliverable, limits and how it is checked;
+  agents get a simple version working first and report as a handoff.
+- Swarm: agents write to a private $TMPDIR instead of /tmp, and when the
+  swarm ends every process they started (even nohup'd) is stopped and the
+  $TMPDIR is removed.
+
 3.1.1
 -----
 

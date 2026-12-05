@@ -656,23 +656,36 @@ accepts it; anything else sends the output back to the model as
 TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
 `--swarm`'s, else 5). Requests without them run exactly as before.
 
-- **The orchestrator** reads the task, designs the team it needs (up to N
-  agents, each with a specialization and a system prompt of its choosing:
-  researcher, developer, tester...), starts them with `spawn_agent`,
-  coordinates them and checks their work before it answers: the team does the
-  work, even for a small task. It cannot finish while an agent still works.
+- **The orchestrator** reads the task, plans the work and starts a team
+  with `spawn_agent`: up to N agents at once (a slot frees when one
+  finishes), each with a specialization and a system prompt of its choosing.
+  It first makes a check (a script that measures the result against
+  targets), then sizes the team to the task: one builder and a reviewer for a
+  small change, a race of 2 or 3 builders with different approaches for one
+  hard piece, one agent per part for independent parts; any one file has one
+  writer. When a deliverable is ready, a **fresh reviewer** (it sees neither
+  the plan nor the chat) judges it, or compares every race entry side by side
+  and ranks them; the writer fixes what it found, usually in one round. The
+  team does the work, even for a small task, and the orchestrator cannot
+  finish while an agent still works.
 - **The agents** work in parallel, each with a context of its own and the
-  usual tools.
+  usual tools, and get a simple version working first. Their final report is
+  a handoff: what they did, the files, the commands run and their results.
 - **The chat** is a file, `work/swarm/<id>/channel.md`, one message per line
-  (`developer-2: the patch is ready`). New messages reach every agent at its
-  next step, and `post_message` writes one. What you type while a swarm runs
-  goes there as `user: ...`.
+  (`developer-2: the patch is ready`), written with `post_message`. The
+  orchestrator reads every message; an agent gets the orchestrator's, finish
+  notices and those naming it (`@developer-2`, `@all`), and is told how many
+  others it skipped; a fresh reviewer gets only those naming it. What you
+  type while a swarm runs goes there as `user: ...` and reaches everyone.
 - **Writes**: swarm agents read anything but write only in their private
-  workspace, `work/swarm/<id>/`, and `/tmp`. With the sandbox on, Landlock
-  enforces it on their threads and on every command they run, and they can
-  signal (`kill`, `pkill`) only processes they started. To change the
-  project they work on a copy there and deliver a patch, which the agent (or
-  you) can then apply.
+  workspace, `work/swarm/<id>/`, and a private `$TMPDIR`. With the sandbox
+  on, Landlock enforces it on their threads and on every command they run
+  (`/tmp` is read-only to them), and they can signal (`kill`, `pkill`) only
+  processes they started. To change the project they work on a copy there
+  and deliver a patch, which the agent (or you) can then apply.
+- **Cleanup**: when the swarm ends, every process its agents started
+  (servers, browsers, even `nohup`'d ones) is stopped and its `$TMPDIR` is
+  removed; the answer says how to start what you need again.
 - **Time**: each agent has 4 hours (`--swarm-timeout`). Near the end it is
   told to finish, and at the end it answers without tools, as with
   `--time-limit`.
