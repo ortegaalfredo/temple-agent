@@ -660,14 +660,18 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
   with `spawn_agent`: up to N agents at once (a slot frees when one
   finishes), each with a specialization and a system prompt of its choosing.
   It first makes a check (a script that measures the result against
-  targets), then sizes the team to the task: one builder and a reviewer for a
-  small change, a race of 2 or 3 builders with different approaches for one
-  hard piece, one agent per part for independent parts; any one file has one
-  writer. When a deliverable is ready, a **fresh reviewer** (it sees neither
-  the plan nor the chat) judges it, or compares every race entry side by side
-  and ranks them; the writer fixes what it found, usually in one round. The
+  targets by using it as the user will: the real program through its real
+  interface, not a test mode), then sizes the team to the task: one builder
+  and a reviewer for a small change, a race of 2 or 3 builders with different
+  approaches for one hard piece, one agent per part for independent parts,
+  after settling what the parts share (style, names, formats) in one shared
+  file; any one file has one writer. When a deliverable is ready, **fresh
+  reviewers** (they see neither the plan nor the chat) judge every part of it
+  and that the parts fit together, or compare every race entry side by side
+  and rank them; a fixer fixes what they found, usually in one round. The
   team does the work, even for a small task, and the orchestrator cannot
-  finish while an agent still works.
+  finish while an agent still works, nor (once, with time left) before a
+  fresh reviewer has judged the result.
 - **The agents** work in parallel, each with a context of its own and the
   usual tools, and get a simple version working first. Their final report is
   a handoff: what they did, the files, the commands run and their results.
@@ -686,9 +690,11 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
 - **Cleanup**: when the swarm ends, every process its agents started
   (servers, browsers, even `nohup`'d ones) is stopped and its `$TMPDIR` is
   removed; the answer says how to start what you need again.
-- **Time**: each agent has 4 hours (`--swarm-timeout`). Near the end it is
-  told to finish, and at the end it answers without tools, as with
-  `--time-limit`.
+- **Time**: the team has 4 hours (`--swarm-timeout`), and the orchestrator
+  is told how much is used and left. Agents started in the first 60% of it
+  stop there (the build deadline): the rest is for reviews and fixes. Near
+  its end an agent is told to finish, and at the end it answers without
+  tools, as with `--time-limit`.
 - **The answer**: the orchestrator's final answer joins the conversation as
   the agent's reply to the request, so you can go on from it.
 - **Approvals**: swarm agents' commands ask like any other, one at a time,

@@ -1,6 +1,33 @@
 Temple Agent changelog
 ======================
 
+3.2.0
+-----
+
+Swarm changes from end-to-end tests (a terminal game, an SVG drawing and a
+15-chapter illustrated site, with swarms of 3 to 20 agents):
+
+- Swarm: checks and reviews use the deliverable as the user will: the real
+  program through its real interface (a terminal program in tmux, a page as
+  a screenshot, a library through its public API), not a test mode. A check
+  must fail a broken version, and the deliverable is never bent to pass it.
+- Swarm: a build deadline. Agents started in the first 60% of the time stop
+  there; the rest is for fresh reviews and fixes.
+- Swarm: the team status (wait_for_team) tells the time used and left, since
+  the models cannot tell the time, and warns when the build time is over and
+  no review has started. With more than 5 minutes left, the orchestrator
+  cannot finish (once) until a fresh reviewer has judged the result.
+- Swarm: every part is reviewed, not a sample, split among several fresh
+  reviewers when there are many. Reviewers try the edges (finishing,
+  failing, restarting, odd input) and rank race entries first by whether
+  they work as the user will use them. A fixer, a new agent that becomes
+  the file's one writer, fixes what they found.
+- Swarm: agents making parts of one deliverable first settle what the parts
+  share (style, names, formats, interfaces) in one shared file, and a
+  reviewer checks that the parts fit together.
+- Swarm: TMUX_TMPDIR points to the swarm's private $TMPDIR, so tmux works
+  for agents under the sandbox and its server is stopped with the swarm.
+
 3.1.2
 -----
 

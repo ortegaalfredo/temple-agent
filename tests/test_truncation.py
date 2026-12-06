@@ -3694,7 +3694,7 @@ class TestRunner:
                         call("execute_bash", {"command": f"pwd; kill {outsider.pid}"}, 3),
                         call("execute_bash", {"command": "mkfifo fifo && python3 -c \"import socket; socket.socket("
                                                          "socket.AF_UNIX).bind('sock')\" && echo SOCKETS-OK"}, 4),
-                        call("execute_bash", {"command": "touch \"$TMPDIR/t\" && echo TMP=$TMPDIR; "
+                        call("execute_bash", {"command": "touch \"$TMPDIR/t\" && echo TMP=$TMPDIR TMUX=$TMUX_TMPDIR; "
                                                          f"touch /tmp/{os.path.basename(project)}-probe"}, 5),
                         call("execute_bash", {"command": "nohup sleep 300 >/dev/null 2>&1 & echo LEFTOVER=$!"}, 6)]))
                 return iter(reply(calls=[call("task_complete", {"summary": f"{name} done"})]))
@@ -3743,7 +3743,7 @@ class TestRunner:
                            any("SOCKETS-OK" in r for r in r_results), repr(r_results))
             tmp_out = next((r for r in r_results if "TMP=" in r), "")
             self.check("swarm: agents' temp files go to the swarm's $TMPDIR, removed at its end",
-                       f"TMP={swarm.tmp}" in tmp_out and "$TMPDIR" in researcher.get_system_prompt()
+                       f"TMP={swarm.tmp} TMUX={swarm.tmp}" in tmp_out and "$TMPDIR" in researcher.get_system_prompt()
                        and swarm.tmp in researcher.get_system_prompt() and not os.path.exists(swarm.tmp), tmp_out)
             if main.sandbox_enabled:
                 probe = f"/tmp/{os.path.basename(project)}-probe"
@@ -3764,6 +3764,13 @@ class TestRunner:
                        and "compare them all side by side" in lead and "One review-and-fix round" in lead and "fresh=true" in lead
                        and "first third of the time" in lead and "what you can measure" in team.prompts["researcher-1"]
                        and "handoff" in team.prompts["researcher-1"])
+            self.check("swarm: checks and reviews use the deliverable as the user will, not a test mode",
+                       "the way the user will use it" in lead and "fails a broken version" in lead
+                       and "Never drop an entry unseen" in lead and "use the deliverable yourself as the user will" in lead and "not by estimates" in lead and "never bend the deliverable" in lead
+                       and "the build deadline" in lead and "Pass its findings to a fixer" in lead and "not a sample" in lead
+                       and "one shared file they all use" in lead and "fit together (the same style" in lead
+                       and "Never change the deliverable only to pass the check" in team.prompts["researcher-1"]
+                       and "capture-pane" in team.prompts["researcher-1"], lead)
             self.check("swarm: agents' commands start in the workspace",
                        any(r.startswith("Command executed") and swarm.dir in r for r in r_results), repr(r_results))
             self.check("swarm: the team's tokens count in the session",
@@ -3834,9 +3841,29 @@ class TestRunner:
             self.check("swarm: a fresh reviewer gets no plan or chat, only what names it; finished agents free slots",
                        full.startswith("Not started") and started.startswith("Started reviewer")
                        and "check y too" in seen and "must not see" not in seen and "plan again" not in seen
-                       and "fresh pair of eyes" in reviewer.swarm_note and "not a verdict" in reviewer.swarm_note and "it has the plan" not in reviewer.swarm_note,
+                       and "fresh pair of eyes" in reviewer.swarm_note and "not a verdict" in reviewer.swarm_note and "not a test mode" in reviewer.swarm_note and "Try the edges" in reviewer.swarm_note and "every part you were given" in reviewer.swarm_note and "it has the plan" not in reviewer.swarm_note,
                        f"{full!r} {started!r} {seen!r}")
+            swarm.members["dev-2"]["state"] = "complete"
+            builder = swarm._spawn({"name": "builder", "system_prompt": "r", "task": "t"})
+            self.check("swarm: builders stop at the build deadline, reviewers at the swarm's",
+                       swarm.members["builder"]["agent"].time_limit <= 0.6 * 600 + 1 < reviewer.time_limit
+                       and "build deadline" in builder, builder)
             del swarm._run_member
+            unreviewed = aic.Swarm(main, 2, 600, "u")
+            try:
+                for n in ("orchestrator", "dev"):
+                    unreviewed._agent(n, "a role", "")
+                    unreviewed.members[n]["state"] = "complete"
+                first, second = unreviewed._still_working(), unreviewed._still_working()
+                status = unreviewed.status_text()
+                unreviewed.started -= 361  # (past the build deadline, 60% of its 10 minutes)
+                late = unreviewed.status_text()
+            finally:
+                unreviewed.cleanup()
+            self.check("swarm: the lead is told the real time, and finishing unreviewed is refused once",
+                       "no fresh reviewer" in first and second == ""
+                       and "Time: 0 of the team's 10 minutes used, 10 left." in status and "build time is over" not in status
+                       and "The build time is over and no fresh reviewer" in late, f"{first!r} {second!r} {status!r} {late!r}")
 
             def failing(task):
                 worker.sink.emit("ERROR", {"text": "[API ERROR] context length exceeded"})

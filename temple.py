@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.1.2"
+__version__ = "3.2.0"
 
 import argparse
 import asyncio
@@ -3858,7 +3858,7 @@ class Swarm:
         self.members: dict[str, dict] = {}  # name -> agent, role, state, action, read (chat offset), thread
         self.lock, self.approvals, self.news = threading.Lock(), threading.Lock(), threading.Condition()
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
-        self.started, self.nudged = time.monotonic(), False
+        self.started, self.nudged, self.review_nudged = time.monotonic(), False, False
         self.tmp = tempfile.mkdtemp(prefix="temple-swarm-")  # (short: a Unix socket's path is at most 107 bytes)
         self.tag = os.path.basename(self.tmp)
         atexit.register(shutil.rmtree, self.tmp, True)  # (cleanup() removes it, unless the program quits first)
@@ -3942,7 +3942,7 @@ class Swarm:
             auto_approve_reads=p.auto_approve_reads, no_approver=p.no_approver, time_limit=max(60.0, left))
         agent.client, agent.max_tokens, agent.sampling = p.client, p.max_tokens, dict(p.sampling)
         agent.task_summary_enabled, agent.start_cwd = False, self.dir  # (commands start there)
-        agent.command_env = {"TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
+        agent.command_env = {"TMPDIR": self.tmp, "TMUX_TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
         agent.resume_event = p.resume_event  # (/pause holds the whole team)
         agent.swarm_note, agent.on_step = note, lambda: self._deliver(name)
         agent.extra_tools = {"post_message": (_SWARM_TOOLS["post_message"], lambda args: self._post(name, args))}
@@ -3960,6 +3960,8 @@ class Swarm:
         member["state"] = status
         if name != "orchestrator":  # (why it failed, when it did)
             self.post(name, f"[finished: {status}] {agent.final_summary or member.get('error') or '(no summary)'}")
+
+    BUILD = 0.6  # agents started before this share of the time stop there: the rest is for reviews and fixes
 
     def _lead(self, request: str) -> None:
         """The orchestrator's thread: limited to writing in the workspace and $TMPDIR and to signalling its own
@@ -4039,7 +4041,14 @@ class Swarm:
         rows = [f"- {m['name']}: " + (f"working · {m['action'][:120] or 'starting'}" if m["state"] == "running"
                                      else f"{m['state']} · {(m['agent'].final_summary or '')[:400]}")
                 for m in list(self.members.values()) if m["name"] != "orchestrator"]
-        return "Team:\n" + ("\n".join(rows) or "nobody yet: start agents with spawn_agent")
+        used = (time.monotonic() - self.started) / 60  # (the models cannot tell the time: guesses cut reviews short)
+        late = (used * 60 >= self.BUILD * self.timeout and len(rows)
+                and not any(m.get("fresh") for m in self.members.values()))
+        return ("Team:\n" + ("\n".join(rows) or "nobody yet: start agents with spawn_agent")
+                + f"\nTime: {used:.0f} of the team's {self.timeout / 60:.0f} minutes used, "
+                  f"{max(0.0, self.timeout / 60 - used):.0f} left."
+                + (" The build time is over and no fresh reviewer has started: start the review now, so there is "
+                   "time to fix what it finds." if late else ""))
 
     # The orchestrator's tools ---------------------------------------------------------
 
@@ -4065,13 +4074,18 @@ class Swarm:
         agent = self._agent(name, role, self._member_note(name, role, fresh), fresh)
         if fresh:  # (it starts reading the chat from here: only what names it from now on)
             self.members[name]["read"] = os.path.getsize(self.channel)
+        build_left = self.BUILD * self.timeout - (time.monotonic() - self.started)
+        until = "the swarm's deadline"
+        if not fresh and build_left < agent.time_limit:  # (builders asked to wrap up kept on polishing: no review)
+            agent.time_limit = min(agent.time_limit, max(build_left, 300.0))
+            until = "the build deadline (the rest of the time is for reviews and fixes)"
         thread = self.members[name]["thread"] = threading.Thread(target=self._run_member, args=(name, task),
                                                                  daemon=True, name=f"swarm-{name}")
         thread.start()
         self.event(name, "START", {"text": role})
         return (f"Started {name} ({workers + 1} at work, at most {self.size}) with its task; "
                 + ("it sees only messages naming it (@" + name + ")" if fresh else "it reads the chat at every step")
-                + f". Its {agent.time_limit / 60:.0f} minutes run out at the swarm's deadline.")
+                + f". Its {agent.time_limit / 60:.0f} minutes run out at {until}.")
 
     def _wait(self, args: dict) -> str:
         try:
@@ -4093,8 +4107,17 @@ class Swarm:
             return ("Not accepted: this is a swarm request and you started no team. Delegate: start agents with "
                     "spawn_agent (to build, test or review the work), then wait_for_team, check their work and answer.")
         busy = [m["name"] for m in list(self.members.values()) if m["name"] != "orchestrator" and m["state"] == "running"]
-        return (f"Not accepted: {', '.join(busy)} still working. Call wait_for_team until they finish (or ask them on "
-                f"the chat to wrap up), then task_complete." if busy else "")
+        if busy:
+            return (f"Not accepted: {', '.join(busy)} still working. Call wait_for_team until they finish (or ask them "
+                    f"on the chat to wrap up), then task_complete.")
+        left = self.timeout - (time.monotonic() - self.started)
+        if (len(self.members) > 1 and not any(m.get("fresh") for m in self.members.values())
+                and left > 300 and not self.review_nudged):  # (once, with time for it: a plan's review gets skipped)
+            self.review_nudged = True
+            return (f"Not accepted: no fresh reviewer has judged the result, and {left / 60:.0f} minutes are left. "
+                    f"Start one with spawn_agent fresh=true: it uses every entry as the user will and compares them; "
+                    f"have its findings fixed, then finish.")
+        return ""
 
     # The system-prompt notes -------------------------------------------------------------
 
@@ -4104,20 +4127,24 @@ class Swarm:
 
 **Swarm orchestrator:** the user asked for a swarm: you lead a team of agents working in parallel on the request, each with a context of its own, all on this machine. You design the team, coordinate it and give the final answer; the team does the work.
 - Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant code; the project is {self.parent.cwd}), then start the team before doing any of the work yourself: {team} (an agent's slot frees when it finishes). Start each with spawn_agent: a short name (developer-1), a system prompt making it an expert in its role, and a brief: the goal, its files, what to deliver, what is out of scope, and how it is checked. Give goals and limits, not the implementation.
-- First make the check: decide how the result will be judged and turn that into a script in the workspace (e.g. check.sh) that tests the deliverable and prints numbers against targets. That it runs without errors is the floor, not the check: measure the qualities the user asked for, on the actual output (the behavior under tests, the content of a document, the shapes and proportions of a rendered scene), so a poor result scores low. Write it yourself or make it one agent's first task, and name it in the plan: every agent runs it before reporting, and it ranks alternatives. When a review finds a defect the check missed, add it to the check.
-- Size the team to the task: a small change, one builder and a reviewer; one hard piece that decides the result (the model in a 3D scene, a core algorithm, a tricky bug), a race: 2 or 3 builders make it independently, each in a directory of its own and with a different approach, post their check scores to @all as they improve and may copy what works from the best (never editing another's files), and the winner is chosen by comparing them all (below), not by which finishes first; parts of similar difficulty that are truly independent, one agent each. Any one file has one writer.
-- Review: when a deliverable is ready, start a reviewer with fresh=true: it sees neither the plan nor the chat, only its task (what to review, the check, the criteria), so it judges with fresh eyes. In a race, wait for every entry (or until a third of the time is left), then have one fresh reviewer compare them all side by side, against the same criteria and the user's request, and rank them with reasons. Pass its findings to the writer, who decides what to fix. One review-and-fix round is the norm: after the fixes, run the check and finish; start another round only if the check fails or the review found a defect the user would plainly notice, not for polish.
+- First make the check: decide how the result will be judged and turn that into a script in the workspace (e.g. check.sh) that tests the deliverable and prints numbers against targets. That it runs without errors is the floor, not the check: measure the qualities the user asked for, on the actual output (the behavior under tests, the content of a document, the shapes and proportions of a rendered scene), so a poor result scores low. Check the deliverable the way the user will use it: run the real program through its real interface (a terminal program in tmux: send-keys, then capture-pane -p shows the screen; a page in a headless browser, as a screenshot; a library through its public API) and measure what it shows as it is used, not a test mode or hook made for checking: those may add measurements, never replace it. Before relying on the check, make sure it fails a broken version (a stub, a screen that never changes). The check serves the user's request: when it is wrong, fix the check, never bend the deliverable to it (a counter ticking so the screen changes, a special case for the check's input). Write it yourself or make it one agent's first task, and name it in the plan: every agent runs it before reporting, and it ranks alternatives. When a review finds a defect the check missed, add it to the check.
+- Size the team to the task: a small change, one builder and a reviewer; one hard piece that decides the result (the model in a 3D scene, a core algorithm, a tricky bug), a race: 2 or 3 builders make it independently, each in a directory of its own and with a different approach, post their check scores to @all as they improve and may copy what works from the best (never editing another's files), and the winner is chosen by comparing them all (below), not by which finishes first; parts of similar difficulty that are truly independent, one agent each. When several agents make parts of one deliverable, first settle what the parts share (style, names, formats, interfaces) in one shared file they all use, so the parts fit together. Any one file has one writer.
+- Review: when a deliverable is ready, start a reviewer with fresh=true: it sees neither the plan nor the chat, only its task (what to review, the check, the criteria), so it judges with fresh eyes. Every part of the deliverable is reviewed, not a sample: when it has many parts (chapters, pages, modules), split them among several fresh reviewers, each with the same criteria, and have one of them also check that all the parts fit together (the same style, names and formats; the links or calls between them work). Agents started in the first {self.BUILD:.0%} of the time stop there (the build deadline): the rest is for reviews and fixes, by agents started then. In a race, when every entry is in or the build deadline comes, have one fresh reviewer compare them all side by side, against the same criteria and the user's request, and rank them with reasons: first whether it works as the user will use it (a defect the user would hit at once outweighs any feature), then quality. Never drop an entry unseen: every finished entry is compared before one is chosen. Pass its findings to a fixer (a new agent that from then on is the chosen file's one writer), which decides what to fix. One review-and-fix round is the norm: after the fixes, run the check and finish; start another round only if the check fails or the review found a defect the user would plainly notice, not for polish.
 - Scope the work to what the team can finish well in its time: a simple version that works beats an ambitious one that does not. Ask for something working end to end within the first third of the time, then improve it in rounds; integrate and check the pieces as they land, not at the end. Do not edit a file an agent is working on: post the fix to it.
 - Commands start in the swarm's private workspace {self.dir}. Everyone, you included, can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: everything else is read-only (Permission denied), so keep every file in the workspace. To change the project, have the team work on a copy in the workspace and deliver the change as a patch file there: git clone -q {self.parent.cwd} {self.dir}/repo in a git repository, else rsync -a --exclude=work {self.parent.cwd}/ {self.dir}/repo/ (the workspace is inside the project: a plain cp -r would copy it into itself).
-- The team chats in {self.channel} with post_message (never by editing the file). You get every message at your steps; an agent gets yours, the user's, finish notices and those naming it (@name, or @all), so name whom a message is for. Post the plan first (a long plan goes in a file in the workspace, named in the post). To wait for news (messages, agents finishing) call wait_for_team instead of polling. Messages from "user" come from the person who asked: follow them.
-- Steer the team: answer questions, settle conflicts, reassign work. When every agent has finished, run the check yourself, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
+- The team chats in {self.channel} with post_message (never by editing the file). You get every message at your steps; an agent gets yours, the user's, finish notices and those naming it (@name, or @all), so name whom a message is for. Post the plan first (a long plan goes in a file in the workspace, named in the post). To wait for news (messages, agents finishing) call wait_for_team instead of polling: it also tells the time used and left, so plan by it, not by estimates. Messages from "user" come from the person who asked: follow them.
+- Steer the team: answer questions, settle conflicts, reassign work. When every agent has finished, use the deliverable yourself as the user will (its real interface, what it shows) and run the check, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
 
     def _member_note(self, name: str, role: str, fresh: bool = False) -> str:
         chat = (f"- You are a fresh pair of eyes: you see neither the plan nor the chat ({self.channel}; do not read it), "
-                f"only your task and messages naming you (@{name}). Judge the result as it is, by running it and the "
-                f"checks, against the criteria you were given; a passing check is not a verdict: measure the qualities "
+                f"only your task and messages naming you (@{name}). Judge the result as it is, by using it as the user will "
+                f"(the real program through its real interface, looking at what it shows: a terminal program in tmux, "
+                f"capture-pane -p; a page as a screenshot; not a test mode) and by running the checks, against the "
+                f"criteria you were given; a passing check is not a verdict: measure the qualities "
                 f"the criteria name yourself, on the actual output. When you compare entries, use the same measures "
-                f"for all and rank them with reasons. Question the criteria if the result shows they are wrong."
+                f"for all and rank them with reasons. Review every part you were given, not a sample. Try the edges, not only the usual path: finishing, failing, "
+                f"restarting, odd input. Report anything that serves the check rather than the user. Question the "
+                f"criteria if the result shows they are wrong."
                 if fresh else
                 f"- The team chats in {self.channel} (read it when you start: it has the plan). At your steps you get "
                 f"the orchestrator's messages, finish notices and messages naming you (@{name}, or @all); the rest "
@@ -4130,7 +4157,7 @@ class Swarm:
 **Your role (from the orchestrator):** {role}
 - Commands start in the swarm's private workspace {self.dir} (the project is {self.parent.cwd}). You can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: keep every file in the workspace (no work/ directories elsewhere).
 {chat}
-- Get a simple version of your part working first, then improve it. Check it with what you can measure and print (the team's check script, test results, error counts, sizes, positions, timings), not by describing it, and fix what the numbers show.
+- Get a simple version of your part working first, then improve it. Try it the way the user will use it (run the real program through its real interface and look at what it shows: a terminal program in tmux, capture-pane -p; a page as a screenshot), and check it with what you can measure and print (the team's check script, test results, error counts, sizes, positions, timings), not by describing it, and fix what the numbers show. Never change the deliverable only to pass the check (a counter ticking so the screen changes, a special case for its input): if the check is wrong, say so on the chat.
 - Do your part only. When it is done and verified, call task_complete with a handoff for the orchestrator: what you did, the files, the commands you ran to check it and their results, your assumptions, and what is left undone. Processes you leave running are stopped when the swarm ends."""
 
 
