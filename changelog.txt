@@ -1,6 +1,38 @@
 Temple Agent changelog
 ======================
 
+3.3.0
+-----
+
+- Plan mode: --plan, or /plan [on|off|TASK] in the TUI. The agent only reads
+  and searches (read_file, read-only commands, web search, pages fetched to
+  stdout with w3m -dump, curl or wget -O-, read-only subagents) and then
+  calls present_plan; you approve the plan (asked even
+  with auto-approve: y implements it, a also turns on auto-approve), type
+  what to change, or say no (the run ends with the plan as its result,
+  status "plan", exit 0). The status line shows PLAN MODE; it is saved with
+  the session.
+- Images: read_file shows vision models PNG, JPEG, GIF and WebP files, and
+  image paths in a prompt (typed, quoted, escaped or file://, as a terminal
+  pastes a dropped file) are attached to it. Images go in a user message
+  after the turn's tool results; an endpoint that refuses them gets the
+  history without them. Compression drops old images first.
+- Subagents: spawn_subagent hands a side task to a fresh agent with its own
+  context, whose report is the result; those of one turn run in parallel.
+  Their commands show as [name] lines, their changes join the Status pane,
+  their approvals go through the gate one at a time; read_only limits one
+  to reading (forced in plan mode). --subagents off or /subagents off.
+- Skills: SKILL.md folders in .agents/skills and .claude/skills (of the
+  project, then of ~) are listed in the system prompt; the agent reads one
+  when a task matches. /skills lists them, /<skill> [text] asks for one.
+- The approval dialog has a plan variant (markdown, "Implement it"), and
+  swarm and subagent lines show file tools by name instead of as "$ read_file".
+- Prompts suit any kind of task: the swarm's checks and reviews no longer use
+  examples from one kind (a 3D scene, a terminal game's screen) but list how
+  each kind of deliverable is used for real (a program on real input, a
+  service, a library, a document read in full); context summaries keep
+  findings with their sources; the loop and plan notes no longer assume code.
+
 3.2.0
 -----
 

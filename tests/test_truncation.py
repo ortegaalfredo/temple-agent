@@ -3771,6 +3771,11 @@ class TestRunner:
                        and "one shared file they all use" in lead and "fit together (the same style" in lead
                        and "Never change the deliverable only to pass the check" in team.prompts["researcher-1"]
                        and "capture-pane" in team.prompts["researcher-1"], lead)
+            self.check("swarm: the prompts suit any task (no one kind's examples; documents and services too)",
+                       not any(s in p for p in team.prompts.values()
+                               for s in ("3D scene", "screen changes", "never changes", "restarting", "positions"))
+                       and all("read in full" in p and "real requests" in p
+                               for p in (lead, team.prompts["researcher-1"])), lead)
             self.check("swarm: agents' commands start in the workspace",
                        any(r.startswith("Command executed") and swarm.dir in r for r in r_results), repr(r_results))
             self.check("swarm: the team's tokens count in the session",
@@ -4116,6 +4121,393 @@ class TestRunner:
             finally:
                 os.chdir(cwd)
 
+    # ------------------------------------------------------------------ #
+    # Plan mode, images, subagents, skills                               #
+    # ------------------------------------------------------------------ #
+
+    def test_plan_mode(self):
+        """--plan, /plan: only reading tools run until the user approves the plan (asked even with
+        auto-approve); approved, the agent implements it; not approved, the plan is the run's result."""
+        import tempfile
+        tools = lambda call: [t["function"]["name"] for t in call["tools"]]  # noqa: E731
+        plan_text = "1. write out.txt"
+        plan = lambda id="p1", text=plan_text: self._call("present_plan", {"plan": text}, id=id)  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "out.txt")
+            c, fake = self.make_fake_commander([
+                self._call("write_file", {"path": target, "content": "x"}),
+                self._call("execute_bash", {"command": f"touch {target}"}),
+                self._call("execute_bash", {"command": f"ls {tmp}"}),
+                plan(), self._call("write_file", {"path": target, "content": "done"}, id="w2"), self._done()],
+                plan_mode=True)
+            asked = []
+            c.sink.confirm = lambda command, agent="": asked.append(command) or "y"
+            status = c.run("make out.txt")
+            results = [m["content"] for m in c.conversation_history if m["role"] == "tool"]
+            self.check("plan: present_plan is offered and the prompt says plan mode",
+                       "present_plan" in tools(fake.calls[0]) and "Plan mode (ON)" in fake.calls[0]["messages"][0]["content"])
+            self.check("plan: writes and other commands are refused",
+                       results[0].startswith("Not run: plan mode is on") and results[1].startswith("Not run: plan mode")
+                       and not os.path.exists(target) or open(target).read() == "done", repr(results[:2]))
+            self.check("plan: read-only commands run", "Command executed with exit code 0" in results[2], results[2])
+            self.check("plan: the approval is asked even with auto-approve", asked == [f"present_plan\n\n{plan_text}"],
+                       repr(asked))
+            self.check("plan: approved, plan mode ends and the agent implements it",
+                       status == "complete" and not c.plan_mode and open(target).read() == "done"
+                       and "approved the plan" in results[3] and "present_plan" not in tools(fake.calls[4])
+                       and "Plan mode (ON)" not in fake.calls[4]["messages"][0]["content"], repr((status, results[3:])))
+        c, fake = self.make_fake_commander([plan(), self._done()], plan_mode=True)
+        c.sink.confirm = lambda command, agent="": "n"
+        status = c.run("plan it")
+        result = [p for k, p in c.sink.events if k == "RESULT"]
+        shutdown = [p for k, p in c.sink.events if k == "SHUTDOWN"][-1]
+        self.check("plan: not approved, the run ends with the plan as its result and plan mode stays on",
+                   status == "plan" and c.plan_mode and c.plan_pending == plan_text and len(fake.calls) == 1
+                   and result and result[-1]["source"] == "plan" and result[-1]["text"] == plan_text
+                   and shutdown["status"] == "plan" and not shutdown["completed"] and aic._EXIT_CODES["plan"] == 0,
+                   repr((status, result, shutdown)))
+        c, fake = self.make_fake_commander([plan(), plan("p2", "2. with tests"), self._done()], plan_mode=True)
+        answers = iter(["add tests", "y"])
+        c.sink.confirm = lambda command, agent="": next(answers)
+        status = c.run("plan it")
+        sent = fake.calls[1]["messages"]
+        self.check("plan: changes asked for go back as feedback, plan mode stays on until approved",
+                   any(m["role"] == "tool" and "asks for changes" in m["content"] for m in sent)
+                   and sent[-1] == {"role": "user", "content": "I suggest you add tests"}
+                   and "present_plan" in tools(fake.calls[1]) and status == "complete" and not c.plan_mode, repr(sent[-2:]))
+        c, fake = self.make_fake_commander([plan()], plan_mode=True, no_approver=True)
+        asked = []
+        c.sink.confirm = lambda command, agent="": asked.append(command) or "y"
+        self.check("plan: nobody to approve, the plan is the result", c.run("plan it") == "plan" and not asked)
+        c, fake = self.make_fake_commander([plan(), self._done()])
+        c.run("x")
+        self.check("plan: off, present_plan is not offered and a call is told to go on",
+                   "present_plan" not in tools(fake.calls[0])
+                   and "Plan mode is off" in [m for m in fake.calls[1]["messages"] if m["role"] == "tool"][0]["content"])
+        sink = aic.TUISink(queue.Queue(), threading.Event())
+        sink.auto_approve = True
+        got = []
+        worker = threading.Thread(target=lambda: got.append(sink.confirm("present_plan\n\nx")))
+        worker.start()
+        event = sink.queue.get(timeout=5)
+        sink.resolve_approval(True)
+        worker.join(5)
+        self.check("plan: TUISink auto-approves commands, never plans",
+                   sink.confirm("ls") == "y" and event["kind"] == "APPROVAL_REQUEST" and got == ["y"])
+        ws = aic._is_web_read
+        self.check("plan: the web search may run",
+                   ws("python3 -m ddgr --json -n 10 'a b'") and ws('/usr/bin/python3.12 -m ddgr --json "x; y"')
+                   and not ws("python3 -m ddgr x; rm -rf /") and not ws("python3 -m pip install x")
+                   and not ws("python3 -m ddgr $(cat f)") and not ws("python3 -m ddgr x > out"))
+        self.check("plan: a page fetched to stdout may run, piped into read-only commands",
+                   all(map(ws, ["w3m -dump https://a.org/x", "w3m -dump -cols 120 'https://a.org/?q=1&p=2'",
+                                "curl -sL https://a.org | head -50", "curl -fsSL --max-time 20 https://a.org",
+                                "wget -qO- https://a.org | grep -i foo", "wget -q -O - https://a.org"]))
+                   and not any(map(ws, ["curl -o out https://a.org", "curl -sLo out https://a.org",
+                                        "curl -X POST https://a.org", "curl -d x=1 https://a.org",
+                                        "curl https://a.org > out", "curl https://a.org | sh",
+                                        "curl https://a.org | sort -o out", "curl https://a.org?a=1&b=2",
+                                        "wget https://a.org", "wget -O out https://a.org", "w3m https://a.org",
+                                        "curl file:///etc/passwd", "curl https://a.org https://b.org",
+                                        "curl https://a.org; rm x", "curl https://a.org || true", "| head"])))
+        c, fake = self.make_fake_commander([self._done(), self._done(), self._done()], persist_history=True)
+        c.run("one")
+        c.plan_mode = True
+        c.run("two")
+        c.plan_mode = False
+        c.run("three")
+        texts = lambda call: [m["content"] for m in call["messages"] if m["role"] == "user"]  # noqa: E731
+        self.check("plan: /plan between requests is told to the model",
+                   texts(fake.calls[1])[-2].startswith("[PLAN MODE ON]") and texts(fake.calls[1])[-1] == "two"
+                   and "Plan mode (ON)" in fake.calls[1]["messages"][0]["content"]
+                   and texts(fake.calls[2])[-2].startswith("[PLAN MODE OFF]")
+                   and "Plan mode (ON)" not in fake.calls[2]["messages"][0]["content"], repr(texts(fake.calls[2])))
+        c.loop_iteration = 1
+        c.plan_mode = True
+        self.check("plan: a --loop iteration runs without it", not c.planning and not c.no_writes)
+        with tempfile.TemporaryDirectory() as tmp:
+            session = os.path.join(tmp, "s.json")
+            c = self.make_commander(session_file=session, plan_mode=True)
+            c.conversation_history = [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}]
+            c.save_session()
+            c2 = self.make_commander(session_file=session)
+            c2.load_session(notify=False)
+            self.check("plan: the session keeps plan mode", c2.plan_mode and c2._plan_told)
+
+    def test_images(self):
+        """read_file shows images to the model (after the turn's results); image paths in a prompt are
+        attached; an endpoint that refuses images gets the history without them."""
+        import base64
+        import tempfile
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
+        url = "data:image/png;base64," + base64.b64encode(png).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = {}
+            for name, data in (("a.png", png), ("b.jpg", b"\xff\xd8\xff\xe0" + b"0" * 20), ("c.gif", b"GIF89a0000"),
+                               ("d.webp", b"RIFF0000WEBPVP8 "), ("e.png", b"not an image"), ("my shot.png", png)):
+                p[name] = os.path.join(tmp, name)
+                with open(p[name], "wb") as f:
+                    f.write(data)
+            self.check("images: recognized by their bytes",
+                       [aic._image_mime(p[n]) for n in "a.png b.jpg c.gif d.webp e.png".split()]
+                       == ["image/png", "image/jpeg", "image/gif", "image/webp", None])
+            shot = p["my shot.png"]
+            found = aic._prompt_images(f"see a.png and '{shot}', {tmp}/my\\ shot.png, file://{tmp}/my%20shot.png, "
+                                       f"file://{tmp}/a.png, e.png, z.png.", tmp)
+            self.check("images: paths in a prompt (plain, quoted, escaped, file://), once each",
+                       found == [p["a.png"], shot], repr(found))
+            c, fake = self.make_fake_commander([self._call("read_file", {"path": p["a.png"]}), self._done()])
+            c.run("what is in it?")
+            sent = fake.calls[1]["messages"]
+            i = next(i for i, m in enumerate(sent) if m["role"] == "tool")
+            self.check("images: read_file sends the image after the turn's tool results",
+                       "PNG image" in sent[i]["content"] and sent[i + 1]["role"] == "user"
+                       and sent[i + 1]["content"][0]["text"] == aic._IMAGES_NOTE + p["a.png"]
+                       and sent[i + 1]["content"][1]["image_url"]["url"] == url, repr(sent[i:])[:400])
+            self.check("images: read_file says it shows images",
+                       "image" in next(t["function"]["description"] for t in c.tool_schemas
+                                       if t["function"]["name"] == "read_file"))
+            c, fake = self.make_fake_commander([self._done()])
+            c.start_cwd = tmp
+            c.run("describe a.png please")
+            user = fake.calls[0]["messages"][1]
+            self.check("images: a prompt's image is attached to it",
+                       isinstance(user["content"], list) and user["content"][0]["text"] == "describe a.png please"
+                       and user["content"][2]["image_url"]["url"] == url
+                       and any("[IMAGE] Attached" in e[1].get("text", "") for e in c.sink.events), repr(user)[:300])
+            self.check("images: counted in the estimate", c._estimate_message_tokens(user) >= aic._IMAGE_TOKENS)
+
+            class Rejected(Exception):
+                status_code = 400
+            c, fake = self.make_fake_commander([Rejected("This model does not support image input"), self._done()])
+            c.start_cwd = tmp
+            status = c.run("describe a.png")
+            self.check("images: an endpoint that refuses them gets the history without them",
+                       status == "complete" and len(fake.calls) == 2 and c._images_rejected
+                       and not any(aic._image_count(m) for m in fake.calls[1]["messages"] + c.conversation_history)
+                       and "image removed" in fake.calls[1]["messages"][1]["content"], repr(fake.calls[1]["messages"]))
+            self.check("images: then read_file says the model takes none",
+                       "does not accept images" in c._read_file(p["a.png"], None, None) and not c._pending_images)
+            big = os.path.join(tmp, "big.png")
+            with open(big, "wb") as f:
+                f.write(png + b"0" * aic._IMAGE_MAX_BYTES)
+            c = self.make_commander()
+            self.check("images: too large ones are not sent", "too large" in c._read_file(big, None, None)
+                       and not c._pending_images)
+            image = {"role": "user", "content": [{"type": "text", "text": aic._IMAGES_NOTE + "x"},
+                                                 aic._image_part(p["a.png"], "image/png")]}
+            c.conversation_history = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}, image,
+                                      {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]
+            c._current_request = c.conversation_history[-1]
+            c._compress_truncate(1000, c._estimate_input_tokens(c.conversation_history))
+            self.check("images: compaction drops old images first",
+                       len(c.conversation_history) == 5 and isinstance(image["content"], str)
+                       and "image removed" in image["content"], repr(c.conversation_history))
+
+    def test_subagents(self):
+        """spawn_subagent: fresh agents with the same tools run side tasks, those of a turn in parallel;
+        their reports are the results, their changes and tokens join the caller's; --subagents off."""
+        import tempfile
+        import types
+        barrier, parallel = threading.Barrier(2), []
+
+        class Router:
+            """Each request gets the next script of the agent it comes from (by its first user message)."""
+            def __init__(self, scripts):
+                self.scripts, self.calls, self.lock = {k: list(v) for k, v in scripts.items()}, [], threading.Lock()
+                self.chat = types.SimpleNamespace(completions=self)
+
+            def create(self, **params):
+                first = next(aic._content_text(m["content"]) for m in params["messages"] if m["role"] == "user")
+                key = next(k for k in self.scripts if k in first)
+                if key != "investigate" and not any(m["role"] == "tool" for m in params["messages"]):
+                    try:  # both subagents' first calls meet here: they run at the same time
+                        barrier.wait(10)
+                        parallel.append(True)
+                    except threading.BrokenBarrierError:
+                        parallel.append(False)
+                with self.lock:
+                    self.calls.append(params)
+                    return iter(self.scripts[key].pop(0))
+
+        def spawn(index, id, **args):
+            return fake_openai.tool_call_chunk(index, id=id, name="spawn_subagent", arguments=json.dumps(args))
+        with tempfile.TemporaryDirectory() as tmp:
+            alpha, beta = os.path.join(tmp, "alpha.txt"), os.path.join(tmp, "beta.txt")
+            router = Router({
+                "investigate": [[spawn(0, "s1", task="find alpha", name="Alpha Finder"),
+                                 spawn(1, "s2", task="find beta", name="alpha finder", read_only=True),
+                                 fake_openai.usage_chunk(1, 1)], self._done()],
+                "find alpha": [self._call("write_file", {"path": alpha, "content": "a"}),
+                               self._call("task_complete", {"summary": "alpha is at x.py:3"})],
+                "find beta": [self._call("write_file", {"path": beta, "content": "b"}),
+                              self._call("task_complete", {"summary": "beta report"})]})
+            c = self.make_commander(subagents=True)
+            c.client, c.task_summary_enabled = router, False
+            status = c.run("investigate")
+            main = [call for call in router.calls if "investigate" in call["messages"][1]["content"]]
+            subs = [call for call in router.calls if call not in main]
+            results = {m["tool_call_id"]: m["content"] for m in main[1]["messages"] if m["role"] == "tool"}
+            self.check("subagents: the tool is offered, not to the subagents themselves",
+                       "spawn_subagent" in [t["function"]["name"] for t in main[0]["tools"]]
+                       and all("spawn_subagent" not in [t["function"]["name"] for t in s["tools"]] for s in subs)
+                       and all("**Subagent:**" in s["messages"][0]["content"] for s in subs))
+            self.check("subagents: their reports are the results, under unique names",
+                       status == "complete"
+                       and results.get("s1") == "Subagent alpha-finder (complete, 2 steps) reports:\nalpha is at x.py:3"
+                       and results.get("s2") == "Subagent alpha-finder-2 (complete, 2 steps) reports:\nbeta report",
+                       repr(results))
+            self.check("subagents: those of one turn run in parallel", parallel == [True, True], repr(parallel))
+            self.check("subagents: a read-only one cannot write; the other's changes join the caller's",
+                       not os.path.exists(beta) and open(alpha).read() == "a" and alpha in c.changes
+                       and any(m["role"] == "tool" and "you are read-only" in m["content"] for s in subs
+                               for m in s["messages"]), repr(c.changes))
+            logs = [p.get("text", "") for k, p in c.sink.events if k == "LOG"]
+            self.check("subagents: they and their commands show under their names",
+                       {p["agent"] for k, p in c.sink.events if k == "SWARM" and p.get("event") == "CMD_EXEC"}
+                       == {"alpha-finder"} and "[subagent alpha-finder-2] (read-only) find beta" in logs
+                       and "[subagent alpha-finder] complete after 2 step(s)" in logs, repr(logs))
+            self.check("subagents: their tokens count", c.usage_totals["input_tokens"] == 6, repr(c.usage_totals))
+        c, fake = self.make_fake_commander([self._call("spawn_subagent", {"task": "x"}), self._done()])
+        c.run("y")
+        self.check("subagents: off (TempleAgent's default), not offered and a call is refused",
+                   "spawn_subagent" not in [t["function"]["name"] for t in fake.calls[0]["tools"]]
+                   and [m for m in fake.calls[1]["messages"] if m["role"] == "tool"][0]["content"].startswith("Not available"))
+        c = self.make_commander(subagents=True, plan_mode=True)
+        c._subagent = lambda name, task, read_only, lock: f"{name}:{read_only}"
+        self.check("subagents: in plan mode they are read-only; a task is required",
+                   c._run_subagents([{"tool_call_id": "a", "arguments": {"task": "t"}},
+                                     {"tool_call_id": "b", "arguments": {}}])
+                   == {"a": "subagent:True", "b": "ERROR: spawn_subagent needs a 'task' string: the complete brief."})
+        parser = aic.build_parser()
+        self.check("subagents: on by default, --subagents off",
+                   parser.parse_args([]).subagents == "on" and parser.parse_args(["--subagents", "off"]).subagents == "off")
+
+    def test_skills(self):
+        """Skills: SKILL.md folders in .agents/skills and .claude/skills (the project's, then ~/) are listed
+        in the system prompt; a project's skill hides a user's of the same name."""
+        import tempfile
+        cwd, home = os.getcwd(), os.environ.get("HOME")
+        with tempfile.TemporaryDirectory() as tmp:
+            proj, user = os.path.join(tmp, "proj"), os.path.join(tmp, "home")
+
+            def skill(base, sub, folder, text):
+                os.makedirs(os.path.join(base, sub, folder))
+                path = os.path.join(base, sub, folder, "SKILL.md")
+                with open(path, "w") as f:
+                    f.write(text)
+                return path
+            pdf = skill(proj, ".agents/skills", "pdf", "---\nname: pdf\ndescription: >\n  Fill and merge\n  PDF forms.\n---\n# PDF\n")
+            review = skill(proj, ".claude/skills", "review",
+                           '---\nname: "review"\ndescription: "Review a diff."\nmetadata:\n  author: x\n---\n')
+            skill(user, ".claude/skills", "pdf", "---\nname: pdf\ndescription: user pdf\n---\n")
+            notes = skill(user, ".agents/skills", "notes", "---\ndescription: Take notes.\n---\n")
+            skill(user, ".agents/skills", "bad", "no front matter")
+            try:
+                os.chdir(proj)
+                os.environ["HOME"] = user
+                found = aic.find_skills(proj)
+                self.check("skills: found, the project's first, names from the folder when missing",
+                           found == {"pdf": ("Fill and merge PDF forms.", pdf), "review": ("Review a diff.", review),
+                                     "notes": ("Take notes.", notes)}, repr(found))
+                c = self.make_commander()
+                prompt = c.get_system_prompt()
+                self.check("skills: listed in the system prompt",
+                           "**Skills:**" in prompt and f"- pdf: Fill and merge PDF forms. ({pdf})" in prompt
+                           and "(~/.agents/skills/notes/SKILL.md)" in prompt, prompt[-600:])
+                c.fast = True
+                self.check("skills: in the fast prompt too", "**Skills:**" in c.get_system_prompt())
+                os.chdir(tmp)
+                os.environ["HOME"] = tmp
+                self.check("skills: none, no section", "**Skills:**" not in self.make_commander().get_system_prompt())
+            finally:
+                os.chdir(cwd)
+                if home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = home
+
+    def test_tui_plan_subagents_skills(self):
+        """/plan toggles plan mode (shown in the status line) and its approval dialog opens even with
+        auto-approve; /subagents toggles them; /skills lists the skills; /<skill> asks for one."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui plan: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        import time
+        args = argparse.Namespace(
+            api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=True,
+            no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=10,
+            debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
+            request=[], session_file="", instance_number=1, session_msg="[SESSION] off",
+            sandbox_enabled=False, sandbox_msg="[SANDBOX] off", sandbox_write_dir=os.getcwd(),
+            loop="", max_iterations=10, verify="", confirm_reads=False)
+        script = [self._call("present_plan", {"plan": "## Steps\n1. edit the code"}), self._done(), self._done()]
+
+        async def until(pilot, condition, timeout=10):
+            end = time.monotonic() + timeout
+            while not condition() and time.monotonic() < end:
+                await pilot.pause(0.05)
+            return condition()
+
+        async def scenario():
+            app = aic.CommanderApp(args, aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.2)
+                tab, fake = app.tab, fake_openai.FakeOpenAIClient(script)
+                tab.agent.client, tab.agent.task_summary_enabled = fake, False
+                r["subagents on by default"] = tab.agent.subagents and not tab.agent.plan_mode
+                await pilot.press(*"/plan", "enter")
+                await pilot.pause(0.3)
+                r["/plan turns plan mode on, the status line shows it"] = (
+                    tab.agent.plan_mode and "Plan mode is ON" in tab.agent_log.plain_text
+                    and "PLAN MODE" in app._last_status)
+                await pilot.press(*"go", "enter")
+                opened = await until(pilot, lambda: type(app.screen).__name__ == "ApprovalScreen")
+                await pilot.pause(0.5)  # (the dialog's key guard)
+                r["the plan's dialog opens despite auto-approve"] = (
+                    opened and app.screen.query_one("#approval").border_title == "Approve the plan")
+                await pilot.press("y")
+                r["approved, the run goes on and plan mode is off"] = (
+                    await until(pilot, lambda: not tab.busy()) and not tab.agent.plan_mode
+                    and "edit the code" in tab.agent_log.plain_text)
+                await pilot.press(*"/subagents off", "enter")
+                await pilot.pause(0.1)
+                r["/subagents off"] = not tab.agent.subagents and "Subagents are OFF" in tab.agent_log.plain_text
+                await pilot.press(*"/skills", "enter")
+                await pilot.pause(0.1)
+                r["/skills lists them"] = "/demo · Demo things." in tab.agent_log.plain_text
+                await pilot.press(*"/demo now", "enter")
+                await until(pilot, lambda: len(fake.calls) == 3 and not tab.busy())
+                last = fake.calls[-1]["messages"][-1]["content"] if len(fake.calls) == 3 else ""
+                r["/<skill> asks for it"] = last.startswith("Use the demo skill: read ") and last.endswith(" now")
+                r["detail"] = repr(last)
+            return r
+
+        cwd, home = os.getcwd(), os.environ.get("HOME")
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, ".agents", "skills", "demo"))
+            with open(os.path.join(tmp, ".agents", "skills", "demo", "SKILL.md"), "w") as f:
+                f.write("---\nname: demo\ndescription: Demo things.\n---\n")
+            try:
+                os.chdir(tmp)
+                os.environ["HOME"] = tmp
+                results = asyncio.run(scenario())
+            finally:
+                os.chdir(cwd)
+                if home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = home
+                aic.clipboard_write_native, aic.clipboard_read_native = native
+        detail = results.pop("detail", "")
+        for name, ok in results.items():
+            self.check(f"tui plan: {name}", ok, repr(results) + detail if not ok else "")
+
     def test_headless_cli(self):
         """temple.py --nogui --json against a local fake streaming server: env-var
         configuration, a prompt piped on stdin, exit codes, AIC_API_KEY scrub."""
@@ -4317,6 +4709,11 @@ def main():
     runner.test_background_jobs()
     runner.test_review_fixes()
     runner.test_help_and_quickstart()
+    runner.test_plan_mode()
+    runner.test_images()
+    runner.test_subagents()
+    runner.test_skills()
+    runner.test_tui_plan_subagents_skills()
 
     if not args.skip_live:
         print("\n=== Live integration tests (network) ===")

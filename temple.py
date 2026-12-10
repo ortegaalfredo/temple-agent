@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 import argparse
 import asyncio
@@ -38,6 +38,7 @@ import traceback
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from typing import Any
+from urllib.parse import unquote
 
 
 _IS_WINDOWS = os.name == "nt"
@@ -275,6 +276,90 @@ def _content_text(content) -> str:
     return ""
 
 
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+_IMAGE_MAX_BYTES = 8 << 20  # base64 adds a third; APIs take up to ~20 MB
+_IMAGE_TOKENS = 1000  # per image, for the estimate (servers count ~250-1600 by its size)
+_IMAGES_NOTE = "[Images from read_file] "  # the user message carrying a turn's images, after its tool results
+
+
+def _image_mime(path: str) -> str | None:
+    """The MIME type of an image file a vision model can be shown (by its first bytes), else None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+    except OSError:
+        return None
+    return ("image/png" if head.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg" if head.startswith(b"\xff\xd8\xff")
+            else "image/gif" if head[:6] in (b"GIF87a", b"GIF89a")
+            else "image/webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else None)
+
+
+def _image_part(path: str, mime: str) -> dict:
+    with open(path, "rb") as f:
+        return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"}}
+
+
+def _image_count(msg) -> int:
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return sum(isinstance(p, dict) and p.get("type") == "image_url" for p in content) if isinstance(content, list) else 0
+
+
+def _drop_images(msg: dict, why: str) -> None:
+    """Replace *msg*'s images by a note, in place (an endpoint without vision, or compression)."""
+    n = _image_count(msg)
+    if n:
+        msg["content"] = f"{_content_text(msg['content'])}\n[{n} image{'s' * (n > 1)} removed: {why}]".lstrip()
+
+
+def _prompt_images(text: str, cwd: str) -> list[str]:
+    """The image files a prompt names (at most 8), as terminals paste a dropped file: a plain path,
+    one in quotes, with backslash-escaped spaces, or a file:// URL."""
+    found = []
+    for m in re.finditer(r"'([^'\n]+)'|\"([^\"\n]+)\"|((?:\\ |[^\s'\"])+)", text):
+        word = next(g for g in m.groups() if g).replace("\\ ", " ").rstrip(".,;:!?)")
+        word = unquote(word[7:]) if word.startswith("file://") else word
+        path = os.path.abspath(os.path.join(cwd, os.path.expanduser(word)))
+        if word.lower().endswith(_IMAGE_EXTS) and path not in found and os.path.isfile(path) and _image_mime(path):
+            found.append(path)
+    return found[:8]
+
+
+_SKILL_DIRS = (".agents/skills", ".claude/skills")  # of the project, then of the home directory
+
+
+def _front_matter(path: str) -> dict[str, str]:
+    """A SKILL.md's YAML front matter, simply: `key: value` lines, indented lines continuing the value."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = re.match(r"---[ \t]*\r?\n(.*?)\r?\n---", f.read(16384), re.S)
+    except OSError:
+        return {}
+    meta: dict[str, str] = {}
+    key = None
+    for line in m.group(1).splitlines() if m else []:
+        if key and line[:1] in (" ", "\t"):
+            meta[key] = f"{meta[key]} {line.strip()}".strip()
+        elif ":" in line and not line.startswith("#"):
+            key, _, value = (s.strip() for s in line.partition(":"))
+            meta[key] = "" if value in (">", "|", ">-", "|-", ">+", "|+") else value.strip("\"'")
+    return meta
+
+
+def find_skills(cwd: str) -> dict[str, tuple[str, str]]:
+    """Agent Skills: folders with a SKILL.md whose front matter has a name and a description, in
+    .agents/skills and .claude/skills of *cwd*, then of the home directory (a project's skill hides a
+    user's of the same name). name -> (description, SKILL.md path)."""
+    skills: dict[str, tuple[str, str]] = {}
+    for base in dict.fromkeys((cwd, os.path.expanduser("~"))):
+        for sub in _SKILL_DIRS:
+            for path in sorted(glob.glob(os.path.join(base, sub, "*", "SKILL.md"))):
+                meta = _front_matter(path)
+                name = meta.get("name") or os.path.basename(os.path.dirname(path))
+                if name not in skills and meta.get("description"):
+                    skills[name] = (" ".join(meta["description"].split()), path)
+    return skills
+
+
 def _call_args(tool_call) -> dict | None:
     """A tool call's arguments as a dict (sent as JSON text, or already parsed); None when they are not one."""
     args = ((tool_call.get("function") or {}) if isinstance(tool_call, dict) else {}).get("arguments")
@@ -384,9 +469,62 @@ def _is_read_only(command: str) -> bool:
             words.append(token)
     return bool(tokens)
 
+
+# Page fetches to stdout plan mode allows: (flags alone, flags taking a value); wget's -O only as "-"
+_FETCH_FLAGS = {"curl": (r"-[sSLfIik]+|--(silent|show-error|location|fail|compressed|head|include)",
+                         r"-m|--max-time|-A|--user-agent"),
+                "wget": (r"-q|-qO-|-O-|--quiet|-nv", r"-O|-T|--timeout|-U|--user-agent"),
+                "w3m": (r"-dump", r"-cols")}
+
+
+def _web_words(words: list[str]) -> bool:
+    """One command that only reads the web: the ddgr search the system prompt shows, or one http(s) page
+    fetched to stdout with _FETCH_FLAGS."""
+    name, args = os.path.basename(words[0]), words[1:]
+    if name.startswith("python"):
+        return len(args) > 2 and args[:2] == ["-m", "ddgr"]
+    urls = [a for a in args if re.match(r"https?://", a)]
+    if name not in _FETCH_FLAGS or len(urls) != 1:
+        return False
+    flags, (single, valued) = [a for a in args if a not in urls], _FETCH_FLAGS[name]
+    i, to_stdout = 0, name != "wget"
+    while i < len(flags):
+        if re.fullmatch(single, flags[i]):
+            to_stdout |= flags[i].endswith("O-")
+        elif re.fullmatch(valued, flags[i]) and i + 1 < len(flags) and (flags[i] != "-O" or flags[i + 1] == "-"):
+            to_stdout |= flags[i] == "-O"
+            i += 1
+        else:
+            return False
+        i += 1
+    return to_stdout and (name != "w3m" or "-dump" in flags)
+
+
+def _is_web_read(command: str) -> bool:
+    """A web search or page fetch (see _web_words), alone or piped into read-only commands (| head, | grep):
+    plan mode and read-only subagents may run it, with approval as usual."""
+    if re.search(r"`|\$\(|<\(|>\(", command):
+        return False
+    try:
+        lex = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        tokens = list(lex)
+    except ValueError:
+        return False
+    segments, words = [], []
+    for token in tokens + ["|"]:
+        if token == "|" and words:
+            segments.append(words)
+            words = []
+        elif set(token) <= set("();<>|&"):  # (any other operator, or an empty segment)
+            return False
+        else:
+            words.append(token)
+    return _web_words(segments[0]) and all(_read_only_words(seg) for seg in segments[1:])
+
 # Process exit status per run()/run_loop() outcome (--nogui).
-_EXIT_CODES = {"complete": 0, "loop_complete": 0, "error": 1, "max_steps": 2, "time_limit": 2, "max_iterations": 2,
-               "stopped": 130}
+_EXIT_CODES = {"complete": 0, "loop_complete": 0, "plan": 0, "error": 1, "max_steps": 2, "time_limit": 2,
+               "max_iterations": 2, "stopped": 130}
 # What runs without approval, for the model when nobody can approve (see _approval_note)
 _READ_ONLY_HINT = ("Read-only means reading, listing and searching files (cat, head, tail, grep, rg, find, ls, wc, "
                    "diff, jq, git log/show/diff/grep, and pipelines of them) with no $(...) or backticks, no "
@@ -810,6 +948,12 @@ def read_session_file(path: str) -> tuple[dict | None, str | None]:
 
 _RUN_IT = "Run it? [y]es / [n]o / or type a suggestion: "
 
+
+def _confirm_prompt(command: str) -> str:
+    """The question under an approval: a plan's (present_plan), or a command's."""
+    return ("Approve the plan? [y]es / [n]o / or type what to change: " if command.startswith("present_plan")
+            else _RUN_IT)
+
 class EventSink:
     """Presentation-layer I/O for TempleAgent.
 
@@ -931,7 +1075,8 @@ def _swarm_line(p: dict) -> tuple[str, str] | None:
     """A SWARM event worth a line in the console or the TUI's agent log: (text, style), or None."""
     name, event, text = p.get("agent", "?"), p.get("event"), " ".join(str(p.get("text") or "").split())
     return {"MESSAGE": (f"[{name}] {text}", "cyan"), "START": (f"[{name}] joined: {text[:200]}", "bold bright_yellow"),
-            "CMD_EXEC": (f"[{name}] $ {' '.join(str(p.get('command', '')).split())[:300]}", "dim"),
+            "CMD_EXEC": (f"[{name}] " + TempleAgent.command_label(p.get("function_name"), " ".join(
+                str(p.get("command", "")).split())[:300]), "dim"),
             "ERROR": (f"[{name}] {text}", "red")}.get(event)
 
 
@@ -1001,6 +1146,8 @@ class ConsoleSink(EventSink):
                            f"api={payload.get('api_base')}", colors.BOLD + colors.BLUE)
             elif kind == "SHUTDOWN" and payload.get("completed"):
                 self._line("[TASK COMPLETE]", colors.BOLD + colors.GREEN)
+            elif kind == "SHUTDOWN" and payload.get("status") == "plan":
+                self._line("[PLAN NOT APPROVED] The plan is the result; nothing was changed.", colors.BOLD + colors.YELLOW)
             elif kind == "SUGGESTION_QUEUED":
                 self._line("↳ queued: the agent reads it at its next step", colors.DIM)
             elif kind == "SWARM" and (line := _swarm_line(payload)):
@@ -1026,7 +1173,7 @@ class ConsoleSink(EventSink):
         return answer
 
     def confirm(self, command: str, agent: str = "") -> str:
-        prompt = f"[{agent}] {_RUN_IT}" if agent else _RUN_IT
+        prompt = f"[{agent}] {_confirm_prompt(command)}" if agent else _confirm_prompt(command)
         return self.input(f"{colors.BOLD}{colors.YELLOW}{prompt}{colors.END}" if self._color else prompt)
 
     def ask(self, question: str) -> str:
@@ -1065,7 +1212,7 @@ class JsonSink(EventSink):
         return line.rstrip("\n")
 
     def confirm(self, command: str, agent: str = "") -> str:
-        return self.input(f"{f'[{agent}] ' if agent else ''}{command}\n{_RUN_IT}")
+        return self.input(f"{f'[{agent}] ' if agent else ''}{command}\n{_confirm_prompt(command)}")
 
     def ask(self, question: str) -> str:
         self.emit("QUESTION", {"text": question})
@@ -1090,7 +1237,7 @@ class TUISink(EventSink):
             k: _strip_ansi(v) if isinstance(v, str) else v for k, v in payload.items()}})
 
     def confirm(self, command: str, agent: str = "") -> str:
-        if self.auto_approve:
+        if self.auto_approve and not command.startswith(TempleAgent.PLAN_TOOL):  # (a plan is always asked)
             return "y"
         return self._wait_for("APPROVAL_REQUEST", {"command": command, **({"agent": agent} if agent else {})}) or "n"
 
@@ -1134,6 +1281,29 @@ class CommandTimeoutError(Exception):
 
 # --- The agent ----------------------------------------------------------------
 
+_PLAN_SCHEMA = _tool(
+    "present_plan", "Plan mode: show the user your plan and ask for approval. If they approve it, plan mode ends and "
+                    "you implement it; otherwise you get their feedback to revise it.", ["plan"],
+    plan={"type": "string", "description": "The plan, in markdown: the goal, what you found, what will change and "
+                                           "how (files, commands, settings), the steps in order, how you will "
+                                           "verify them, open questions"})
+_SUBAGENT_SCHEMA = _tool(
+    "spawn_subagent", "Hand a self-contained side task to a subagent: a fresh agent with the same tools and a context of "
+                      "its own, which returns only its final report. Use it to keep your context small: searching or "
+                      "reading many files (a large codebase, documents, logs), researching a question on the web, a "
+                      "separate piece of work. It sees nothing of this conversation: the task must say all it needs. Several calls in "
+                      "one turn run in parallel.", ["task"],
+    task={"type": "string", "description": "The complete brief: the goal, where to look, what to do and not do, and "
+                                           "what to report back (e.g. file paths and line numbers, source URLs)"},
+    name={"type": "string", "description": "A short label for it, e.g. find-auth-code"},
+    read_only={"type": "boolean", "description": "true: it may only read and search (read_file, read-only commands, "
+                                                 "web searches and page fetches), never change files (default "
+                                                 "false)"})
+_SUBAGENT_NOTE = """
+
+**Subagent:** another agent (your caller) gave you this task and sees nothing of your work but your final report. Do the task, staying within it; when it is done, call task_complete with the report as its summary: everything the caller needs (findings with their sources: file paths and line numbers, URLs; what you changed and how you checked it, what you could not do), complete but concise."""
+
+
 class TempleAgent:
     """The agent: conversation state, streaming LLM calls, command execution,
     context compression and session persistence. All I/O goes to ``self.sink``."""
@@ -1144,7 +1314,8 @@ class TempleAgent:
     PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")  # the first one found is added to the system prompt
     MAX_PROJECT_FILE_CHARS = 16000
     FILE_TOOLS = ("read_file", "edit_file", "write_file")
-    AGENT_TOOLS = ("todo", "task_complete", "ask_user")  # handled by the agent itself, never need approval
+    PLAN_TOOL, SUBAGENT_TOOL = "present_plan", "spawn_subagent"
+    AGENT_TOOLS = ("todo", "task_complete", "ask_user", PLAN_TOOL, SUBAGENT_TOOL)  # handled by the agent itself
     _TODO_MARKS = {"pending": "[ ]", "in_progress": "[>]", "done": "[x]"}
     TODO_REMINDER_STEPS = 3  # steps of tool calls without a todo update before the model is reminded
 
@@ -1163,7 +1334,8 @@ class TempleAgent:
                  sandbox_read: list[str] | None = None, sandbox_write: list[str] | None = None,
                  sandbox_ports: list[int] | None = None, session_file: str = "", instance_number: int = 1, verify_command: str = "",
                  auto_approve_reads: bool = True, ask_user: bool = False, time_limit: float = 0,
-                 result_format: str = "", no_approver: bool = False):
+                 result_format: str = "", no_approver: bool = False, plan_mode: bool = False,
+                 subagents: bool = False, read_only: bool = False):
         self.base_url = api_base.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -1195,6 +1367,16 @@ class TempleAgent:
         self.time_limit = time_limit if time_limit and 0 < time_limit < float("inf") else 0
         self.result_format = result_format  # "", "text" or "json": the task_complete summary is the run's result
         self.no_approver = no_approver  # nobody can approve: only what runs without approval runs
+        # Plan mode (--plan, /plan): read-only until the user approves a plan (present_plan); read_only: a
+        # read-only subagent's limits for good. _plan_told: the plan mode the model last heard of.
+        self.plan_mode = self._plan_told = plan_mode
+        self.read_only = read_only
+        self.subagents = subagents  # offer spawn_subagent (--subagents, /subagents)
+        self._subagents: set[TempleAgent] = set()  # the ones running, stopped with this agent
+        self._images_rejected = False  # the endpoint refused images: they are no longer sent
+        self._pending_images: list[tuple[str, dict]] = []  # read_file images, sent after the turn's results
+        self._deadline: float | None = None  # this request's --time-limit, as time.monotonic()
+        self.plan_pending = ""  # the plan the last request ended on, not approved
         self.final_summary = ""  # the last request's result: its task_complete summary or its final answer
         self._json_rejections = 0  # task_complete summaries refused as not JSON in this request
         self.loop_iteration = 0  # > 0 while run_loop() drives the runs
@@ -1266,8 +1448,9 @@ class TempleAgent:
                  background={"type": "boolean", "description": "Run it in the background and return at once "
                              "(servers, watchers, long builds): its output goes to a log file and you are told "
                              "when it exits (default false)"}),
-            tool("read_file", "Read a text file. Lines come back numbered as 'N<TAB>text'; the number prefix is "
-                              "not part of the file. Long files are cut: continue with offset.", ["path"], path=path,
+            tool("read_file", "Read a text file, or look at an image (PNG, JPEG, GIF, WebP: a photo, a scan, a "
+                              "chart, a screenshot). Lines come back numbered as 'N<TAB>text'; the number prefix is not part of "
+                              "the file. Long files are cut: continue with offset.", ["path"], path=path,
                  offset={"type": "integer", "description": "First line to return, 1-based (default 1)"},
                  limit={"type": "integer", "description": "Maximum number of lines (default 2000)"}),
             tool("edit_file", "Replace an exact string in a file. old_string must match the file exactly "
@@ -1352,6 +1535,8 @@ class TempleAgent:
         """Stop the run: commands are killed and a pending LLM stream is closed."""
         self.stop_event.set()
         self.resume_event.set()  # a paused run wakes up to stop
+        for sub in list(self._subagents):
+            sub.request_stop()
         for stream in list(self._active_streams):
             with contextlib.suppress(Exception):
                 stream.close()
@@ -1370,6 +1555,7 @@ class TempleAgent:
             for part in content:
                 if isinstance(part, dict) and part.get("text"):
                     total += max(1, len(part["text"]) // 3)
+            total += _IMAGE_TOKENS * _image_count(msg)
         if isinstance(msg.get("reasoning_content"), str):
             total += len(msg["reasoning_content"]) // 3
         for tc in msg.get("tool_calls") or []:
@@ -1428,6 +1614,7 @@ class TempleAgent:
             "api_base": self.base_url,
             "cwd": self.cwd,
             "todos": list(self.todos),
+            "plan_mode": self.plan_mode,
             "selected_at": self.selected_at,
             "pane": self.pane,
             "changes": {path: {**c, "before": c["before"] if not isinstance(c["before"], str)
@@ -1611,6 +1798,8 @@ class TempleAgent:
         if isinstance(data.get("cwd"), str) and os.path.isdir(data["cwd"]):
             self.cwd = data["cwd"]
         self.todos = self.normalize_todos(data.get("todos")) or []
+        self._plan_told = data.get("plan_mode") is True  # (--plan turns it on, a saved plan mode stays on)
+        self.plan_mode = self.plan_mode or self._plan_told
         selected = data.get("selected_at")
         self.selected_at = float(selected) if isinstance(selected, (int, float)) else 0.0
         self.pane = str(data.get("pane") or "")
@@ -1752,9 +1941,13 @@ class TempleAgent:
         for msg in self.conversation_history:  # oldest first; newest output matters most
             if total_tokens <= target:
                 break
-            if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > 30:
+            tool = msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > 30
+            if tool or (_image_count(msg) and msg is not self._current_request):
                 before = self._estimate_message_tokens(msg)
-                msg["content"] = "<condensed tool output>"
+                if tool:
+                    msg["content"] = "<condensed tool output>"
+                else:
+                    _drop_images(msg, "the context was compacted")
                 total_tokens -= before - self._estimate_message_tokens(msg)
                 condensed += 1
         if total_tokens > target:
@@ -1791,6 +1984,7 @@ Go through the conversation chronologically and make sure the summary captures, 
    - Key decisions, technical concepts and code patterns
    - Specific details like:
      - file names
+     - findings and the data gathered, with their sources (URLs, documents, commands)
      - full code snippets
      - function signatures
      - file edits
@@ -1805,7 +1999,7 @@ Your summary should include the following sections:
 2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
 3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created. Pay special attention to the most recent messages and include full code snippets where applicable and include a summary of why this file read or edit is important.
 4. Errors and fixes: List all errors that you ran into, and how you fixed them. Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
-5. Problem Solving: Document problems solved and any ongoing troubleshooting efforts.
+5. Problem Solving: Document problems solved, findings so far (with their sources) and any ongoing troubleshooting efforts.
 6. All user messages: List ALL user messages that are not tool results. These are critical for understanding the users' feedback and changing intent.
 7. Pending Tasks: Outline any pending tasks that you have explicitly been asked to work on.
 8. Current Work: Describe in detail precisely what was being worked on immediately before this summary request, paying special attention to the most recent messages from both user and assistant. Include file names and code snippets where applicable.
@@ -1990,7 +2184,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
         if self.fast:
             return self.get_fast_system_prompt()
         sandbox = self._sandbox_note()
-        return f"""You are an expert planning and execution assistant. Fulfill the user's request by breaking it into manageable steps and executing them with your tools: execute_bash runs shell commands; read_file, edit_file and write_file view and change files (prefer them over cat/sed/heredocs for reading and editing files); todo keeps your task list; task_complete ends the task.
+        return f"""You are an expert planning and execution assistant. Fulfill the user's request by breaking it into manageable steps and executing them with your tools: execute_bash runs shell commands; read_file, edit_file and write_file view and change files (prefer them over cat/sed/heredocs for reading and editing files); todo keeps your task list; task_complete ends the task{self._subagent_hint()}.
 
 **Workflow:**
 1. Analyze the request; if complex, break it into steps and track them with the todo tool: keep exactly one item in_progress and mark items done as you finish them. The list is shown back to you after the context is compacted.
@@ -2021,14 +2215,14 @@ Remember to not exceed 5000 characters, its very important that the summary to b
 - Troubleshoot errors and try alternative approaches until the objective is met.
 - The ONLY way to finish is the task_complete tool, called AFTER verifying all objectives via actual command execution and result inspection. Partial completion is not completion.
 - Do not ask the user for clarification unless you have exhausted autonomous options.
-- Before calling task_complete, verify your last actions (check file contents, run tests, confirm services).{self._loop_note()}{self.swarm_note}
+- Before calling task_complete, verify your last actions (check file contents, run tests, confirm services).{self._loop_note()}{self._plan_note()}{self.swarm_note}
 
-Think carefully; response quality is the highest priority.{self._project_instructions()}"""
+Think carefully; response quality is the highest priority.{self._project_instructions()}{self._skills_note()}"""
 
     def get_fast_system_prompt(self) -> str:
         """A smaller, faster system prompt for --fast mode."""
         sandbox = f"\n- {self._sandbox_note()}" if self.sandbox_enabled and self.sandbox_custom else ""
-        return f"""You are an expert bash assistant. Complete the user's task with your tools, acting on each result: execute_bash for commands; read_file, edit_file and write_file for files; todo for your task list.
+        return f"""You are an expert bash assistant. Complete the user's task with your tools, acting on each result: execute_bash for commands; read_file, edit_file and write_file for files; todo for your task list{self._subagent_hint()}.
 
 Workflow:
 - Break complex tasks into steps and track them with the todo tool.
@@ -2043,7 +2237,7 @@ Rules:
 - Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}{self._approval_note()}{self._limit_note()}
 - Only report conclusions from real tool output; never fabricate results.
 {self._web_note()}
-- Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self.swarm_note}{self._project_instructions()}"""
+- Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self._plan_note()}{self.swarm_note}{self._project_instructions()}{self._skills_note()}"""
 
     def _summary_words(self, short: bool = False) -> str:
         """What the task_complete summary holds (--result-format), for the system prompt."""
@@ -2084,7 +2278,7 @@ Rules:
 
 **Loop mode (iteration {self.loop_iteration}):** The same prompt is given to a fresh instance of you on every iteration, with NO memory of earlier iterations: only files on disk persist.
 - Start by reading the current state: the plan/progress files the prompt names (or IMPLEMENTATION_PLAN.md if present), AGENTS.md, and `git status` / `git log --oneline -10` in a git repository.
-- Pick the single most important unfinished item, implement it and verify it (tests, build).
+- Pick the single most important unfinished item, do it and verify it (tests, a build, or checking the output).
 - Before finishing, update the plan/progress file (create IMPLEMENTATION_PLAN.md if the prompt names none) with what you did and what remains, and append short, non-obvious build/test learnings to AGENTS.md, so the next iteration can continue.
 - End the iteration by calling task_complete. Set objective_complete to true if, and only if, the ENTIRE objective of the prompt is complete and verified with nothing left to do."""
 
@@ -2101,6 +2295,62 @@ Rules:
             if text:
                 return f"\n\n**Project instructions ({name} in the working directory; follow them):**\n{text}"
         return ""
+
+    MAX_SKILLS = 40  # listed in the system prompt
+
+    def _skills_note(self) -> str:
+        """The skills found (see find_skills), for the system prompt."""
+        skills, home = list(find_skills(os.getcwd()).items()), os.path.expanduser("~")
+        if not skills:
+            return ""
+        rows = [f"- {name}: {desc if len(desc) <= 300 else desc[:299] + '…'} "
+                f"({'~' + path[len(home):] if path.startswith(home + os.sep) else path})"
+                for name, (desc, path) in skills[:self.MAX_SKILLS]]
+        return ("\n\n**Skills:** instructions for particular tasks, each a folder with a SKILL.md. When a task matches "
+                "a skill's description, read its SKILL.md with read_file before you start and follow it (paths in it "
+                "are relative to its folder); read the other files it names only when you need them.\n"
+                + "\n".join(rows) + (f"\n(and {len(skills) - self.MAX_SKILLS} more)" if len(skills) > self.MAX_SKILLS
+                                     else ""))
+
+    @property
+    def planning(self) -> bool:
+        """Plan mode is on (a --loop iteration runs without it)."""
+        return self.plan_mode and not self.loop_iteration
+
+    def _subagent_hint(self) -> str:
+        return ("; spawn_subagent hands a self-contained side task (searching many files, researching on the "
+                "web) to a helper with a fresh context, keeping yours small") if self.subagents else ""
+
+    def _plan_note(self) -> str:
+        """Plan mode's limits, or a read-only subagent's, for the system prompt."""
+        if self.planning:
+            return f"""
+
+**Plan mode (ON):** the user wants to approve a plan before anything changes. Investigate first with read_file, read-only commands, web searches and page fetches (`w3m -dump URL`, `curl -sL URL`){' and read-only subagents' if self.subagents else ''}; edit_file, write_file and every other command are refused, so change nothing yet. When you know enough, call {self.PLAN_TOOL} with the plan, concise and concrete (what will change and how: files, commands, settings). If the user approves it, plan mode ends and you implement it; otherwise revise it from their feedback and present it again. A request that needs no changes (a question) you answer with task_complete."""
+        if self.read_only:
+            return ("\n\n**Read-only:** you may only read and search: read_file, read-only commands, web searches "
+                    "and page fetches (`w3m -dump URL`, `curl -sL URL`) work; edit_file, write_file and every other "
+                    "command are refused.")
+        return ""
+
+    def _plan_switch(self) -> None:
+        """/plan turned plan mode on or off since the model last heard: tell it."""
+        if self.planning != self._plan_told:
+            self._plan_told = self.planning
+            self._refresh_system_prompt()
+            self.conversation_history.append({"role": "user", "content": (
+                f"[PLAN MODE ON] The user turned plan mode on: change nothing; investigate and present a plan with "
+                f"{self.PLAN_TOOL}." if self.planning else
+                "[PLAN MODE OFF] The user turned plan mode off: you may change files and run commands again.")})
+
+    def _plan_refusal(self, what: str) -> str:
+        """The tool result of a call plan mode (or a read-only subagent) does not allow."""
+        self._log(f"[{'PLAN' if self.planning else 'READ-ONLY'}] Refused: {what}", style="yellow")
+        return ("Not run: " + ("plan mode is on" if self.planning else "you are read-only")
+                + ", so only read_file, read-only commands, web searches and page fetches work (no writes, builds, "
+                  "tests or installs). "
+                + (f"Put this step in your plan and present it with {self.PLAN_TOOL}." if self.planning
+                   else "Report what you would do instead."))
 
     def _sandbox_note(self) -> str:
         """The sandbox's limits (--sandbox-read/-write/-allow-ports/-disable-network), for the system prompt."""
@@ -2493,9 +2743,26 @@ Rules:
         with open(path, encoding="utf-8", newline="") as f:  # line endings untouched
             return f.read()
 
+    def _read_image(self, path: str, mime: str) -> str:
+        """read_file on an image: the image reaches the model after the turn's tool results (a user
+        message: APIs take images only there), see _run_tool_calls."""
+        size = os.path.getsize(path)
+        what = f"{path} is a {mime.partition('/')[2].upper()} image ({size} bytes)"
+        if self._images_rejected:
+            return f"{what}, but this model does not accept images: inspect it with execute_bash (file, identify)."
+        if size > _IMAGE_MAX_BYTES:
+            return (f"{what}, too large to show (at most {_IMAGE_MAX_BYTES >> 20} MB): make a smaller copy (e.g. "
+                    f"`convert IN -resize 50% OUT.png`) and read that.")
+        self._pending_images.append((path, _image_part(path, mime)))
+        return f"{what}: you see it after this turn's tool results."
+
     def _read_file(self, path: str, offset, limit) -> str:
         """Numbered lines of a file, cut at whole lines to fit max_output_bytes. Lines
-        end at \\n only, as for grep -n and sed -n; the file is streamed, not loaded."""
+        end at \\n only, as for grep -n and sed -n; the file is streamed, not loaded.
+        An image is shown to the model instead (see _read_image)."""
+        mime = _image_mime(path)
+        if mime:
+            return self._read_image(path, mime)
         with contextlib.suppress(TypeError, ValueError):
             offset = int(offset)
         with contextlib.suppress(TypeError, ValueError):
@@ -2773,6 +3040,14 @@ Rules:
                     self._log("[API] The endpoint rejected earlier reasoning in the request; "
                               "continuing without sending it back.", style="yellow")
                     continue
+                if (getattr(exc, "status_code", None) in (400, 415, 422, 500) and not self._images_rejected
+                        and re.search(r"image|vision|multimodal|mmproj|modalit", str(exc), re.I)
+                        and any(_image_count(m) for m in params["messages"])):
+                    self._images_rejected = True  # e.g. a text-only model: the history goes on without its images
+                    for msg in self.conversation_history + params["messages"]:
+                        _drop_images(msg, "this model does not accept images")
+                    self._log("[API] The endpoint does not accept images; continuing without them.", style="yellow")
+                    continue
                 if "reasoning_effort" in params and "reasoning_effort" in str(exc).lower() \
                         and getattr(exc, "status_code", None) in (400, 422):
                     self._effort_rejected = True  # e.g. a non-reasoning model
@@ -2831,8 +3106,9 @@ Rules:
     def _tools(self) -> list[dict]:
         """The tool schemas the model is offered."""
         tools = self.loop_tool_schemas if self.loop_iteration else self.tool_schemas
-        tools = tools + [self.ask_schema] if self.ask_user else tools
-        return tools + [schema for schema, _ in self.extra_tools.values()] if self.extra_tools else tools
+        extra = ([self.ask_schema] * self.ask_user + [_PLAN_SCHEMA] * self.planning
+                 + [_SUBAGENT_SCHEMA] * self.subagents + [schema for schema, _ in self.extra_tools.values()])
+        return tools + extra if extra else tools
 
     def _stream_completion(self, params: dict, stream_display: bool, stream_label: str | None,
                            show_thinking: bool) -> dict[str, Any]:
@@ -3322,7 +3598,8 @@ Rules:
                 f"argument string is a single valid JSON object\n\nPlease re-issue the tool call with "
                 f"corrected, valid JSON arguments. If you cannot produce valid JSON for this tool call, "
                 f"respond with a normal text message instead.")))
-        suggestions = []
+        suggestions, subagent_results = [], {}
+        alone = len(calls) + len(malformed) == 1
         for index, call in enumerate(calls):
             if self.stop_event.is_set():
                 for rest in calls[index:]:
@@ -3337,11 +3614,23 @@ Rules:
                 result = self._ask(args)
             elif name in self.extra_tools:
                 result = self.extra_tools[name][1](args)
+            elif name in ("edit_file", "write_file") and self.no_writes:
+                result = self._plan_refusal(f"{name} {args.get('path') or ''}")
             elif name in self.FILE_TOOLS:
                 result = self._run_file_tool(name, args, suggestions)
-            elif name == "task_complete" and len(calls) + len(malformed) > 1:
-                result = ("Not accepted: call task_complete on its own, after you have seen the results of "
-                          "your other tool calls.")
+            elif name == self.SUBAGENT_TOOL and not self.subagents:
+                result = "Not available: subagents are turned off. Do the work yourself."
+            elif name == self.SUBAGENT_TOOL:
+                if tcid not in subagent_results:  # this turn's subagents start together and run in parallel
+                    subagent_results = self._run_subagents([c for c in calls[index:] if c.get("function_name") == name])
+                result = subagent_results[tcid]
+            elif name in ("task_complete", self.PLAN_TOOL) and not alone:
+                result = (f"Not accepted: call {name} on its own, after you have seen the results of your other "
+                          f"tool calls.")
+            elif name == self.PLAN_TOOL:
+                result, ended = self._present_plan(args, suggestions)
+                if ended:
+                    finish = {"plan": self.plan_pending}
             elif name == "task_complete":
                 summary, problem = self._result_of(args)
                 problem = problem or (self.finish_check() if self.finish_check else "")
@@ -3360,10 +3649,15 @@ Rules:
                 result = self.handle_function_call({"name": name, "arguments": call["function_arguments"]})
             self.conversation_history.append(self._tool_result(tcid, result))
             self.save_session("tool_result")  # a crash keeps every finished result
+        images, self._pending_images = self._pending_images, []
+        if images:  # (after all the results: a user message between them breaks the pairing)
+            self.conversation_history.append({"role": "user", "content": [
+                {"type": "text", "text": _IMAGES_NOTE + ", ".join(path for path, _ in images)},
+                *(part for _, part in images)]})
         for suggestion in suggestions:
             self.conversation_history.append({"role": "user", "content": f"I suggest you {suggestion}"})
             self._log_suggestion(suggestion)
-        if suggestions:
+        if suggestions or images:
             self.save_session("tool_result")
         return finish
 
@@ -3392,6 +3686,8 @@ Rules:
         """An execute_bash call through the approval gate; returns the tool result."""
         background = args.get("background") in (True, "true")  # some models send booleans as strings
         label = f"{command} &" if background else command
+        if self.no_writes and (background or not (_is_read_only(command) or _is_web_read(command))):
+            return self._plan_refusal(f"$ {label}")
         self.sink.emit("CMD_EXEC", {"command": label, "tool_call_id": tcid, "function_name": name})
         approved, suggestion = ((True, None) if self.auto_approve_reads and not background
                                 and _is_read_only(command) else self.get_user_confirmation(label))
@@ -3425,6 +3721,111 @@ Rules:
         if self.stop_event.is_set():
             return "No answer: the user stopped the agent."
         return f"The user answered: {answer}" if answer else "The user gave no answer. Decide yourself and keep working."
+
+    def _present_plan(self, args: dict, suggestions: list) -> tuple[str, bool]:
+        """present_plan: the user approves the plan (plan mode ends and the model implements it), asks
+        for changes (it revises it), or says no or cannot answer (the run ends, the plan as its result).
+        Returns (the tool result, whether the run ends)."""
+        plan = str(args.get("plan") or "").strip()
+        if not self.planning:
+            return "Plan mode is off: no approval is needed, go on with the task.", False
+        if not plan:
+            return f"ERROR: {self.PLAN_TOOL} needs the plan as a 'plan' string.", False
+        self.sink.emit("LOG", {"text": plan, "style": "cyan", "markdown": True})
+        answer = ""
+        if not self.no_approver:  # asked even with auto-approve: reviewing the plan is the point
+            try:
+                answer = (self.sink.confirm(f"{self.PLAN_TOOL}\n\n{plan}") or "").strip()
+            except EOFError:
+                self.no_approver = True
+            except KeyboardInterrupt:
+                pass
+        if self.stop_event.is_set():
+            return "No answer: the user stopped the agent.", False
+        if answer.lower() in ("y", "yes"):
+            self.plan_mode = self._plan_told = False
+            self._refresh_system_prompt()
+            self._log("[PLAN] Approved: plan mode is off, the agent implements it.", style="green")
+            return ("The user approved the plan. Plan mode is off: you may now change files and run commands. "
+                    "Implement the plan, tracking its steps with the todo tool, and verify the result."), False
+        if answer.lower() not in ("", "n", "no"):
+            suggestions.append(answer)
+            return ("The user did not approve the plan and asks for changes (their message follows). Revise it "
+                    f"(plan mode is still on) and present it again with {self.PLAN_TOOL}."), False
+        self.plan_pending = plan
+        self._set_result(plan, "plan")
+        return ("The plan was not approved" + (" (nobody can approve in this session)" if self.no_approver else "")
+                + "; plan mode stays on. Stop here: the user answers in their next message."), True
+
+    @property
+    def no_writes(self) -> bool:
+        """Only reading tools run: plan mode, or a read-only subagent."""
+        return self.planning or self.read_only
+
+    def _run_subagents(self, calls: list[dict[str, Any]]) -> dict[str, str]:
+        """spawn_subagent calls, all at once in threads: tool_call_id -> the result (its report)."""
+        results: dict[str, str] = {}
+        threads, names, approvals = [], set(), threading.Lock()  # (their approvals come one at a time)
+        for call in calls:
+            args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            task = str(args.get("task") or "").strip()
+            if not task:
+                results[call["tool_call_id"]] = f"ERROR: {self.SUBAGENT_TOOL} needs a 'task' string: the complete brief."
+                continue
+            base = "-".join(re.findall(r"[a-z0-9]+", str(args.get("name") or "").lower()))[:30] or "subagent"
+            name = next(n for n in (base, *(f"{base}-{i}" for i in range(2, 99))) if n not in names)
+            names.add(name)
+            read_only = self.no_writes or args.get("read_only") in (True, "true")
+
+            def run(tcid=call["tool_call_id"], name=name, task=task, read_only=read_only):
+                try:
+                    results[tcid] = self._subagent(name, task, read_only, approvals)
+                except Exception as exc:  # (it must answer its call whatever happens)
+                    results[tcid] = f"Subagent {name} failed: {exc!r}"
+            threads.append(threading.Thread(target=run, daemon=True, name=f"subagent-{name}"))
+        self._status("subagents")
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return results
+
+    def _subagent(self, name: str, task: str, read_only: bool, approvals: threading.Lock) -> str:
+        """One subagent: a fresh agent like this one runs *task*; its task_complete summary is the result."""
+        sink = SubagentSink(self, name, approvals)
+        sub = sink.agent = TempleAgent(
+            api_base=self.base_url, model=self.model, api_key=self.api_key, show_thinking=self.show_thinking,
+            command_timeout=self.command_timeout, max_prompt_len=self.max_prompt_len,
+            max_output_bytes=self.max_output_bytes, sink=sink, max_steps=self.max_steps,
+            compress_algorithm=self.compress_algorithm, compress_target=self.compress_target, fast=self.fast,
+            reasoning_effort=self.reasoning_effort, sandbox_enabled=self.sandbox_enabled,
+            sandbox_write_dir=self.sandbox_write_dir, sandbox_read=self.sandbox_read,
+            sandbox_write=self.sandbox_write, sandbox_ports=self.sandbox_ports,
+            auto_approve_reads=self.auto_approve_reads, no_approver=self.no_approver, result_format="text",
+            time_limit=max(60.0, self._deadline - time.monotonic()) if self._deadline else 0, read_only=read_only)
+        sub.client, sub.max_tokens, sub.sampling = self.client, self.max_tokens, dict(self.sampling)
+        for attr in ("_send_reasoning", "_effort_rejected", "_token_param", "_token_ratio", "_images_rejected"):
+            setattr(sub, attr, getattr(self, attr))  # what the endpoint refused or measured
+        sub._sampling_rejected = set(self._sampling_rejected)
+        sub.task_summary_enabled, sub.start_cwd, sub.cwd = False, self.cwd, self.cwd
+        sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE
+        sub.resume_event = self.resume_event  # (/pause holds it too)
+        self._subagents.add(sub)
+        self._log(f"[subagent {name}]{' (read-only)' if read_only else ''} {' '.join(task.split())[:300]}",
+                  style="bold bright_yellow")
+        try:
+            status = "stopped" if self.stop_event.is_set() else sub.run(task)
+        finally:
+            self._subagents.discard(sub)
+            sub._cleanup()  # (its background jobs end with it)
+        self._emit_token_usage(sink.usage["input_tokens"], sink.usage["output_tokens"], cached=sink.usage["cached_tokens"])
+        report = sub.final_summary or next((_content_text(m.get("content")).strip() for m in reversed(
+            sub.conversation_history) if m.get("role") == "assistant" and _content_text(m.get("content")).strip()), "")
+        self._log(f"[subagent {name}] {status} after {sub.step_count} step(s)",
+                  style="green" if status == "complete" else "yellow")
+        cap = 3 * self.max_output_bytes
+        report = report if len(report) <= cap else report[:cap] + "\n[... the rest of the report was cut]"
+        return f"Subagent {name} ({status}, {sub.step_count} steps) reports:\n{report or '(no report)'}"
 
     def _todo_reminder(self, calls: list[dict[str, Any]]) -> None:
         """Models tend to update their task list late and in batches: after
@@ -3561,22 +3962,36 @@ Rules:
                                       "max_prompt_len": self.max_prompt_len,
                                       "compress_algorithm": self.compress_algorithm, "fast": self.fast})
         self.sink.emit("USER_REQUEST", {"text": user_request})
-        self.initial_prompt = user_request
+        self.initial_prompt, self.plan_pending = user_request, ""
         self._summary_generation += 1
-        request = {"role": "user", "content": user_request}
+        request = {"role": "user", "content": self._with_images(user_request)}
         if self.persist_history and self.conversation_history:
             self._refresh_system_prompt()
             for msg in self.conversation_history:  # earlier runs' reasoning is no longer needed
                 msg.pop("reasoning_content", None)
+            self._plan_switch()
             self.conversation_history.append(request)
         else:
             self.conversation_history = [{"role": "system", "content": self.get_system_prompt()}, request]
+            self._plan_told = self.planning
             if self.todos:
                 self.sink.emit("TODO", {"items": []})
             self.todos, self.cwd = [], self.start_cwd
         self._current_request = request
         self.save_session("user_request")  # the request survives even if the first call dies
         return self._summary_generation
+
+    def _with_images(self, text: str):
+        """A request's content: its text, plus the image files it names (see _prompt_images) for the model."""
+        parts: list[dict] = [{"type": "text", "text": text}]
+        for path in [] if self._images_rejected else _prompt_images(text, self.start_cwd):
+            size = os.path.getsize(path)
+            if size > _IMAGE_MAX_BYTES:
+                self._log(f"[IMAGE] Not attached: {path} is larger than {_IMAGE_MAX_BYTES >> 20} MB.", style="yellow")
+                continue
+            parts += [{"type": "text", "text": f"[image attached: {path}]"}, _image_part(path, _image_mime(path) or "")]
+            self._log(f"[IMAGE] Attached {path} ({max(1, size >> 10)} KB)", style="dim")
+        return parts if len(parts) > 1 else text
 
     def run(self, user_request: str) -> str:
         """Run the agent loop for one request until it completes, is stopped or
@@ -3588,7 +4003,7 @@ Rules:
         completed, status = False, "stopped"
         self.final_summary = ""
         usage_before = dict(self.usage_totals)  # SHUTDOWN reports this run's share
-        deadline = time.monotonic() + self.time_limit if self.time_limit and self.time_limit > 0 else None
+        deadline = self._deadline = time.monotonic() + self.time_limit if self.time_limit > 0 else None
         warned = False
         try:
             while step < self.max_steps and not self.stop_event.is_set():
@@ -3607,6 +4022,7 @@ Rules:
                 if self.debug:
                     self._dump_conversation_history()
                 self._report_jobs()
+                self._plan_switch()
                 self._drain_suggestions()
                 if self.on_step:
                     self.on_step()
@@ -3692,9 +4108,10 @@ Rules:
                 if calls or malformed:
                     finish = self._run_tool_calls(calls, malformed)
                     self._todo_reminder(calls)
-                    if finish is not None:  # task_complete, already verified
+                    if finish is not None:  # task_complete, already verified (or a plan not approved)
                         loop_done = bool(self.loop_iteration) and finish.get("objective_complete") in (True, "true")
-                        completed, status = True, "loop_complete" if loop_done else "complete"
+                        completed, status = ((False, "plan") if self.plan_pending
+                                             else (True, "loop_complete" if loop_done else "complete"))
                         break
                 elif not done:
                     self.conversation_history.append({"role": "user", "content": self._continuation_prompt()})
@@ -3838,6 +4255,33 @@ class SwarmSink(EventSink):
             return self.swarm.sink.confirm(command, self.name)
 
 
+class SubagentSink(EventSink):
+    """A subagent's sink (spawn_subagent): its events reach its caller's sink as SWARM events under its name
+    (whole replies, not token streams: subagents run in parallel), the files it changes join the caller's,
+    its token usage is added up, and its approvals go to the caller's sink one at a time."""
+
+    def __init__(self, parent: TempleAgent, name: str, approvals: threading.Lock):
+        self.parent, self.name, self.approvals = parent, name, approvals
+        self.agent: TempleAgent | None = None
+        self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
+
+    def emit(self, kind: str, payload: dict):
+        if kind == "TOKEN_USAGE" and not payload.get("estimate"):
+            for key in self.usage:
+                self.usage[key] += payload.get(key) or 0
+        elif kind == "CHANGES" and self.agent and payload.get("path") in self.agent.changes:
+            change = self.agent.changes[payload["path"]]
+            self.parent._note_change(payload["path"], change["before"], change["via"])
+        elif kind in SwarmSink._SHOWN:
+            self.parent.sink.emit("SWARM", {**payload, "agent": self.name, "event": kind})
+
+    def confirm(self, command: str, agent: str = "") -> str:
+        if self.parent.auto_approve:  # (read live: F2 turns it on and off)
+            return "y"
+        with self.approvals:
+            return self.parent.sink.confirm(command, self.name)
+
+
 class Swarm:
     """--swarm N / /swarm: an orchestrator agent designs a team of up to N specialized agents for one
     request, starts them (threads, each with a context of its own) and coordinates them over a chat file;
@@ -3962,6 +4406,11 @@ class Swarm:
             self.post(name, f"[finished: {status}] {agent.final_summary or member.get('error') or '(no summary)'}")
 
     BUILD = 0.6  # agents started before this share of the time stop there: the rest is for reviews and fixes
+    # How a deliverable is used for real, for the prompts' checks and reviews (any kind of task, not one)
+    USE_IT = ("a program through its real interface, on real input (a terminal program in tmux: send-keys, then "
+              "capture-pane -p shows the screen; a web page in a headless browser, as a screenshot; a service "
+              "through real requests), a library through its public API, a document or report read in full as its "
+              "reader will")
 
     def _lead(self, request: str) -> None:
         """The orchestrator's thread: limited to writing in the workspace and $TMPDIR and to signalling its own
@@ -4126,24 +4575,23 @@ class Swarm:
         return f"""
 
 **Swarm orchestrator:** the user asked for a swarm: you lead a team of agents working in parallel on the request, each with a context of its own, all on this machine. You design the team, coordinate it and give the final answer; the team does the work.
-- Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant code; the project is {self.parent.cwd}), then start the team before doing any of the work yourself: {team} (an agent's slot frees when it finishes). Start each with spawn_agent: a short name (developer-1), a system prompt making it an expert in its role, and a brief: the goal, its files, what to deliver, what is out of scope, and how it is checked. Give goals and limits, not the implementation.
-- First make the check: decide how the result will be judged and turn that into a script in the workspace (e.g. check.sh) that tests the deliverable and prints numbers against targets. That it runs without errors is the floor, not the check: measure the qualities the user asked for, on the actual output (the behavior under tests, the content of a document, the shapes and proportions of a rendered scene), so a poor result scores low. Check the deliverable the way the user will use it: run the real program through its real interface (a terminal program in tmux: send-keys, then capture-pane -p shows the screen; a page in a headless browser, as a screenshot; a library through its public API) and measure what it shows as it is used, not a test mode or hook made for checking: those may add measurements, never replace it. Before relying on the check, make sure it fails a broken version (a stub, a screen that never changes). The check serves the user's request: when it is wrong, fix the check, never bend the deliverable to it (a counter ticking so the screen changes, a special case for the check's input). Write it yourself or make it one agent's first task, and name it in the plan: every agent runs it before reporting, and it ranks alternatives. When a review finds a defect the check missed, add it to the check.
-- Size the team to the task: a small change, one builder and a reviewer; one hard piece that decides the result (the model in a 3D scene, a core algorithm, a tricky bug), a race: 2 or 3 builders make it independently, each in a directory of its own and with a different approach, post their check scores to @all as they improve and may copy what works from the best (never editing another's files), and the winner is chosen by comparing them all (below), not by which finishes first; parts of similar difficulty that are truly independent, one agent each. When several agents make parts of one deliverable, first settle what the parts share (style, names, formats, interfaces) in one shared file they all use, so the parts fit together. Any one file has one writer.
+- Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant files; the project is {self.parent.cwd}), then start the team before doing any of the work yourself: {team} (an agent's slot frees when it finishes). Start each with spawn_agent: a short name (developer-1, researcher-1), a system prompt making it an expert in its role, and a brief: the goal, its files, what to deliver, what is out of scope, and how it is checked. Give goals and limits, not the implementation.
+- First make the check: decide how the result will be judged and turn that into a script in the workspace (e.g. check.sh) that tests the deliverable and prints numbers against targets. That it runs without errors is the floor, not the check: measure the qualities the user asked for, on the actual output (a program's behavior under tests, the facts and sources of a report, the numbers of an analysis, what a page or screen shows), so a poor result scores low. Check the deliverable the way the user will use it ({self.USE_IT}) and measure what it produces as it is used, not a test mode or hook made for checking: those may add measurements, never replace it. Before relying on the check, make sure it fails a broken version (a stub, an empty or wrong output). The check serves the user's request: when it is wrong, fix the check, never bend the deliverable to it (a hard-coded answer for the check's input, a change that only moves the check's numbers). Write it yourself or make it one agent's first task, and name it in the plan: every agent runs it before reporting, and it ranks alternatives. When a review finds a defect the check missed, add it to the check.
+- Size the team to the task: a small change, one builder and a reviewer; one hard piece that decides the result (a core algorithm, a tricky bug, the crux of an analysis or a design), a race: 2 or 3 builders make it independently, each in a directory of its own and with a different approach, post their check scores to @all as they improve and may copy what works from the best (never editing another's files), and the winner is chosen by comparing them all (below), not by which finishes first; parts of similar difficulty that are truly independent, one agent each. When several agents make parts of one deliverable, first settle what the parts share (style, names, formats, interfaces) in one shared file they all use, so the parts fit together. Any one file has one writer.
 - Review: when a deliverable is ready, start a reviewer with fresh=true: it sees neither the plan nor the chat, only its task (what to review, the check, the criteria), so it judges with fresh eyes. Every part of the deliverable is reviewed, not a sample: when it has many parts (chapters, pages, modules), split them among several fresh reviewers, each with the same criteria, and have one of them also check that all the parts fit together (the same style, names and formats; the links or calls between them work). Agents started in the first {self.BUILD:.0%} of the time stop there (the build deadline): the rest is for reviews and fixes, by agents started then. In a race, when every entry is in or the build deadline comes, have one fresh reviewer compare them all side by side, against the same criteria and the user's request, and rank them with reasons: first whether it works as the user will use it (a defect the user would hit at once outweighs any feature), then quality. Never drop an entry unseen: every finished entry is compared before one is chosen. Pass its findings to a fixer (a new agent that from then on is the chosen file's one writer), which decides what to fix. One review-and-fix round is the norm: after the fixes, run the check and finish; start another round only if the check fails or the review found a defect the user would plainly notice, not for polish.
 - Scope the work to what the team can finish well in its time: a simple version that works beats an ambitious one that does not. Ask for something working end to end within the first third of the time, then improve it in rounds; integrate and check the pieces as they land, not at the end. Do not edit a file an agent is working on: post the fix to it.
 - Commands start in the swarm's private workspace {self.dir}. Everyone, you included, can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: everything else is read-only (Permission denied), so keep every file in the workspace. To change the project, have the team work on a copy in the workspace and deliver the change as a patch file there: git clone -q {self.parent.cwd} {self.dir}/repo in a git repository, else rsync -a --exclude=work {self.parent.cwd}/ {self.dir}/repo/ (the workspace is inside the project: a plain cp -r would copy it into itself).
 - The team chats in {self.channel} with post_message (never by editing the file). You get every message at your steps; an agent gets yours, the user's, finish notices and those naming it (@name, or @all), so name whom a message is for. Post the plan first (a long plan goes in a file in the workspace, named in the post). To wait for news (messages, agents finishing) call wait_for_team instead of polling: it also tells the time used and left, so plan by it, not by estimates. Messages from "user" come from the person who asked: follow them.
-- Steer the team: answer questions, settle conflicts, reassign work. When every agent has finished, use the deliverable yourself as the user will (its real interface, what it shows) and run the check, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
+- Steer the team: answer questions, settle conflicts, reassign work. When every agent has finished, use the deliverable yourself as the user will (as for the check: for real, not a test mode) and run the check, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
 
     def _member_note(self, name: str, role: str, fresh: bool = False) -> str:
         chat = (f"- You are a fresh pair of eyes: you see neither the plan nor the chat ({self.channel}; do not read it), "
                 f"only your task and messages naming you (@{name}). Judge the result as it is, by using it as the user will "
-                f"(the real program through its real interface, looking at what it shows: a terminal program in tmux, "
-                f"capture-pane -p; a page as a screenshot; not a test mode) and by running the checks, against the "
+                f"({self.USE_IT}; not a test mode) and by running the checks, against the "
                 f"criteria you were given; a passing check is not a verdict: measure the qualities "
                 f"the criteria name yourself, on the actual output. When you compare entries, use the same measures "
-                f"for all and rank them with reasons. Review every part you were given, not a sample. Try the edges, not only the usual path: finishing, failing, "
-                f"restarting, odd input. Report anything that serves the check rather than the user. Question the "
+                f"for all and rank them with reasons. Review every part you were given, not a sample. Try the edges, not only the usual path: odd, empty or "
+                f"large input, errors, repeated use; in a text, the claims most likely to be wrong. Report anything that serves the check rather than the user. Question the "
                 f"criteria if the result shows they are wrong."
                 if fresh else
                 f"- The team chats in {self.channel} (read it when you start: it has the plan). At your steps you get "
@@ -4157,7 +4605,7 @@ class Swarm:
 **Your role (from the orchestrator):** {role}
 - Commands start in the swarm's private workspace {self.dir} (the project is {self.parent.cwd}). You can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: keep every file in the workspace (no work/ directories elsewhere).
 {chat}
-- Get a simple version of your part working first, then improve it. Try it the way the user will use it (run the real program through its real interface and look at what it shows: a terminal program in tmux, capture-pane -p; a page as a screenshot), and check it with what you can measure and print (the team's check script, test results, error counts, sizes, positions, timings), not by describing it, and fix what the numbers show. Never change the deliverable only to pass the check (a counter ticking so the screen changes, a special case for its input): if the check is wrong, say so on the chat.
+- Get a simple version of your part working first, then improve it. Try it the way the user will use it ({self.USE_IT}; not a test mode), and check it with what you can measure and print (the team's check script, test results, error counts, timings, sizes, facts checked against their sources), not by describing it, and fix what the numbers show. Never change the deliverable only to pass the check (a hard-coded answer for its input, a change that only moves its numbers): if the check is wrong, say so on the chat.
 - Do your part only. When it is done and verified, call task_complete with a handoff for the orchestrator: what you did, the files, the commands you ran to check it and their results, your assumptions, and what is left undone. Processes you leave running are stopped when the swarm ends."""
 
 
@@ -4171,7 +4619,7 @@ if _TEXTUAL_AVAILABLE:
     _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     _SLASH_COMMANDS = ("/help", "/autoapprove", "/aa", "/approve", "/reject", "/suggest ", "/clear", "/new",
                        "/session", "/reload", "/copy", "/todo", "/loop ", "/stop", "/pause", "/resume", "/unpause", "/newtab", "/closetab", "/tab ", "/swarm ",
-                       "/ask", "/settings", "/config", "/quit", "/exit")
+                       "/ask", "/plan", "/subagents", "/skills", "/settings", "/config", "/quit", "/exit")
     # Palette (Norton Commander blues).
     _C_USER, _C_ANSWER, _C_THINK = "bold #ffff5f", "#87d7ff", "italic #b2b28a"
     _C_SUGGEST = "#d7af5f"  # the rule over a suggestion sent while the agent works
@@ -4202,7 +4650,8 @@ if _TEXTUAL_AVAILABLE:
 
     _RUN_ENDS = {"complete": ("✓ task complete", _C_OK), "loop_complete": ("✓ loop complete", _C_OK),
                  "max_steps": ("step limit reached", "#ffd75f"), "time_limit": ("time limit reached", "#ffd75f"),
-                 "stopped": ("stopped", "#ffd75f"),
+                 "stopped": ("stopped", "#ffd75f"), "plan": ("plan not approved: type what to change, or /plan off "
+                                                          "and ask for it to be implemented", "#ffd75f"),
                  "error": ("✗ ended on an error", _C_FAIL)}
 
     def _fit_chars(text: str, start: int, cells: int) -> int:
@@ -6317,6 +6766,7 @@ if _TEXTUAL_AVAILABLE:
                     background: #0b2f5e; padding: 0 1; }
         #approval-said { margin: 1 0 0 0; max-height: 2; }
         #approval-cmd { height: auto; max-height: 16; margin: 1 0; background: #000000; }
+        #approval-cmd.-plan { max-height: 30; }
         #approval-buttons { height: auto; align: center middle; }
         #approval-buttons Button { margin: 0 1; min-width: 16; }
         #approval-suggest { margin: 1 0 0 0; }
@@ -6328,7 +6778,7 @@ if _TEXTUAL_AVAILABLE:
         def __init__(self, command: str, said: str = "", agent: str = ""):
             super().__init__()
             self.command, self.agent = command, agent  # agent: the swarm agent asking
-            self.tool = command.partition(" ")[0]  # a file tool's name (its calls start with it)
+            self.tool = (command.split(None, 1) or [""])[0]  # a file tool's or present_plan (calls start with it)
             said = " ".join(said.replace("`", "").replace("**", "").split())  # what the agent said with the call
             self.said = said if len(said) <= 180 else said[:179] + "…"
             self._opened = 0.0
@@ -6348,25 +6798,29 @@ if _TEXTUAL_AVAILABLE:
 
         def compose(self) -> ComposeResult:
             with Vertical(id="approval"):
-                file_tool = self.tool in TempleAgent.FILE_TOOLS
-                yield Static(Text(f"{self.agent or 'The agent'} wants to "
-                                  + ("use a file tool:" if file_tool else "run this command:"), style="bold #ffd75f"))
-                if self.said:
+                file_tool, plan = self.tool in TempleAgent.FILE_TOOLS, self.tool == TempleAgent.PLAN_TOOL
+                yield Static(Text(f"{self.agent or 'The agent'} " + ("proposes this plan:" if plan else "wants to "
+                                  + ("use a file tool:" if file_tool else "run this command:")), style="bold #ffd75f"))
+                if self.said and not plan:
                     yield Static(Text(self.said, style="italic #c8d0e0"), id="approval-said")
-                with VerticalScroll(id="approval-cmd"):
-                    yield Static(Syntax(self.command, "diff" if file_tool else "bash", theme="ansi_dark",
+                with VerticalScroll(id="approval-cmd", classes="-plan" if plan else ""):
+                    yield Static(Syntax(self.command.partition("\n\n")[2] if plan else self.command,
+                                        "markdown" if plan else "diff" if file_tool else "bash", theme="ansi_dark",
                                         word_wrap=True, background_color="#000000"))
                 with Horizontal(id="approval-buttons"):
-                    yield Button("Yes (y)", id="yes", variant="success")
+                    yield Button("Implement it (y)" if plan else "Yes (y)", id="yes", variant="success")
                     yield Button("No (n)", id="no", variant="error")
-                    yield Button("Always (a)", id="always", variant="warning")
-                yield Input(placeholder="…or type a suggestion for the agent and press Enter", id="approval-suggest")
+                    yield Button("And auto-approve (a)" if plan else "Always (a)", id="always", variant="warning")
+                yield Input(placeholder="…or type " + ("what to change in the plan" if plan else
+                                                       "a suggestion for the agent") + " and press Enter",
+                            id="approval-suggest")
 
         def on_mount(self) -> None:
             self._opened = time.monotonic()
             self.query_one("#approval").border_title = {"read_file": "Approve reading a file",
                                                         "edit_file": "Approve a file edit",
-                                                        "write_file": "Approve writing a file"}.get(
+                                                        "write_file": "Approve writing a file",
+                                                        TempleAgent.PLAN_TOOL: "Approve the plan"}.get(
                 self.tool, "Approve command")
             self.query_one("#yes").focus()
 
@@ -6519,12 +6973,24 @@ if _TEXTUAL_AVAILABLE:
         ("Questions", "/ask (or --ask) lets the agent ask you questions; a question waits for your answer: type "
                       "it in the prompt and press Enter (an empty answer or /ask off lets it decide by itself) · "
                       "off by default, so runs can go unattended"),
+        ("Plan mode", "/plan (or --plan) toggles it; /plan TASK starts one: the agent only reads and searches, then "
+                      "shows its plan for approval, asked even with auto-approve (y: it implements it, a: and "
+                      "turns on auto-approve, or type what to change)"),
+        ("Images", "read_file shows the agent images (PNG, JPEG, GIF, WebP); image paths in a prompt (typed, or a "
+                   "file dropped on the terminal) are attached to it · for vision models: without one they are dropped"),
+        ("Subagents", "the agent may hand side tasks (a search, a research) to subagents with a fresh context; "
+                      "several run in parallel, their commands show as [name] lines · /subagents off "
+                      "(or --subagents off) turns them off"),
+        ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
+                   "to the agent, which reads one when a task matches · /skills lists them · /<skill> [text] asks "
+                   "for one"),
         ("Settings", "/settings (/config) sets the endpoint, API key, model, context length, step limit, reply cap, "
                      "reasoning effort, temperature, top-p, top-k, min-p, penalties and seed of every tab until you "
                      "quit (an empty sampling field: the server's default) · the command line sets them with "
                      "--api-base, --api-key, --model, --max-prompt-len, --max-steps, --max-tokens, "
                      "--reasoning-effort, --temperature, --top-p... at startup"),
-        ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /settings  /clear (/new)  /session  /reload  /copy  /todo  /stop  /pause (/resume, /unpause)  "
+        ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /plan [on|off|task]  /subagents [on|off]  /skills  "
+                     "/settings  /clear (/new)  /session  /reload  /copy  /todo  /stop  /pause (/resume, /unpause)  "
                      "/quit (/exit)  "
                      "·  /loop [file] runs a ralph loop over a prompt file (default PROMPT.md)  "
                      "·  /swarm [N] task: a team of up to N agents (default 5) works on task  "
@@ -6640,7 +7106,8 @@ if _TEXTUAL_AVAILABLE:
                 ("Context", f"{agent.max_prompt_len} tokens · {agent.compress_algorithm} compression to "
                             f"{agent.compress_target:g} of it" + (" · fast mode" if agent.fast else "")),
                 ("Commands", f"auto-approve {on(self.tab.auto_approve)} · ask before reads "
-                             f"{on(not agent.auto_approve_reads)} · questions {on(agent.ask_user)} · timeout "
+                             f"{on(not agent.auto_approve_reads)} · questions {on(agent.ask_user)} · plan mode "
+                             f"{on(agent.plan_mode)} · subagents {on(agent.subagents)} · timeout "
                              f"{agent.command_timeout}s · {agent.max_output_bytes} output bytes · "
                              f"{agent.max_steps} steps"),
                 ("Sandbox", self._sandbox()),
@@ -6915,7 +7382,10 @@ if _TEXTUAL_AVAILABLE:
                            for m in agent.conversation_history if m.get("role") == "tool"}
                 for msg in self.agent.conversation_history:
                     role, text = msg.get("role"), _content_text(msg.get("content")).strip()
-                    if role == "user" and text and not _is_continuation(msg) and text != _CONTINUE_PROMPT:
+                    if role == "user" and text.startswith(_IMAGES_NOTE):
+                        log.write_line(f"  ▣ {text}", _C_DIM)
+                    elif (role == "user" and text and not _is_continuation(msg) and text != _CONTINUE_PROMPT
+                          and not text.startswith("[PLAN MODE")):
                         prefix = next((x for x in _SUGGESTION_PREFIXES if text.startswith(x)), None)
                         if prefix:
                             self.write_suggestion(text[len(prefix):])
@@ -7729,6 +8199,7 @@ if _TEXTUAL_AVAILABLE:
                 ("AUTO-APPROVE" if tab.auto_approve else "approve: ask",
                  "bold #ffffff on #af0000" if tab.auto_approve else ""),
                 *([("questions on", "")] if tab.agent.ask_user else []),
+                *([("PLAN MODE", "bold #000000 on #ffd75f")] if tab.agent.plan_mode else []),
                 ("sandbox ✓" if self.args.sandbox_enabled else "sandbox ✗", ""),
                 (f"{self.args.model} · "
                  f"{(tab.agent.cwd if tab.agent else _safe_cwd()).replace(os.path.expanduser('~'), '~', 1)} · "
@@ -7788,7 +8259,8 @@ if _TEXTUAL_AVAILABLE:
             resume = lambda: self.action_pause(resume=True)  # noqa: E731
             actions = {
                 "/help": self.action_help, "/autoapprove": self.action_toggle_auto, "/aa": self.action_toggle_auto,
-                "/ask": lambda: self._set_ask(arg),
+                "/ask": lambda: self._set_ask(arg), "/plan": lambda: self._set_plan(arg),
+                "/subagents": lambda: self._set_subagents(arg), "/skills": self._report_skills,
                 "/settings": self.action_settings, "/config": self.action_settings,
                 "/clear": self._clear_conversation, "/new": self._clear_conversation,
                 "/session": self._report_session, "/reload": self._reload_session,
@@ -7802,11 +8274,47 @@ if _TEXTUAL_AVAILABLE:
                 "/approve": lambda: self._answer_approval("yes"), "/reject": lambda: self._answer_approval("no"),
                 "/suggest": lambda: self._answer_approval("suggest", arg),
             }
+            skill = find_skills(os.getcwd()).get(command[1:]) if command not in actions else None
             if command in actions:
                 actions[command]()
+            elif skill:  # /<skill> [args]: a request to use it
+                self._submit(f"Use the {command[1:]} skill: read {skill[1]} first and follow it."
+                             + (f" {arg}" if arg else ""))
             else:
                 self.agent_log.write_line(f"Unknown command {command}. Available: "
-                                          + " ".join(c.strip() for c in _SLASH_COMMANDS), _C_FAIL)
+                                          + " ".join(c.strip() for c in _SLASH_COMMANDS) + " /<skill>", _C_FAIL)
+
+        def _set_plan(self, arg: str) -> None:
+            """/plan [on|off|TASK]: plan mode for this tab's agent; with a task, it starts planning it."""
+            tab = self.tab
+            task = arg if arg not in ("on", "off") else ""
+            tab.agent.plan_mode = True if task else (arg == "on") if arg else not tab.agent.plan_mode
+            tab.agent_log.write_line(
+                "Plan mode is ON: the agent only reads and searches, then asks you to approve its plan (even with "
+                "auto-approve); /plan turns it off." if tab.agent.plan_mode else
+                "Plan mode is OFF: the agent may change files and run commands.", "#ffd75f")
+            if task:
+                self._submit(task)
+
+        def _set_subagents(self, arg: str) -> None:
+            """/subagents [on|off]: whether this tab's agent may hand side tasks to subagents."""
+            tab = self.tab
+            if arg not in ("", "on", "off"):
+                tab.agent_log.write_line("Usage: /subagents [on|off]", _C_FAIL)
+                return
+            tab.agent.subagents = (arg == "on") if arg else not tab.agent.subagents
+            tab.agent_log.write_line(
+                "Subagents are ON: the agent may hand side tasks to helpers with a fresh context, run in parallel."
+                if tab.agent.subagents else "Subagents are OFF: the agent does all the work itself.", _C_OK)
+
+        def _report_skills(self) -> None:
+            skills, log = find_skills(os.getcwd()), self.agent_log
+            if not skills:
+                log.write_line("No skills: a skill is a folder with a SKILL.md (front matter: name, description) in "
+                               + ", ".join(f"{base}/{d}" for base in (".", "~") for d in _SKILL_DIRS) + ".", _C_DIM)
+            for name, (desc, path) in skills.items():
+                log.write_line(f"/{name} · {desc[:200]}", _C_ANSWER)
+                log.write_line(f"    {path}", _C_DIM)
 
         def _set_ask(self, arg: str) -> None:
             """/ask [on|off]: whether this tab's agent may ask the user questions."""
@@ -8585,7 +9093,8 @@ def agent_from_args(args, sink: EventSink, **settings) -> TempleAgent:
         verify_command=args.verify,
         auto_approve_reads=not args.confirm_reads, ask_user=getattr(args, "ask", False),
         time_limit=getattr(args, "time_limit", 0) or 0, result_format=getattr(args, "result_format", None) or "",
-        no_approver=getattr(args, "no_approver", False), **settings)
+        no_approver=getattr(args, "no_approver", False), plan_mode=getattr(args, "plan", False),
+        subagents=getattr(args, "subagents", "on") != "off", **settings)
     agent.max_tokens = getattr(args, "max_tokens", None) or agent.max_tokens
     agent.sampling.update({k: getattr(args, k) for k in _SAMPLING if hasattr(args, k)})
     return agent
@@ -8689,6 +9198,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ask", action="store_true",
                         help="Let the agent ask you questions (the ask_user tool): a question stops the run until "
                              "you answer, so leave it off for unattended runs (the TUI toggles it with /ask)")
+    parser.add_argument("--plan", action="store_true",
+                        help="Plan mode: the agent only reads and searches until you approve its plan (asked even "
+                             "with --auto-approve), then implements it; unapproved, the plan is the result (the TUI "
+                             "toggles it with /plan)")
+    parser.add_argument("--subagents", choices=("on", "off"), default="on",
+                        help="Let the agent hand side tasks to subagents with a fresh context of their own, run in "
+                             "parallel (default: on; the TUI toggles it with /subagents)")
     parser.add_argument("--no-thinking", action="store_true", help="Hide thinking tokens from output")
     parser.add_argument("--timeout", type=int, default=120, help="Command timeout in seconds (default: 120)")
     parser.add_argument("--max-prompt-len", type=int, default=DEFAULT_MAX_PROMPT_LEN,
@@ -8885,6 +9401,8 @@ def main():
     sandbox_custom = _custom_limits(args.sandbox_read, args.sandbox_write, args.sandbox_ports)
     if args.swarm < 0 or (args.swarm and args.loop):
         parser.error("--swarm takes a number of agents, and cannot be used with --loop")
+    if args.plan and (args.swarm or args.loop):
+        parser.error("--plan cannot be used with --swarm or --loop")
     if sandbox_custom and args.disable_sandbox:
         parser.error("--sandbox-read, --sandbox-write, --sandbox-allow-ports and --sandbox-disable-network "
                      "cannot be used with --disable-sandbox")

@@ -41,6 +41,10 @@ A similar session in the Norton Commander skin (`--norton`):
   - [Prompt history](#prompt-history)
 - [The approval gate](#the-approval-gate)
 - [Questions from the agent](#questions-from-the-agent)
+- [Plan mode](#plan-mode)
+- [Images](#images)
+- [Subagents](#subagents)
+- [Skills](#skills)
 - [Ralph loop mode](#ralph-loop-mode)
   - [Project instructions (`AGENTS.md`)](#project-instructions-agentsmd)
   - [The verification gate](#the-verification-gate)
@@ -75,6 +79,16 @@ A similar session in the Norton Commander skin (`--norton`):
   `--verify "pytest -q"` gates every completion on your tests.
 - **Headless use** — exit codes, a prompt on stdin, configuration through
   environment variables and JSON-lines events (`--json`).
+- **Plan mode** — `--plan` or `/plan`: the agent only reads and searches,
+  then shows you its plan; it changes nothing until you approve it.
+- **Images** — `read_file` shows vision models images (screenshots,
+  pictures), and image paths in a prompt are attached to it.
+- **Subagents** — the agent hands side tasks (a search through a large
+  codebase, a web research) to helpers with a fresh context, several in
+  parallel, and gets back only their reports (`--subagents off` turns them off).
+- **Skills** — folders with a `SKILL.md` in `.agents/skills` or
+  `.claude/skills` (the format Claude Code, Codex and OpenCode share) are
+  listed to the agent, which follows one when a task matches.
 - **Web search** — DuckDuckGo through the dependency-free `ddgr` package (installed via requirements.txt; GPLv3, run as a separate command).
 - **Approval gate** — review each command before it runs, or auto-approve.
   Read-only commands (`ls`, `cat`, `grep`, `git status`, ...) and `read_file`
@@ -203,6 +217,8 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--auto-approve` | Auto-approve command execution (for testing). |
 | `--confirm-reads` | Ask before read-only commands and `read_file` too (by default they run without asking). |
 | `--ask` | Let the agent [ask you questions](#questions-from-the-agent) with its `ask_user` tool. A question stops the run until you answer, so it is off by default and best left off for unattended runs (the TUI toggles it with `/ask`). |
+| `--plan` | Start in [plan mode](#plan-mode): the agent only reads and searches until you approve its plan (asked even with `--auto-approve`). Not with `--loop` or `--swarm`. |
+| `--subagents on\|off` | Whether the agent may hand side tasks to [subagents](#subagents) (default: `on`; the TUI toggles it with `/subagents`). |
 | `--no-thinking` | Hide thinking tokens from output. |
 | `--timeout` | Command timeout in seconds (default: `120`). |
 | `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). |
@@ -300,7 +316,10 @@ the approval gate, which shows edits as a diff. `todo` keeps the agent's task
 list (shown back to it after the context is compacted, and saved in the
 session), and `task_complete(summary)` ends the task. With `--ask` (or `/ask`
 in the TUI) a seventh, `ask_user(question)`, lets it
-[ask you questions](#questions-from-the-agent).
+[ask you questions](#questions-from-the-agent). `spawn_subagent(task)` starts
+a [subagent](#subagents) (unless `--subagents off`), and in
+[plan mode](#plan-mode) `present_plan(plan)` asks you to approve its plan.
+`read_file` also shows the model [images](#images).
 
 Independent calls (reading several files, searching several places) may share
 one turn: they run in order and their results go back together, which saves
@@ -439,6 +458,10 @@ controls, so they are **not** added to prompt history:
 | `/quit` | `/exit` | Exit the application; while an agent runs, after a confirmation (the agent is stopped). |
 | `/approve`, `/reject`, `/suggest <text>` | — | Answer a pending approval (normally done in the approval dialog). |
 | `/ask [on\|off]` | — | Toggle (or set) whether the current tab's agent may [ask you questions](#questions-from-the-agent). |
+| `/plan [on\|off\|TASK]` | — | Toggle (or set) [plan mode](#plan-mode) for the current tab; with a task, turn it on and start planning that task. The status line shows **PLAN MODE** while it is on. |
+| `/subagents [on\|off]` | — | Toggle (or set) whether the current tab's agent may start [subagents](#subagents). |
+| `/skills` | — | List the [skills](#skills) the agent is offered. |
+| `/<skill> [text]` | — | Ask the agent to use that skill, e.g. `/pdf fill form.pdf from data.json`. |
 | `/settings` | `/config` | A dialog for the endpoint, API key (masked), model, context length, step limit, reply cap, reasoning effort and sampling settings (temperature, top-p, top-k, min-p, penalties, seed). They apply to every tab and to new ones until you quit (a running agent takes them at its next step); the log then prints the matching command-line flags (the key is never printed: keep it in `$AIC_API_KEY`). An empty sampling field leaves that setting to the server. |
 
 ### Keyboard shortcuts
@@ -599,6 +622,107 @@ answer*), and the next prompt you send is the answer; an empty answer, or
 asked on the terminal (`--json`: a `QUESTION` event, the answer read from
 stdin); end of input counts as no answer. Stopping the agent while it waits
 ends the run as usual.
+
+---
+
+## Plan mode
+
+With `--plan`, or `/plan` in the TUI (per tab; `/plan TASK` turns it on and
+starts the task), the agent investigates before it changes anything:
+`read_file`, the read-only commands, web searches, pages fetched to stdout
+(`w3m -dump URL`, `curl -sL URL`, `wget -qO- URL`, optionally piped into
+read-only commands such as `head` or `grep`) and read-only subagents work;
+`edit_file`, `write_file`, background jobs and every other command are
+refused, even with auto-approve on. When it knows enough it calls
+`present_plan` with its plan (the goal, what will change and how, the steps, how
+it will verify them), and you are asked to approve it, **even with
+auto-approve on**, since reviewing the plan is the point:
+
+- **Implement it** (`Y`) — plan mode ends and the agent carries the plan out
+  in the same run.
+- **And auto-approve** (`A`) — the same, with auto-approve switched on.
+- **What to change** — type it in the dialog: the agent revises the plan and
+  presents it again.
+- **No** (`N`) — the run ends with the plan as its result (the TUI says
+  *plan not approved*) and plan mode stays on: your next prompt refines the
+  plan, or `/plan off` lets the agent implement it.
+
+A question that needs no change is answered with `task_complete` as usual.
+With `--nogui` the plan is printed and asked on the terminal
+(`Approve the plan? [y]es / [n]o / or type what to change`). When nobody can
+approve (`--json` with the task on stdin and no terminal), the plan is the
+run's result: the `RESULT` event has `source` `plan`, `SHUTDOWN` has `status`
+`plan`, and the exit status is `0`. Plan mode is saved with the session; a
+`--loop` iteration runs without it.
+
+---
+
+## Images
+
+For models that take images (vision models: GPT-4o, Claude, Gemini, Qwen-VL,
+Qwen 3.5+, Gemma 3, llama.cpp with an `mmproj`, ...):
+
+- `read_file` on a PNG, JPEG, GIF or WebP file (recognized by its bytes, up to
+  8 MB) shows the image to the model: a screenshot it took, a picture in the
+  project, a rendered page.
+- Image paths in a prompt are attached to it: typed, or a file dropped on the
+  terminal (which pastes its path: plain, quoted, with `\ ` escapes or as a
+  `file://` URL). The log notes `[IMAGE] Attached ...`.
+
+The images go to the model in a user message right after the turn's tool
+results (the only place every OpenAI-compatible API accepts them) and are
+saved in the session. Compression drops old images first. If the endpoint
+refuses images (a text-only model), they are removed from the history, the
+run goes on without them, and `read_file` then tells the model the image
+cannot be shown.
+
+---
+
+## Subagents
+
+The agent can hand a self-contained side task to a **subagent** with
+`spawn_subagent(task, name, read_only)`: a fresh agent with the same tools,
+endpoint and settings but an empty context, whose final report is the tool's
+result. It keeps the agent's own context small: searching or reading much of
+a large codebase, researching a question on the web, a separate piece of
+work. Several subagents started in one turn run **in parallel**.
+
+- Their commands show in the agent pane as `[name] ...` lines (`--nogui`:
+  on the terminal), and the files they change join the Status pane's Changes.
+- Their approvals go through the same gate, one at a time, the dialog naming
+  the subagent; auto-approve covers them too.
+- `read_only: true` (forced in plan mode) limits one to reading and
+  searching. Subagents cannot start subagents or ask you questions.
+- Stopping (`F9`) or pausing the agent stops or pauses its subagents; their
+  background jobs end with them. Their tokens count in the tab's total.
+
+`--subagents off`, or `/subagents off` in the TUI, turns them off.
+
+---
+
+## Skills
+
+A skill is a folder of instructions (and any scripts or files they use) for a
+particular kind of task, in the [Agent Skills](https://agentskills.io) format
+shared by Claude Code, Codex, OpenCode and others: a `SKILL.md` whose front
+matter names it and says when to use it.
+
+```markdown
+---
+name: changelog
+description: Write the changelog entry for a release. Use when asked to prepare a release.
+---
+1. Read the commits since the last tag (git log vX.Y.Z..HEAD).
+2. ...
+```
+
+Temple Agent looks in `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`
+of the directory it starts in, then of your home directory (a project's skill
+hides a user's of the same name), and lists each skill's name, description
+and path in the system prompt. When a task matches a description the agent
+reads that `SKILL.md` with `read_file` and follows it; the files it names are
+read only when needed, so many skills cost little context. In the TUI,
+`/skills` lists them and `/<name> [text]` asks the agent to use one.
 
 ---
 
