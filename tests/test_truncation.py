@@ -3701,6 +3701,7 @@ class TestRunner:
 
         team = Team()
         main.client = team
+        main.max_prompt_len, main._token_ratio = 50000, 1.25  # (what the parent learned of the endpoint)
         try:
             status = main.run_swarm("fix add() in utils.py", 3, 600)
             swarm = main.swarm
@@ -3713,6 +3714,10 @@ class TestRunner:
                        status == "complete" and main.conversation_history[-1] == {
                            "role": "assistant", "content": "The fix is in the workspace."}
                        and main.conversation_history[-2]["content"] == "fix add() in utils.py", f"status={status}")
+            self.check("swarm: every agent sizes its context as the parent does (window, token measurements)",
+                       all(m["agent"].max_prompt_len == 50000 and m["agent"]._token_ratio == 1.25
+                           and m["agent"].client is team for m in swarm.members.values()),
+                       [(n, m["agent"].max_prompt_len, m["agent"]._token_ratio) for n, m in swarm.members.items()])
             self.check("swarm: the workspace is a private directory under work/swarm/",
                        swarm.dir.startswith(os.path.join(project, "work", "swarm", "")) and os.path.isfile(swarm.channel))
             self.check("swarm: the chat has everyone's messages, by name",
@@ -4582,6 +4587,85 @@ class TestRunner:
             server.shutdown()
 
 
+    def test_context_window(self):
+        """The context window the endpoint serves the model with lowers max_prompt_len (never raises it);
+        subagents and swarm agents start from the lowered value and the parent's token measurements."""
+        import http.server
+        from types import SimpleNamespace as NS
+
+        class Models:
+            """A client whose GET /models lists *entries* (or raises *error*)."""
+            def __init__(self, entries=(), error=None):
+                self.entries, self.error, self.asked, self.models = entries, error, 0, self
+
+            def with_options(self, **_):
+                return self
+
+            def list(self):
+                self.asked += 1
+                if self.error:
+                    raise self.error
+                return [NS(to_dict=lambda e=e: dict(e)) for e in self.entries]
+
+        win, saved = aic._served_context_window, dict(aic._CONTEXT_WINDOWS)
+        aic._CONTEXT_WINDOWS.clear()
+        try:
+            vllm = Models([{"id": "reason", "max_model_len": 76800}])
+            router = Models([{"id": "a", "context_length": 8000}, {"id": "b", "context_length": 32768}])
+            self.check("context: vLLM's max_model_len, OpenRouter's context_length of the model asked",
+                       win(vllm, "http://v/v1", "k", "reason") == 76800 and win(router, "http://r/v1", "k", "b") == 32768
+                       and win(Models([{"id": "x", "max_model_len": True}]), "http://n/v1", "k", "x") is None)
+            down = Models(error=ConnectionError("down"))
+            missing = Models(error=type("NotFound", (Exception,), {"status_code": 404})("no model list"))
+            for client, base in ((vllm, "http://v/v1"), (down, "http://d/v1"), (down, "http://d/v1"),
+                                 (missing, "http://m/v1"), (missing, "http://m/v1")):
+                win(client, base, "k", "reason")
+            self.check("context: asked once per endpoint and model; an unreachable one again, one without a list not",
+                       vllm.asked == 1 and down.asked == 2 and missing.asked == 1, (vllm.asked, down.asked, missing.asked))
+
+            class Props(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    body = json.dumps({"default_generation_settings": {"n_ctx": 8192}}).encode()
+                    self.send_response(200 if self.path == "/props" else 404)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_):
+                    pass
+
+            server = http.server.HTTPServer(("127.0.0.1", 0), Props)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                llama = Models([{"id": "qwen.gguf", "owned_by": "llamacpp", "meta": {"n_ctx_train": 131072}}])
+                self.check("context: llama.cpp's n_ctx from /props, not the training context",
+                           win(llama, f"http://127.0.0.1:{server.server_port}/v1", "k", "any-name") == 8192)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            c, fake = self.make_fake_commander([self._done(), self._done()], max_prompt_len=100000)
+            fake.with_options = lambda **_: Models([{"id": c.model, "max_model_len": 4096}])
+            c.run("one")
+            logged = [e[1]["text"] for e in c.sink.events if e[0] == "LOG" and "[CONTEXT]" in e[1].get("text", "")]
+            c.run("two")
+            self.check("context: a smaller served window lowers max_prompt_len once, with a note",
+                       c.max_prompt_len == 4096 and len(logged) == 1 and "100000 to 4096" in logged[0],
+                       (c.max_prompt_len, logged))
+            small, fake2 = self.make_fake_commander([self._done()], max_prompt_len=2000)
+            fake2.with_options = fake.with_options
+            small.run("one")
+            self.check("context: a larger served window never raises it", small.max_prompt_len == 2000)
+            c._token_ratio, c._effort_rejected = 1.3, True
+            child = self.make_commander()
+            c._equip(child)
+            self.check("context: a subagent or swarm agent gets the parent's client and token measurements",
+                       child.client is c.client and child._token_ratio == 1.3 and child._effort_rejected)
+        finally:
+            aic._CONTEXT_WINDOWS.clear()
+            aic._CONTEXT_WINDOWS.update(saved)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Test the truncation feature and core functionality of temple.py"
@@ -4713,6 +4797,7 @@ def main():
     runner.test_images()
     runner.test_subagents()
     runner.test_skills()
+    runner.test_context_window()
     runner.test_tui_plan_subagents_skills()
 
     if not args.skip_live:

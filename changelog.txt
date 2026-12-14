@@ -1,6 +1,20 @@
 Temple Agent changelog
 ======================
 
+3.3.1
+-----
+
+- The context window the server serves the model with (vLLM and SGLang:
+  max_model_len; OpenRouter and others: context_length; llama.cpp: n_ctx from
+  /props) lowers --max-prompt-len when it is smaller, at the start of a
+  request, with a [CONTEXT] note: compression starts before the server
+  refuses a prompt. Asked once per server and model.
+- Swarm agents, like subagents, start from the parent's context window and
+  what it learned of the endpoint (its tokenizer ratio, refused parameters),
+  so they compress their context the same way.
+- The system prompts tell the agent never to keep important files
+  (deliverables, results, logs) in /tmp, which can be erased on reboot.
+
 3.3.0
 -----
 

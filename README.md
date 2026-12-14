@@ -221,7 +221,7 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--subagents on\|off` | Whether the agent may hand side tasks to [subagents](#subagents) (default: `on`; the TUI toggles it with `/subagents`). |
 | `--no-thinking` | Hide thinking tokens from output. |
 | `--timeout` | Command timeout in seconds (default: `120`). |
-| `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). |
+| `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). Lowered to the model's context window when the server reports a smaller one. |
 | `--max-tokens` | Maximum tokens per model reply, thinking included (default: `20000`, and at most half of `--max-prompt-len`); also reserved out of `--max-prompt-len`. Raise it if big edits get cut off. |
 | `--max-output-bytes` | Maximum output bytes returned from commands (default: `10240`). |
 | `--max-steps` | Maximum number of agent loop steps before stopping (default: `1000`). Near the end the model is told to finish; at the limit it answers in one last call without tools, and that reply is the run's result. |
@@ -839,10 +839,18 @@ is under budget.
 
 ### How the budget works
 
-The prompt budget is `--max-prompt-len` (default 80,000 tokens). For models
-that accept a `max_tokens` request parameter (all non-`gpt` models), the budget
-is reduced by the output reservation (`max_tokens`, 16,000) so the prompt leaves
-room for the completion inside the context window:
+The prompt budget is `--max-prompt-len` (default 100,000 tokens). When a
+request starts, the agent asks the server once for the context window it serves
+the model with (`max_model_len` in vLLM's and SGLang's `/v1/models`,
+`context_length` in OpenRouter's and others', llama.cpp's `n_ctx` from
+`/props`). If that window is smaller, `--max-prompt-len` is lowered to it, with
+a `[CONTEXT]` note, so compression starts before the server refuses a prompt.
+Subagents and swarm agents start from the lowered value and from what the
+parent measured of the server's tokenizer, so they compress the same way.
+
+For models that accept a `max_tokens` request parameter (all non-`gpt` models),
+the budget is reduced by the output reservation (`--max-tokens`, 20,000) so the
+prompt leaves room for the completion inside the context window:
 
 ```
 prompt_budget = max_prompt_len - max_tokens   (models sent a reply cap)

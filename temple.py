@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.0"
+__version__ = "3.3.1"
 
 import argparse
 import asyncio
@@ -71,6 +71,12 @@ try:  # optional: the TUI (--nogui runs without it)
     _TEXTUAL_AVAILABLE = True
 except ImportError:
     _TEXTUAL_AVAILABLE = False
+
+try:  # a click on a toast as it closes crashed textual's text selection (its parent was already gone)
+    from textual.widgets._toast import Toast
+    Toast.ALLOW_SELECT = False
+except ImportError:
+    pass
 
 try:  # optional: the embedded interactive shell tab
     import pyte
@@ -590,6 +596,43 @@ def _is_context_overflow(exc: Exception) -> bool:
     return any(k in text for k in ("context length", "context_length", "maximum context",
                                    "context window", "too many tokens", "prompt is too long",
                                    "exceed context", "exceeds the context", "context size", "reduce the length"))
+
+
+# The context window each (api base, model) is served with, as its endpoint says (None: it does not say)
+_CONTEXT_WINDOWS: dict[tuple[str, str], int | None] = {}
+_CONTEXT_KEYS = ("max_model_len", "context_length", "max_context_length", "context_window")  # vLLM/SGLang, others
+
+
+def _served_context_window(client, api_base: str, api_key: str, model: str) -> int | None:
+    """The context window *model* is served with, asked once per endpoint and model: its GET /models entry
+    (vLLM, SGLang: max_model_len; OpenRouter and others: context_length), or llama.cpp's GET /props (its
+    model list gives only the training context). None when the endpoint does not say."""
+    key = (api_base, model)
+    if key not in _CONTEXT_WINDOWS:
+        try:
+            entries = [m.to_dict() for m in client.with_options(timeout=10).models.list()]
+        except Exception as exc:  # no answer: asked again at the next request; no model list: not again
+            if getattr(exc, "status_code", None) is None:
+                return None
+            entries = []
+        entry = next((e for e in entries if e.get("id") == model), entries[0] if len(entries) == 1 else {})
+        windows = [entry.get(k) for k in _CONTEXT_KEYS]
+        if isinstance(entry.get("meta"), dict) and "n_ctx_train" in entry["meta"]:  # llama.cpp
+            windows.append(_llama_cpp_n_ctx(api_base, api_key))
+        _CONTEXT_WINDOWS[key] = next((w for w in windows if type(w) is int and w > 0), None)
+    return _CONTEXT_WINDOWS[key]
+
+
+def _llama_cpp_n_ctx(api_base: str, api_key: str):
+    """llama.cpp's context per slot (GET /props at the server's root), or None."""
+    import urllib.request
+    try:
+        request = urllib.request.Request(re.sub(r"/v1/?$", "", api_base) + "/props",
+                                         headers={"Authorization": f"Bearer {api_key}", "User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return (json.load(response).get("default_generation_settings") or {}).get("n_ctx")
+    except Exception:
+        return None
 
 
 # --- Clipboard ---------------------------------------------------------------
@@ -2194,6 +2237,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
 
 **Working Directory:**
 - Create a working directory named after the task (e.g. `work/<short-task-slug>/`, under the current directory or /tmp — wherever writes are allowed) and keep ALL temporary files there: scripts, patches, downloads, test output, generated artifacts. Never scatter temporary files in the project root; only the task's real deliverables belong outside the working directory.
+- Never store important files in /tmp (deliverables, results, logs, data or notes that must outlive the task): /tmp can be erased on reboot. Keep them in the project or another persistent directory; /tmp is only for scratch files you can lose.
 
 **Runtime Constraints (execute_bash):**
 - Commands run in {_SHELL_NAME} on a PTY (a plain pipe on Windows); use non-interactive flags (`-y`, `--no-interactive`) where available. Pagers are disabled (PAGER=cat).
@@ -2232,6 +2276,7 @@ Workflow:
 
 Rules:
 - Create a working directory named after the task (e.g. `work/<short-task-slug>/`) and keep temporary files there, not in the project root.
+- Never store important files (deliverables, results, logs) in /tmp: it can be erased on reboot. Only scratch files you can lose go there.
 - Commands run in {_SHELL_NAME}; the working directory carries over between calls (a `cd` persists).
 - Output is capped at {self.max_output_bytes} bytes; longer output keeps its start and end, names a file holding the full output, and ends with the sentinel `{self.OUTPUT_TRUNCATION_SENTINEL}`. If you see it, you are missing data — do not assume success or failure; grep the saved file.
 - Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}{self._approval_note()}{self._limit_note()}
@@ -3803,10 +3848,7 @@ Rules:
             sandbox_write=self.sandbox_write, sandbox_ports=self.sandbox_ports,
             auto_approve_reads=self.auto_approve_reads, no_approver=self.no_approver, result_format="text",
             time_limit=max(60.0, self._deadline - time.monotonic()) if self._deadline else 0, read_only=read_only)
-        sub.client, sub.max_tokens, sub.sampling = self.client, self.max_tokens, dict(self.sampling)
-        for attr in ("_send_reasoning", "_effort_rejected", "_token_param", "_token_ratio", "_images_rejected"):
-            setattr(sub, attr, getattr(self, attr))  # what the endpoint refused or measured
-        sub._sampling_rejected = set(self._sampling_rejected)
+        self._equip(sub)
         sub.task_summary_enabled, sub.start_cwd, sub.cwd = False, self.cwd, self.cwd
         sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE
         sub.resume_event = self.resume_event  # (/pause holds it too)
@@ -3952,9 +3994,31 @@ Rules:
                 f"failed (exit {code}), so the task is NOT complete. Fix the problems, then signal completion "
                 f"again.\nOutput:\n{output}")
 
+    def _fit_context_window(self) -> None:
+        """Lower max_prompt_len to the context window the endpoint serves the model with, when that is
+        smaller: compression then starts before the server refuses a prompt (subagents and swarm agents
+        start from the lowered value)."""
+        window = _served_context_window(self.client, self.base_url, self.api_key, self.model)
+        if window and window < self.max_prompt_len:
+            self._log(f"[CONTEXT] {self.model} is served with a {window}-token context window: the max prompt "
+                      f"length goes from {self.max_prompt_len} to {window}.", style="yellow")
+            self.max_prompt_len = window
+
+    # What an agent learns of its endpoint (refusals, measurements), passed on to the agents it starts
+    _ENDPOINT_LEARNED = ("_send_reasoning", "_effort_rejected", "_token_param", "_token_ratio", "_images_rejected")
+
+    def _equip(self, child: TempleAgent) -> None:
+        """A subagent or swarm agent: this agent's client, reply cap and sampling, and what it learned of the
+        endpoint (so it sizes and compresses its context as this one does)."""
+        child.client, child.max_tokens, child.sampling = self.client, self.max_tokens, dict(self.sampling)
+        for attr in self._ENDPOINT_LEARNED:
+            setattr(child, attr, getattr(self, attr))
+        child._sampling_rejected = set(self._sampling_rejected)
+
     def _begin(self, user_request: str) -> int:
         """A request's start: the banner, the request in the history (a fresh one unless it persists),
         saved. Returns the title summarizer's generation."""
+        self._fit_context_window()
         if not self._started_banner_shown:
             self._started_banner_shown = True
             self.sink.emit("SYSTEM", {"text": "[TEMPLE-AGENT STARTED]", "api_base": self.base_url,
@@ -4384,7 +4448,7 @@ class Swarm:
             sandbox_enabled=p.sandbox_enabled, sandbox_write_dir=self.dir, sandbox_read=p.sandbox_read,
             sandbox_write=[self.dir, self.tmp], sandbox_ports=p.sandbox_ports,
             auto_approve_reads=p.auto_approve_reads, no_approver=p.no_approver, time_limit=max(60.0, left))
-        agent.client, agent.max_tokens, agent.sampling = p.client, p.max_tokens, dict(p.sampling)
+        p._equip(agent)  # (its context window and token measurements too: it compresses as the parent does)
         agent.task_summary_enabled, agent.start_cwd = False, self.dir  # (commands start there)
         agent.command_env = {"TMPDIR": self.tmp, "TMUX_TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
         agent.resume_event = p.resume_event  # (/pause holds the whole team)
