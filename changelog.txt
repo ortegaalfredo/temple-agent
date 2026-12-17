@@ -1,6 +1,26 @@
 Temple Agent changelog
 ======================
 
+3.3.2
+-----
+
+- TUI: a Subagents tab in the right panel, listed and opened when the agent
+  starts subagents (not over the Shell): a tree of them by the turn that
+  started them (a click folds a turn; finished turns fold when a new one
+  starts), each with its state, step, time and current command, and the
+  running count, also on the tab (Subagents ⠋2) and in the status line
+  (subagents 45s: 2 of 3 running). Under it, the selected subagent's work
+  (a click or ↑ ↓ selects another): its task, replies, commands with their
+  output (folded) and exit codes, and its report. /clear empties it.
+- TUI: the agent pane no longer interleaves the subagents' commands; it notes
+  each start (the task on one row, a click shows the rest, no longer styled
+  like your own prompt) and end (with its time). The approval dialog says
+  "Subagent NAME wants to…", and after an approval the status line goes back
+  to the subagents (it said "swarm").
+- --json: a subagent's events carry its number (subagent); START (the task,
+  read_only, batch) and END (status, steps, duration, the report) frame them,
+  replacing the two LOG lines.
+
 3.3.1
 -----
 

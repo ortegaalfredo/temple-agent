@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.1"
+__version__ = "3.3.2"
 
 import argparse
 import asyncio
@@ -1114,9 +1114,21 @@ class _InputRouter:
             self.on_steer((rest if steer else line).strip())
 
 
+def _fmt_secs(s: float) -> str:
+    if s < 60:
+        return f"{s:.1f}s"
+    m, sec = divmod(int(s), 60)
+    return f"{m}m{sec:02d}s" if m < 60 else f"{m // 60}h{m % 60:02d}m{sec:02d}s"
+
+
 def _swarm_line(p: dict) -> tuple[str, str] | None:
     """A SWARM event worth a line in the console or the TUI's agent log: (text, style), or None."""
     name, event, text = p.get("agent", "?"), p.get("event"), " ".join(str(p.get("text") or "").split())
+    if p.get("subagent") and event == "START":
+        return f"[subagent {name}]{' (read-only)' if p.get('read_only') else ''} {text[:300]}", "yellow"
+    if p.get("subagent") and event == "END":
+        return (f"[subagent {name}] {p.get('status')} after {p.get('steps')} step(s) in "
+                f"{_fmt_secs(p.get('duration') or 0)}", "green" if p.get("status") == "complete" else "yellow")
     return {"MESSAGE": (f"[{name}] {text}", "cyan"), "START": (f"[{name}] joined: {text[:200]}", "bold bright_yellow"),
             "CMD_EXEC": (f"[{name}] " + TempleAgent.command_label(p.get("function_name"), " ".join(
                 str(p.get("command", "")).split())[:300]), "dim"),
@@ -1416,6 +1428,7 @@ class TempleAgent:
         self.read_only = read_only
         self.subagents = subagents  # offer spawn_subagent (--subagents, /subagents)
         self._subagents: set[TempleAgent] = set()  # the ones running, stopped with this agent
+        self._subagent_seq = 0  # subagents started so far: each one's number tags its events
         self._images_rejected = False  # the endpoint refused images: they are no longer sent
         self._pending_images: list[tuple[str, dict]] = []  # read_file images, sent after the turn's results
         self._deadline: float | None = None  # this request's --time-limit, as time.monotonic()
@@ -3811,6 +3824,7 @@ Rules:
         """spawn_subagent calls, all at once in threads: tool_call_id -> the result (its report)."""
         results: dict[str, str] = {}
         threads, names, approvals = [], set(), threading.Lock()  # (their approvals come one at a time)
+        batch = self._subagent_seq + 1  # this turn's subagents: the number of the first one
         for call in calls:
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
             task = str(args.get("task") or "").strip()
@@ -3821,10 +3835,12 @@ Rules:
             name = next(n for n in (base, *(f"{base}-{i}" for i in range(2, 99))) if n not in names)
             names.add(name)
             read_only = self.no_writes or args.get("read_only") in (True, "true")
+            self._subagent_seq += 1
+            ids = (self._subagent_seq, batch)
 
-            def run(tcid=call["tool_call_id"], name=name, task=task, read_only=read_only):
+            def run(tcid=call["tool_call_id"], name=name, task=task, read_only=read_only, ids=ids):
                 try:
-                    results[tcid] = self._subagent(name, task, read_only, approvals)
+                    results[tcid] = self._subagent(name, task, read_only, approvals, ids)
                 except Exception as exc:  # (it must answer its call whatever happens)
                     results[tcid] = f"Subagent {name} failed: {exc!r}"
             threads.append(threading.Thread(target=run, daemon=True, name=f"subagent-{name}"))
@@ -3835,9 +3851,12 @@ Rules:
             thread.join()
         return results
 
-    def _subagent(self, name: str, task: str, read_only: bool, approvals: threading.Lock) -> str:
-        """One subagent: a fresh agent like this one runs *task*; its task_complete summary is the result."""
-        sink = SubagentSink(self, name, approvals)
+    def _subagent(self, name: str, task: str, read_only: bool, approvals: threading.Lock,
+                  ids: tuple[int, int] = (0, 0)) -> str:
+        """One subagent: a fresh agent like this one runs *task*; its task_complete summary is the result.
+        Its events are SWARM events tagged with *ids*' first, its number (START and END frame them); the
+        second, the number of the first subagent of its turn, groups those started together."""
+        sink = SubagentSink(self, name, approvals, ids[0])
         sub = sink.agent = TempleAgent(
             api_base=self.base_url, model=self.model, api_key=self.api_key, show_thinking=self.show_thinking,
             command_timeout=self.command_timeout, max_prompt_len=self.max_prompt_len,
@@ -3853,8 +3872,8 @@ Rules:
         sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE
         sub.resume_event = self.resume_event  # (/pause holds it too)
         self._subagents.add(sub)
-        self._log(f"[subagent {name}]{' (read-only)' if read_only else ''} {' '.join(task.split())[:300]}",
-                  style="bold bright_yellow")
+        started = time.monotonic()
+        sink.emit("START", {"text": task, "read_only": read_only, "batch": ids[1]})
         try:
             status = "stopped" if self.stop_event.is_set() else sub.run(task)
         finally:
@@ -3863,8 +3882,8 @@ Rules:
         self._emit_token_usage(sink.usage["input_tokens"], sink.usage["output_tokens"], cached=sink.usage["cached_tokens"])
         report = sub.final_summary or next((_content_text(m.get("content")).strip() for m in reversed(
             sub.conversation_history) if m.get("role") == "assistant" and _content_text(m.get("content")).strip()), "")
-        self._log(f"[subagent {name}] {status} after {sub.step_count} step(s)",
-                  style="green" if status == "complete" else "yellow")
+        sink.emit("END", {"status": status, "steps": sub.step_count, "duration": time.monotonic() - started,
+                          "text": report})
         cap = 3 * self.max_output_bytes
         report = report if len(report) <= cap else report[:cap] + "\n[... the rest of the report was cut]"
         return f"Subagent {name} ({status}, {sub.step_count} steps) reports:\n{report or '(no report)'}"
@@ -4321,11 +4340,11 @@ class SwarmSink(EventSink):
 
 class SubagentSink(EventSink):
     """A subagent's sink (spawn_subagent): its events reach its caller's sink as SWARM events under its name
-    (whole replies, not token streams: subagents run in parallel), the files it changes join the caller's,
-    its token usage is added up, and its approvals go to the caller's sink one at a time."""
+    and number (whole replies, not token streams: subagents run in parallel), the files it changes join the
+    caller's, its token usage is added up, and its approvals go to the caller's sink one at a time."""
 
-    def __init__(self, parent: TempleAgent, name: str, approvals: threading.Lock):
-        self.parent, self.name, self.approvals = parent, name, approvals
+    def __init__(self, parent: TempleAgent, name: str, approvals: threading.Lock, number: int = 0):
+        self.parent, self.name, self.approvals, self.number = parent, name, approvals, number
         self.agent: TempleAgent | None = None
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
 
@@ -4336,8 +4355,8 @@ class SubagentSink(EventSink):
         elif kind == "CHANGES" and self.agent and payload.get("path") in self.agent.changes:
             change = self.agent.changes[payload["path"]]
             self.parent._note_change(payload["path"], change["before"], change["via"])
-        elif kind in SwarmSink._SHOWN:
-            self.parent.sink.emit("SWARM", {**payload, "agent": self.name, "event": kind})
+        elif kind in SwarmSink._SHOWN or kind in ("START", "END"):
+            self.parent.sink.emit("SWARM", {**payload, "agent": self.name, "event": kind, "subagent": self.number})
 
     def confirm(self, command: str, agent: str = "") -> str:
         if self.parent.auto_approve:  # (read live: F2 turns it on and off)
@@ -4701,12 +4720,6 @@ if _TEXTUAL_AVAILABLE:
         """A color easing back and forth between *a* and *b* (an attention pulse)."""
         t = abs(time.monotonic() / period % 2 - 1)
         return blend_rgb(Color.parse(a).triplet, Color.parse(b).triplet, t * t * (3 - 2 * t)).hex
-
-    def _fmt_secs(s: float) -> str:
-        if s < 60:
-            return f"{s:.1f}s"
-        m, sec = divmod(int(s), 60)
-        return f"{m}m{sec:02d}s" if m < 60 else f"{m // 60}h{m % 60:02d}m{sec:02d}s"
 
     def _clock() -> str:
         """The time of day, for the user only (it never reaches the model)."""
@@ -6193,7 +6206,8 @@ if _TEXTUAL_AVAILABLE:
                     callback()
                     return
 
-    _PANES = ("status", "shell", "tools", "help", "swarm")  # the right panel's tabs, in F3 order (swarm: once used)
+    # The right panel's tabs, in F3 order (the last two once a swarm ran, once subagents started).
+    _PANES = ("status", "shell", "tools", "help", "swarm", "subagents")
     _CMD_ROWS = 3  # rows a tool call takes at most in the agent log (a click shows the rest)
     _CMD_FOLD_LINES = 200  # output lines a tool call's fold in the agent log keeps (the Tools pane has all)
     _RESULT_RE = re.compile(r"Command executed with exit code (-?\d+)\.\nOutput:\n?(.*)\Z", re.S)
@@ -6651,18 +6665,20 @@ if _TEXTUAL_AVAILABLE:
 
     class PaneTabs(_ClickBar):
         """The Status / Shell / Tools / Help tab strip of the right panel (of the current
-        agent tab); a hidden tab with news is marked."""
+        agent tab); a hidden tab with news is marked, Subagents counts the running ones."""
 
         def build(self, width: int) -> Text:
             text = self._begin()
             tab = self.app.tab
             active = tab.pane if tab else "status"
-            for pane in tab.panes() if tab else _PANES[:-1]:
+            for pane in tab.panes() if tab else _PANES[:4]:
                 label = f" {pane.title()} "
                 if tab and pane != active and pane == "status" and tab.unseen_changes():
                     label = f" Status ({tab.unseen_changes()}) "
                 elif tab and pane != active and pane == "tools" and tab.tools_unseen:
                     label = " Tools ● "
+                elif tab and pane == "subagents" and (running := tab.subagents_running()[0]):
+                    label = f" Subagents {_SPINNER[int(time.monotonic() * 10) % len(_SPINNER)]}{running} "
                 style = (("bold #0000aa on #ffff55" if pane == active else "#0000aa on #ffffff") if self.app.TEMPLEOS
                          else "bold #000000 on #06989a" if pane == active else "#e5e5e5 on #0b2f5e")
                 self._add(text, label, style, f"show_pane('{pane}')")
@@ -7043,8 +7059,10 @@ if _TEXTUAL_AVAILABLE:
         ("Images", "read_file shows the agent images (PNG, JPEG, GIF, WebP); image paths in a prompt (typed, or a "
                    "file dropped on the terminal) are attached to it · for vision models: without one they are dropped"),
         ("Subagents", "the agent may hand side tasks (a search, a research) to subagents with a fresh context; "
-                      "several run in parallel, their commands show as [name] lines · /subagents off "
-                      "(or --subagents off) turns them off"),
+                      "several run in parallel · the Subagents tab (it opens when they start) shows them as a tree "
+                      "by the turn that started them, with their state, step and current command; a click on one "
+                      "(or ↑ ↓) shows its work below: its task, replies, commands with their output, and report "
+                      "· /subagents off (or --subagents off) turns them off"),
         ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
                    "to the agent, which reads one when a task matches · /skills lists them · /<skill> [text] asks "
                    "for one"),
@@ -7303,6 +7321,171 @@ if _TEXTUAL_AVAILABLE:
             if at_end:  # following the chat
                 self.call_after_refresh(self.scroll_end, animate=False)
 
+    class SubagentPane(Vertical, can_focus=True):
+        """The right panel's Subagents tab, once its agent tab started subagents: a tree of them by the turn
+        that started them (a click on a turn folds it; finished ones fold by themselves), each with its state,
+        step and current command, and under it the work of the selected one (a click or ↑ ↓ selects another):
+        its task, replies, commands (a click unfolds the output) and report."""
+
+        BINDINGS = [Binding("up", "move(-1)", show=False), Binding("down", "move(1)", show=False)]
+
+        def __init__(self, tab: AgentTab, **kwargs):
+            super().__init__(**kwargs)
+            self.tab = tab
+            self.reset()
+
+        def reset(self) -> None:
+            self.selected: dict | None = None  # the subagent whose work the log shows
+            self.picked = False  # by the user (until a new turn's subagents start): else the turn's first
+            self.toggled: set[int] = set()  # turns folded or unfolded by a click
+            self._newest, self._next, self._row, self._fold, self._said = 0, 0.0, 0, False, ""
+            if self.is_mounted:
+                self.query_one(".work", OutputLog).clear()
+
+        def compose(self) -> ComposeResult:
+            yield _Rows(classes="head")
+            with VerticalScroll(classes="tree") as tree:
+                tree.can_focus = False  # (a click on a row focuses the pane: ↑ ↓ then select)
+                yield _Rows(classes="rows")
+            yield OutputLog(classes="work")
+
+        on_paste, on_key = OutputLog.on_paste, OutputLog.on_key  # typing here goes to the prompt
+
+        def _shut(self, batch: int) -> bool:
+            """Whether a turn is folded: by itself once all its subagents ended (but the latest), or by a click."""
+            done = all(s["state"] != "running" for s in self.tab.subs.values() if s["batch"] == batch)
+            return (done and batch != self._newest) != (batch in self.toggled)
+
+        def _state(self, s: dict, spin: str) -> tuple[str, str, str]:
+            """A subagent's mark, its color and what it is doing (or how it ended)."""
+            took = _fmt_secs((s["ended"] or time.monotonic()) - s["started"])
+            if s["state"] == "running":
+                asking = self.tab.pending_approval is not None and self.tab.pending_agent == s["name"]
+                return ("◆" if asking else spin, "#ffd75f", f"step {s['steps']} · {took} · "
+                        + ("waiting for your approval" if asking else s["doing"]))
+            return ("✓" if s["state"] == "complete" else "✗", _RUN_ENDS.get(s["state"], ("", _C_FAIL))[1],
+                    f"{s['state']} · {s['steps']} step{'s' * (s['steps'] != 1)} · {took}")
+
+        def update(self, force: bool = False) -> None:
+            """Redraw the head and the tree (at most twice a second unless forced) while the pane is on screen."""
+            now = time.monotonic()
+            if not self.is_mounted or (not force and now < self._next):
+                return
+            self._next, subs = now + 0.5, list(self.tab.subs.values())
+            if not subs:
+                return
+            if subs[-1]["batch"] != self._newest:  # a turn's subagents started: the first one's work shows
+                self._newest, self.picked = subs[-1]["batch"], False
+            first = next(s for s in subs if s["batch"] == self._newest)
+            if not (self.picked and any(s is self.selected for s in subs)) and self.selected is not first:
+                self.select(first)
+            running, started = self.tab.subagents_running()
+            head, width = Text(" Subagents", "bold #ffff5f"), max(20, self.size.width)
+            head.append(f" · {running} of {started} running · {_fmt_secs(now - first['started'])}" if running
+                        else f" · {len(subs)} in this conversation · none running", "#87d7ff")
+            self.query_one(".head", _Rows).update(_crop(head, width))
+            turns: dict[int, list[dict]] = {}
+            for s in subs:
+                turns.setdefault(s["batch"], []).append(s)
+            rows, spin = [], _SPINNER[int(now * 10) % len(_SPINNER)]
+            for batch, group in turns.items():
+                live = sum(s["state"] == "running" for s in group)
+                failed = sum(s["state"] not in ("running", "complete") for s in group)
+                shut = self._shut(batch)
+                line = Text(f" {'▸' if shut else '▾'} ", "#87d7ff").append(
+                    f"{group[0]['clock']} · {len(group)} subagent{'s' * (len(group) != 1)}", "bold #87d7ff")
+                rows.append((line.append(f" · {live} running" if live else f" · {failed} not complete" if failed
+                                         else " · all complete", _C_DIM), lambda b=batch: self.toggle(b)))
+                for i, s in enumerate([] if shut else group):
+                    mark, color, doing = self._state(s, spin)
+                    line = Text(f"   {'└' if i == len(group) - 1 else '├'}─ ", "#4f74b3").append(f"{mark} ", color)
+                    line.append(s["name"], "bold #e5e5e5").append(f" · {doing}" + " · read-only" * bool(s["read_only"]),
+                                                                  _C_DIM)  # (what changes first: room is short)
+                    if s is self.selected:
+                        self._row = len(rows)
+                        line.stylize("on #1f5fa8", 6)
+                    rows.append((line, lambda s=s: self.pick(s)))
+            body = self.query_one(".rows", _Rows)
+            body.spans = [(row, 0, None, callback) for row, (_, callback) in enumerate(rows)]
+            body.update(_crop(Text("\n").join(line for line, _ in rows), max(1, body.size.width or width)))
+
+        def toggle(self, batch: int) -> None:
+            self.toggled ^= {batch}
+            self.update(force=True)
+
+        def pick(self, s: dict) -> None:
+            self.picked = True
+            self.select(s)
+            self.update(force=True)
+
+        def action_move(self, delta: int) -> None:
+            """↑ ↓: the previous or next subagent (its turn unfolds)."""
+            subs = list(self.tab.subs.values())
+            if not subs:
+                return
+            i = next((k for k, s in enumerate(subs) if s is self.selected), len(subs) - 1)
+            s = subs[max(0, min(len(subs) - 1, i + delta))]
+            if self._shut(s["batch"]):
+                self.toggled ^= {s["batch"]}
+            self.pick(s)
+            tree = self.query_one(".tree", VerticalScroll)
+            top, height = int(tree.scroll_y), max(1, tree.size.height)
+            if not top <= self._row < top + height:
+                tree.scroll_to(y=self._row if self._row < top else self._row - height + 1, animate=False)
+
+        def select(self, s: dict) -> None:
+            """Show *s*'s work in the log: all it did so far, then what it does."""
+            self.selected, self._fold, self._said = s, False, ""
+            log = self.query_one(".work", OutputLog)
+            log.border_title = s["name"]
+            log.clear()
+            with log.bulk():
+                for event, p in s["events"]:
+                    self._write(event, p)
+
+        def feed(self, s: dict, event: str, p: dict) -> None:
+            if s is self.selected and self.is_mounted:
+                self._write(event, p)
+
+        def _write(self, event: str, p: dict) -> None:
+            """One event of the selected subagent in the log, as the agent log shows the agent's."""
+            log, text = self.query_one(".work", OutputLog), str(p.get("text") or "").strip()
+            if self._fold and event != "CMD_COMPLETE":  # (a command that never completed: its fold ends)
+                log.end_fold()
+                self._fold = False
+            if event == "START":
+                log.write_rule("Task" + " · read-only" * bool(p.get("read_only")), _C_DIM)
+                log.write_line(text, _C_USER)
+            elif event == "CMD_EXEC":
+                log.begin_fold(TempleAgent.command_label(p.get("function_name"), p.get("command", "")), _C_CMD,
+                               folded=True, clip=_CMD_ROWS)
+                self._fold = True
+            elif event == "CMD_COMPLETE":
+                code, output = p.get("exit_code"), (p.get("output") or "").rstrip("\n")
+                lines = output.count("\n") + 1 if output else 0
+                if self._fold:
+                    if output:
+                        log.write_line("\n".join(output.split("\n")[:_CMD_FOLD_LINES]), "#d0d0d0")
+                    log.end_fold()
+                    self._fold = False
+                log.write_line(f"  {'✓' if code == 0 else '✗'} exit {code} · {_fmt_secs(p.get('duration') or 0.0)}"
+                               f" · {lines} line{'s' * (lines != 1)}", _C_OK if code == 0 else _C_FAIL)
+            elif event in ("LOG", "ERROR") and text and not p.get("markdown"):
+                log.write_line(text, "bold #ff5f5f" if event == "ERROR" else _LOG_STYLES.get(p.get("style"), "#c8d0e0"))
+            elif event == "END":
+                outcome, style = _RUN_ENDS.get(p.get("status"), ("ended", _C_DIM))
+                log.write_rule(f"{outcome} · {p.get('steps')} step(s) · {_fmt_secs(p.get('duration') or 0.0)}", style)
+            said = text.replace(TempleAgent.COMPLETION_MARKER, "").strip()
+            if said and (event == "LLM_MESSAGE" or p.get("markdown")  # a reply, its summary; the report if not yet
+                         or event == "END" and said != self._said):
+                self._said = said
+                if self.tab.markdown:
+                    writer = MarkdownWriter(log)
+                    writer.feed(self._said)
+                    writer.finish()
+                else:
+                    log.write_line(self._said, _C_ANSWER)
+
     class AgentTab:
         """One agent of the TUI: its TempleAgent (own session file, lock, queue
         and thread), its panes (agent log, console, shell) and run state. Its
@@ -7328,6 +7511,8 @@ if _TEXTUAL_AVAILABLE:
             self.help = HelpPane(id=f"help-pane-{self.uid}")
             self.swarm_pane = SwarmPane(self, id=f"swarm-pane-{self.uid}")
             self.swarm_used = False  # a swarm ran in this tab: its Swarm pane is listed
+            self.subagent_pane = SubagentPane(self, id=f"subagent-pane-{self.uid}")
+            self.subs: dict[int, dict] = {}  # the subagents its agent started, by number (the Subagents pane)
             for widget in self.widgets:
                 widget.display = False
             self.pane = "status"  # what the right panel shows for this tab: one of _PANES
@@ -7358,16 +7543,18 @@ if _TEXTUAL_AVAILABLE:
 
         @property
         def widgets(self) -> tuple:
-            return self.agent_log, self.console_log, self.shell, self.status, self.help, self.swarm_pane
+            return (self.agent_log, self.console_log, self.shell, self.status, self.help, self.swarm_pane,
+                    self.subagent_pane)
 
         @property
         def right_pane(self) -> Widget:
-            return {"status": self.status, "shell": self.shell, "help": self.help,
-                    "swarm": self.swarm_pane}.get(self.pane, self.console_log)
+            return {"status": self.status, "shell": self.shell, "help": self.help, "swarm": self.swarm_pane,
+                    "subagents": self.subagent_pane}.get(self.pane, self.console_log)
 
         def panes(self) -> tuple:
-            """The right panel's tabs for this agent tab: the Swarm tab once it ran a swarm."""
-            return _PANES if self.swarm_used else _PANES[:-1]
+            """The right panel's tabs for this agent tab: Swarm once it ran a swarm, Subagents once its agent
+            started some."""
+            return _PANES[:4] + ("swarm",) * self.swarm_used + ("subagents",) * bool(self.subs)
 
         def unseen_changes(self) -> int:
             return max(0, len(self.agent.changes) - self.changes_seen)
@@ -7379,7 +7566,8 @@ if _TEXTUAL_AVAILABLE:
             if focused is self.agent_log:
                 return "agent"
             chain = focused.ancestors_with_self
-            return "right" if any(w in chain for w in (self.console_log, self.shell, self.status)) else None
+            return "right" if any(w in chain for w in (self.console_log, self.shell, self.status,
+                                                       self.subagent_pane)) else None
 
         @property
         def auto_approve(self) -> bool:
@@ -7426,7 +7614,7 @@ if _TEXTUAL_AVAILABLE:
                 log.write_line(f"[SESSION] Could not restore the session: {exc}", _C_FAIL)
             if restored:
                 self.reopen_at = self.agent.selected_at  # the latest is the tab on screen at the last exit
-                self.pane = self.agent.pane if self.agent.pane in _PANES[:-1] else self.pane
+                self.pane = self.agent.pane if self.agent.pane in _PANES[:4] else self.pane
                 self.render_history()
             log.write_line("Commands run automatically (auto-approve is ON; F2 toggles)." if self.auto_approve
                            else "Every command asks for approval (F2 or /aa turns on auto-approve).",
@@ -7578,6 +7766,8 @@ if _TEXTUAL_AVAILABLE:
                 self.status.update()
             elif self.pane == "swarm" and self is self.app.tab:
                 self.swarm_pane.update()
+            elif self.pane == "subagents" and self is self.app.tab:
+                self.subagent_pane.update()
             if self.thread is not None and not self.thread.is_alive():
                 self._drain_events()
                 self._on_finished()
@@ -7645,8 +7835,14 @@ if _TEXTUAL_AVAILABLE:
                 self.cmd_tail = (self.cmd_tail + text)[-4096:]
                 self.tools_unseen = self.pane != "tools"
             elif kind == "SWARM":
-                if line := _swarm_line(p):
-                    self.agent_log.write_line(line[0], _LOG_STYLES.get(line[1], "#c8d0e0"))
+                if p.get("subagent"):
+                    self.subagent_event(p)
+                line, sub = _swarm_line(p), p.get("subagent")
+                if line and not (sub and p.get("event") == "CMD_EXEC"):  # (a subagent's: in its pane)
+                    self._end_streams()
+                    self._end_command()  # (a subagent's task: one row, a click shows the rest)
+                    self.agent_log.write_line(line[0], _LOG_STYLES.get(line[1], "#c8d0e0"),
+                                              clip=1 if sub and p.get("event") == "START" else 0)
             elif kind == "CHANGES":
                 if self.pane == "status" and self is self.app.tab:  # seen as it happens
                     self.changes_seen = len(self.agent.changes)
@@ -7678,6 +7874,57 @@ if _TEXTUAL_AVAILABLE:
                 if kind != "APPROVAL_REQUEST":  # (what follows a tool call is not hidden in its fold)
                     self._end_command()
                 self._dispatch_line(kind, p, text)
+
+        def subagent_event(self, p: dict) -> None:
+            """A subagent's event: its entry in the Subagents pane (which a turn's first subagent opens, unless
+            the Shell is on screen there) and, kept for that pane, its work."""
+            number, event = p["subagent"], p.get("event")
+            if event == "START":
+                last = next(reversed(self.subs), 0)
+                new_turn = not last or self.subs[last]["batch"] != p.get("batch")
+                self.subs[number] = {"name": p.get("agent", "?"), "read_only": p.get("read_only"), "steps": 0,
+                                     "batch": p.get("batch"), "state": "running", "doing": "starting",
+                                     "started": time.monotonic(), "ended": None, "clock": _clock(), "events": []}
+                if last > number:  # (their threads start in any order: listed by number)
+                    self.subs = dict(sorted(self.subs.items()))
+                while len(self.subs) > 100:  # (the oldest are forgotten)
+                    del self.subs[next(iter(self.subs))]
+                if new_turn and self.pane != "shell":
+                    if self is self.app.tab:
+                        self.app.show_pane("subagents", focus=False)
+                    else:
+                        self.pane = self.agent.pane = "subagents"
+            s = self.subs.get(number)
+            if s is None or event == "RESULT":  # (its report comes with END)
+                return
+            if event == "STATUS_UPDATE":
+                s["steps"] = p.get("step", s["steps"])
+                s["doing"] = "thinking" if p.get("phase") == "llm_call" else s["doing"]
+                return
+            if event == "CMD_EXEC":
+                s["doing"] = " ".join(TempleAgent.command_label(p.get("function_name"), p.get("command", "")).split())
+            elif event == "CMD_COMPLETE":
+                s["doing"] = "thinking"
+            elif event == "END":
+                s.update(state=p.get("status") or "ended", steps=p.get("steps", s["steps"]), ended=time.monotonic())
+            s["events"].append((event, p))
+            self.subagent_pane.feed(s, event, p)
+
+        def subagents_running(self) -> tuple[int, int]:
+            """(running, started) of the subagents of the latest turn that started some."""
+            subs = list(self.subs.values())
+            turn = [s for s in subs if s["batch"] == subs[-1]["batch"]] if subs else []
+            return sum(s["state"] == "running" for s in turn), len(turn)
+
+        def forget_subagents(self) -> None:
+            """/clear: the Subagents pane goes with the conversation."""
+            self.subs.clear()
+            self.subagent_pane.reset()
+            if self.pane == "subagents":
+                if self is self.app.tab:
+                    self.app.show_pane("status", focus=False)
+                else:
+                    self.pane = self.agent.pane = "status"
 
         def _dispatch_line(self, kind: str, p: dict, text: str) -> None:
             log, console = self.agent_log, self.console_log
@@ -7880,7 +8127,12 @@ if _TEXTUAL_AVAILABLE:
         HelpPane, SwarmPane { border: solid #6f8fc0; height: 1fr; background: #12488b; padding: 0 1; }
         HelpPane:focus, SwarmPane:focus { border: double #87d7ff; }
         HelpPane .url:hover { background: #0b2f5e; }
-        StatusPane:focus-within { border: double #87d7ff; }
+        StatusPane:focus-within, SubagentPane:focus-within { border: double #87d7ff; }
+        SubagentPane { border: solid #6f8fc0; height: 1fr; background: #12488b; }
+        SubagentPane .head { height: 1; background: #0b2f5e; }
+        SubagentPane .tree { height: auto; max-height: 50%; }
+        SubagentPane OutputLog, SubagentPane OutputLog:focus { border: none; border-top: solid #6f8fc0; height: 1fr;
+                                                              border-title-color: #ffff5f; border-title-style: bold; }
         StatusPane .head { height: 1; background: #0b2f5e; }
         StatusPane .changes { height: 1fr; }
         StatusPane OutputLog, StatusPane OutputLog:focus { border: none; height: 0; display: none; background: #0b2f5e; }
@@ -8022,7 +8274,8 @@ if _TEXTUAL_AVAILABLE:
             tab = AgentTab(self, session_file, instance_number, session_msg)
             self.tabs.append(tab)
             await self.query_one("#agent-stack").mount(tab.agent_log)
-            await self.query_one("#switcher").mount(tab.status, tab.console_log, tab.shell, tab.help, tab.swarm_pane)
+            await self.query_one("#switcher").mount(tab.status, tab.console_log, tab.shell, tab.help, tab.swarm_pane,
+                                                    tab.subagent_pane)
             tab.start_up()
             if select:
                 self.select_tab(tab)
@@ -8175,7 +8428,8 @@ if _TEXTUAL_AVAILABLE:
             if tab is not self.tab or tab.pending_approval is None or self._approval_screen is not None:
                 return
 
-            agent = tab.pending_agent
+            agent = tab.pending_agent  # (a swarm agent or a subagent)
+            sub = any(s["name"] == agent and s["state"] == "running" for s in tab.subs.values()) if agent else False
 
             def done(result) -> None:
                 if self._approval_screen is screen:
@@ -8194,10 +8448,11 @@ if _TEXTUAL_AVAILABLE:
                     tab.show_queued_suggestion(suggestion)  # the agent reads it after the turn's other calls
                 else:
                     tab.agent_log.write_outside_fold(lambda: tab.agent_log.write_line("  ✗ rejected", "#ffd75f"))
-                tab.set_phase("swarm" if agent else "running" if approved else "thinking")
+                tab.set_phase(("subagents" if sub else "swarm") if agent else "running" if approved else "thinking")
             said = "" if agent else next((_content_text(m.get("content")) for m in reversed(tab.agent.conversation_history)
                                           if m.get("role") == "assistant"), "")  # (its turn: the agent waits for this)
-            screen = self._approval_screen = ApprovalScreen(tab.pending_approval, said, agent)
+            screen = self._approval_screen = ApprovalScreen(tab.pending_approval, said,
+                                                            f"Subagent {agent}" if sub else agent)
             self.push_screen(screen, done)
 
         def _approval_closed(self, tab: AgentTab) -> None:
@@ -8246,6 +8501,10 @@ if _TEXTUAL_AVAILABLE:
             elif tab.phase == "running":
                 command = " ".join(tab.current_command.split())
                 phase = (spin, f"running {elapsed}: {command[:40] + '…' if len(command) > 40 else command}")
+            elif tab.phase == "subagents":
+                running, started = tab.subagents_running()
+                phase = (spin, f"subagents {elapsed}: {running} of {started} running" if started
+                         else f"starting subagents {elapsed}")
             else:
                 phase = (spin, f"{tab.phase} {elapsed}")
             if busy and tab.phase == "writing" and tab._stream_chunks > 4:
@@ -8459,6 +8718,7 @@ if _TEXTUAL_AVAILABLE:
                 tab.step, tab.total_tokens, tab.tok_rate = 0, 0, 0.0
                 tab.set_title("")
                 tab.show_todos([])
+                tab.forget_subagents()
                 tab.agent_log.write_line("New conversation started. Ready for your next prompt.", _C_OK)
             tab.stop()
             tab.when_idle(clear)
@@ -8861,8 +9121,9 @@ if _TEXTUAL_AVAILABLE:
                 _TosBlink.seen.add(_TosBlink.widget)
             return out
 
+    # A pane (by widget id) -> its name on its left border.
     _TOS_LABELS = {"agent-log": "agent", "console-log": "tools", "shell-widget": "term", "status-pane": "status",
-                   "help-pane": "help", "swarm-pane": "swarm"}  # pane (by widget id) -> its name on its left border
+                   "help-pane": "help", "swarm-pane": "swarm", "subagent-pane": "subagents"}
     _widget_render_lines = Widget.render_lines
 
     def _tos_render_lines(widget, crop) -> list:

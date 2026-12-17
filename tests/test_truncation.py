@@ -4367,11 +4367,21 @@ class TestRunner:
                        not os.path.exists(beta) and open(alpha).read() == "a" and alpha in c.changes
                        and any(m["role"] == "tool" and "you are read-only" in m["content"] for s in subs
                                for m in s["messages"]), repr(c.changes))
-            logs = [p.get("text", "") for k, p in c.sink.events if k == "LOG"]
+            swarm = [p for k, p in c.sink.events if k == "SWARM"]
+            lines = [line[0] for p in swarm if (line := aic._swarm_line(p))]
             self.check("subagents: they and their commands show under their names",
-                       {p["agent"] for k, p in c.sink.events if k == "SWARM" and p.get("event") == "CMD_EXEC"}
-                       == {"alpha-finder"} and "[subagent alpha-finder-2] (read-only) find beta" in logs
-                       and "[subagent alpha-finder] complete after 2 step(s)" in logs, repr(logs))
+                       {p["agent"] for p in swarm if p.get("event") == "CMD_EXEC"} == {"alpha-finder"}
+                       and "[subagent alpha-finder-2] (read-only) find beta" in lines
+                       and any(line.startswith("[subagent alpha-finder] complete after 2 step(s) in ") for line in lines),
+                       repr(lines))
+            self.check("subagents: their events carry their number, START (with the turn) and END (the report) "
+                       "frame them",
+                       all(p["subagent"] == {"alpha-finder": 1, "alpha-finder-2": 2}[p["agent"]] for p in swarm)
+                       and {(p["agent"], p["batch"]) for p in swarm if p["event"] == "START"}
+                       == {("alpha-finder", 1), ("alpha-finder-2", 1)}
+                       and [(p["status"], p["steps"], p["text"]) for p in swarm
+                            if p["event"] == "END" and p["agent"] == "alpha-finder"]
+                       == [("complete", 2, "alpha is at x.py:3")], repr(swarm))
             self.check("subagents: their tokens count", c.usage_totals["input_tokens"] == 6, repr(c.usage_totals))
         c, fake = self.make_fake_commander([self._call("spawn_subagent", {"task": "x"}), self._done()])
         c.run("y")
@@ -4379,11 +4389,14 @@ class TestRunner:
                    "spawn_subagent" not in [t["function"]["name"] for t in fake.calls[0]["tools"]]
                    and [m for m in fake.calls[1]["messages"] if m["role"] == "tool"][0]["content"].startswith("Not available"))
         c = self.make_commander(subagents=True, plan_mode=True)
-        c._subagent = lambda name, task, read_only, lock: f"{name}:{read_only}"
-        self.check("subagents: in plan mode they are read-only; a task is required",
+        c._subagent = lambda name, task, read_only, lock, ids: f"{name}:{read_only}:{ids}"
+        self.check("subagents: in plan mode they are read-only; a task is required; numbered, by turn",
                    c._run_subagents([{"tool_call_id": "a", "arguments": {"task": "t"}},
-                                     {"tool_call_id": "b", "arguments": {}}])
-                   == {"a": "subagent:True", "b": "ERROR: spawn_subagent needs a 'task' string: the complete brief."})
+                                     {"tool_call_id": "b", "arguments": {}},
+                                     {"tool_call_id": "c", "arguments": {"task": "u", "name": "x"}}])
+                   == {"a": "subagent:True:(1, 1)", "c": "x:True:(2, 1)",
+                       "b": "ERROR: spawn_subagent needs a 'task' string: the complete brief."}
+                   and c._run_subagents([{"tool_call_id": "d", "arguments": {"task": "v"}}]) == {"d": "subagent:True:(3, 3)"})
         parser = aic.build_parser()
         self.check("subagents: on by default, --subagents off",
                    parser.parse_args([]).subagents == "on" and parser.parse_args(["--subagents", "off"]).subagents == "off")
@@ -4512,6 +4525,138 @@ class TestRunner:
         detail = results.pop("detail", "")
         for name, ok in results.items():
             self.check(f"tui plan: {name}", ok, repr(results) + detail if not ok else "")
+
+    def test_tui_subagents(self):
+        """The Subagents tab: listed and shown when a turn's subagents start; a tree of them with their state
+        and current command, the selected one's work under it (a click or ↑ selects another); the running count
+        on the tab and in the status line; the approval dialog names the subagent; their commands stay out of
+        the agent log; a click folds a turn; /clear removes the tab."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui subagents: skipped (textual missing)", True)
+            return
+        import asyncio
+        import time
+        import types
+        args = argparse.Namespace(
+            api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=False,
+            no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=10,
+            debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
+            request=[], session_file="", instance_number=1, session_msg="[SESSION] off",
+            sandbox_enabled=False, sandbox_msg="[SANDBOX] off", sandbox_write_dir=os.getcwd(),
+            loop="", max_iterations=10, verify="", confirm_reads=True)
+        hold = threading.Event()
+
+        class Router:
+            """Each request gets the next script of the agent it comes from (by its first user message);
+            alpha's second request waits for *hold*."""
+            def __init__(self, scripts):
+                self.scripts, self.lock = {k: list(v) for k, v in scripts.items()}, threading.Lock()
+                self.chat = types.SimpleNamespace(completions=self)
+
+            def create(self, **params):
+                first = next(aic._content_text(m["content"]) for m in params["messages"] if m["role"] == "user")
+                key = next(k for k in self.scripts if k in first)
+                if key == "find alpha" and any(m["role"] == "tool" for m in params["messages"]):
+                    hold.wait(20)
+                with self.lock:
+                    return iter(self.scripts[key].pop(0))
+
+        def spawn(index, id, **args):
+            return fake_openai.tool_call_chunk(index, id=id, name="spawn_subagent", arguments=json.dumps(args))
+        router = Router({
+            "investigate": [[spawn(0, "s1", task="find alpha", name="Alpha"),
+                             spawn(1, "s2", task="find beta", name="Beta", read_only=True),
+                             fake_openai.usage_chunk(1, 1)], self._done()],
+            "find alpha": [self._call("execute_bash", {"command": "python3 -c 'print(\"alpha-output\")'"}),
+                           self._call("task_complete", {"summary": "## Alpha\nalpha is at x.py:3"})],
+            "find beta": [self._call("task_complete", {"summary": "beta report"})]})
+
+        async def until(pilot, condition, timeout=10):
+            end = time.monotonic() + timeout
+            while not condition() and time.monotonic() < end:
+                await pilot.pause(0.05)
+            return condition()
+
+        async def scenario():
+            app = aic.CommanderApp(args, aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(140, 36)) as pilot:
+                await pilot.pause(0.2)
+                tab = app.tab
+                pane, tabs = tab.subagent_pane, app.query_one("#tabs")
+                tab.agent.client, tab.agent.task_summary_enabled = router, False
+                r["no Subagents tab before"] = "subagents" not in tab.panes()
+                await pilot.press(*"investigate", "enter")
+                opened = await until(pilot, lambda: type(app.screen).__name__ == "ApprovalScreen")
+                said = str(app.screen.query("Static").first().content) if opened else ""
+                r["the approval dialog names the subagent"] = said.startswith("Subagent alpha wants to run")
+                r["the tab is listed and shown"] = tab.pane == "subagents" and "subagents" in tab.panes()
+                await until(pilot, lambda: "waiting for your approval" in pane.query_one(".rows").content.plain)
+                rows = pane.query_one(".rows").content.plain.splitlines()
+                r["the tree: the turn, then its subagents, one waiting for approval"] = (
+                    len(rows) == 3 and "· 2 subagents" in rows[0] and "├─ ◆ alpha" in rows[1]
+                    and "└─ " in rows[2] and "beta · " in rows[2] and rows[2].endswith(" · read-only"))
+                await pilot.pause(0.5)  # (the dialog's key guard)
+                await pilot.press("y")
+                r["approved, its command ran"] = await until(
+                    pilot, lambda: tab.subs and tab.subs[1]["doing"] == "thinking"
+                    and any(e == "CMD_COMPLETE" for e, _ in tab.subs[1]["events"]) and tab.subs[2]["state"] == "complete")
+                await pilot.pause(0.6)  # (the pane redraws twice a second)
+                rows = pane.query_one(".rows").content.plain.splitlines()
+                work = pane.query_one(".work").plain_text
+                r["the tree: states, steps, what each does"] = (
+                    "1 running" in rows[0] and "alpha · step 2 · " in rows[1] and rows[1].endswith("thinking")
+                    and "✓ beta · complete · 1 step · " in rows[2] and rows[2].endswith(" · read-only"))
+                r["the running count: head, tab, status line"] = (
+                    "Subagents · 1 of 2 running" in pane.query_one(".head").content.plain
+                    and re.search(r" Subagents .1 ", tabs.build(140).plain) is not None
+                    and "subagents" in app._last_status and "1 of 2 running" in app._last_status)
+                r["the first one's work shows: task, command, output, exit"] = (
+                    pane.query_one(".work").border_title == "alpha" and "find alpha" in work
+                    and "python3 -c" in work and "✓ exit 0" in work)
+                log = tab.agent_log.plain_text
+                r["the agent log: starts and ends, not their commands"] = (
+                    "[subagent alpha] find alpha" in log and "[subagent beta] (read-only) find beta" in log
+                    and "[subagent beta] complete after 1 step(s) in " in log and "[alpha] $" not in log)
+                await pilot.click(f"#subagent-pane-{tab.uid} .rows", offset=(8, 2))
+                await pilot.pause(0.1)
+                work = pane.query_one(".work").plain_text
+                r["a click selects another: its work, its report"] = (
+                    pane.selected is tab.subs[2] and "find beta" in work and work.count("beta report") == 1
+                    and "✓ task complete · 1 step(s)" in work)
+                await pilot.press("up")  # (the click focused the pane)
+                r["↑ selects the one above"] = app.focused is pane and pane.selected is tab.subs[1]
+                hold.set()
+                await until(pilot, lambda: not tab.busy())
+                await pilot.pause(0.6)
+                work = pane.query_one(".work").plain_text
+                r["all done: none running, its report"] = (
+                    "none running" in pane.query_one(".head").content.plain
+                    and work.count("alpha is at x.py:3") == 1 and "✓ task complete · 2 step(s)" in work
+                    and "subagents" not in app._last_status and " Subagents " in tabs.build(140).plain)
+                await pilot.click(f"#subagent-pane-{tab.uid} .rows", offset=(2, 0))
+                await pilot.pause(0.1)
+                rows = pane.query_one(".rows").content.plain.splitlines()
+                r["a click on the turn folds it"] = len(rows) == 1 and rows[0].startswith(" ▸ ")
+                await pilot.press(*"/clear", "enter")
+                await pilot.pause(0.3)
+                r["/clear removes the tab"] = not tab.subs and tab.pane == "status" and "subagents" not in tab.panes()
+                for n in (9, 8):  # (their threads start in any order)
+                    tab.subagent_event({"subagent": n, "event": "START", "agent": f"s{n}", "batch": 8, "text": "t"})
+                pane.update(force=True)
+                r["listed by number whatever order they start in, the first selected"] = (
+                    list(tab.subs) == [8, 9] and pane.selected is tab.subs[8] and tab.pane == "subagents")
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            hold.set()
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+        for name, ok in results.items():
+            self.check(f"tui subagents: {name}", ok, repr(results) if not ok else "")
 
     def test_headless_cli(self):
         """temple.py --nogui --json against a local fake streaming server: env-var
@@ -4799,6 +4944,7 @@ def main():
     runner.test_skills()
     runner.test_context_window()
     runner.test_tui_plan_subagents_skills()
+    runner.test_tui_subagents()
 
     if not args.skip_live:
         print("\n=== Live integration tests (network) ===")

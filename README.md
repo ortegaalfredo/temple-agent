@@ -389,7 +389,8 @@ gives it Norton Commander's):
   (done, current and pending items; a click or `Esc` closes it); `/todo`
   prints it in the pane.
 - **Right pane — Status / Shell / Tools / Help** of the current agent tab: four tabs
-  (click them or press `F3` to cycle; each agent tab remembers its choice). A
+  (click them or press `F3` to cycle; each agent tab remembers its choice),
+  then Swarm and Subagents once used. A
   hidden tab with news is marked: `Tools ●` for new output, `Status (2)` for
   files changed out of sight.
   *Status* (the default) has three sections; a click on a title folds one:
@@ -417,6 +418,8 @@ gives it Norton Commander's):
   *Help* shows the version and the project's home page, a short tutorial,
   the keys, mouse and commands (as `F1` does) and the command-line options;
   it scrolls.
+  *Subagents* joins the tabs, and opens, when the agent starts
+  [subagents](#subagents) (not over the Shell); see there.
 - **Divider**: the bar between the two panes can be dragged to resize them;
   a double-click splits them evenly again.
 - **Prompt**: a multi-line input box (it grows with its content).
@@ -475,7 +478,7 @@ controls, so they are **not** added to prompt history:
 | `Tab` | Complete a `/command`; otherwise move to the next pane. |
 | `F1` | Help: the current endpoint, model and settings, then the keys and commands. |
 | `F2` | Toggle auto-approve. |
-| `F3` | Cycle the right pane: Status → Shell → Tools → Help. |
+| `F3` | Cycle the right pane: Status → Shell → Tools → Help (→ Swarm, Subagents once used). |
 | `F4` / `F5` | Copy (the selection, or the last answer) / paste. |
 | `F6` | Move the focus to the next pane (also the way out of the Shell). |
 | `F7` | Zoom the focused pane to full screen; `Escape` restores it. |
@@ -687,8 +690,22 @@ result. It keeps the agent's own context small: searching or reading much of
 a large codebase, researching a question on the web, a separate piece of
 work. Several subagents started in one turn run **in parallel**.
 
-- Their commands show in the agent pane as `[name] ...` lines (`--nogui`:
-  on the terminal), and the files they change join the Status pane's Changes.
+- **In the TUI**, a **Subagents** tab opens in the right panel when they
+  start: a tree of the subagents by the turn that started them (a click on a
+  turn folds it; finished turns fold once a new one starts), each with its
+  state, step, time and current command, and the running count (also on the
+  tab, `Subagents ⠋2`, and in the status line, `subagents 45s: 2 of 3
+  running`). Under the tree is the selected subagent's work: its task,
+  replies, commands (a click unfolds the output) with their exit codes, and
+  its report. A click on another subagent, or `↑` `↓`, selects it. The agent
+  pane only notes when each one starts (its task on one row) and ends.
+  `/clear` empties the tab.
+- `--nogui` prints their starts, ends and commands as `[name] ...` lines;
+  `--json` emits them as `SWARM` events with `agent` (its name), `subagent`
+  (its number) and `event`: `START` (`text`: the task, `read_only`, `batch`:
+  the number of the first subagent of its turn), its own events, and `END`
+  (`status`, `steps`, `duration`, `text`: its report).
+- The files they change join the Status pane's Changes.
 - Their approvals go through the same gate, one at a time, the dialog naming
   the subagent; auto-approve covers them too.
 - `read_only: true` (forced in plan mode) limits one to reading and
