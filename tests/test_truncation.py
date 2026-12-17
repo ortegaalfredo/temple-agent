@@ -4388,59 +4388,95 @@ class TestRunner:
                        and "image removed" in image["content"], repr(c.conversation_history))
 
     def test_subagents(self):
-        """spawn_subagent: fresh agents with the same tools run side tasks, those of a turn in parallel;
-        their reports are the results, their changes and tokens join the caller's; --subagents off."""
+        """spawn_subagent: fresh agents with the same tools run side tasks in the background, in parallel;
+        their reports come as messages; a turn without tool calls waits for them (a message from the user
+        wakes it) and task_complete is not accepted before them; their changes and tokens join the caller's;
+        the run's end stops them; their commands leave the keyboard alone; --subagents off."""
         import tempfile
         import types
-        barrier, parallel = threading.Barrier(2), []
+        barrier, parallel, release = threading.Barrier(2), [], threading.Event()
+
+        def text(m):
+            return aic._content_text(m["content"])
 
         class Router:
-            """Each request gets the next script of the agent it comes from (by its first user message)."""
+            """Each request gets the next turn of the agent it comes from (by its first user message): the next
+            entry of its script, or what its function makes of the request."""
             def __init__(self, scripts):
-                self.scripts, self.calls, self.lock = {k: list(v) for k, v in scripts.items()}, [], threading.Lock()
+                self.scripts = {k: v if callable(v) else list(v) for k, v in scripts.items()}
+                self.calls, self.lock = [], threading.Lock()
                 self.chat = types.SimpleNamespace(completions=self)
 
             def create(self, **params):
-                first = next(aic._content_text(m["content"]) for m in params["messages"] if m["role"] == "user")
+                first = next(text(m) for m in params["messages"] if m["role"] == "user")
                 key = next(k for k in self.scripts if k in first)
-                if key != "investigate" and not any(m["role"] == "tool" for m in params["messages"]):
+                with self.lock:
+                    self.calls.append(params)
+                script = self.scripts[key]
+                return iter(script(params) if callable(script) else script.pop(0))
+
+        def spawn(index, id, **args):
+            return fake_openai.tool_call_chunk(index, id=id, name="spawn_subagent", arguments=json.dumps(args))
+
+        def subagent(path, content, summary):
+            def turn(params):
+                if not any(m["role"] == "tool" for m in params["messages"]):
                     try:  # both subagents' first calls meet here: they run at the same time
                         barrier.wait(10)
                         parallel.append(True)
                     except threading.BrokenBarrierError:
                         parallel.append(False)
-                with self.lock:
-                    self.calls.append(params)
-                    return iter(self.scripts[key].pop(0))
+                    return self._call("write_file", {"path": path, "content": content})
+                release.wait(10)  # (they end once their caller tried to finish without them)
+                return self._call("task_complete", {"summary": summary})
+            return turn
 
-        def spawn(index, id, **args):
-            return fake_openai.tool_call_chunk(index, id=id, name="spawn_subagent", arguments=json.dumps(args))
+        def main(params):
+            msgs, last = params["messages"], text(params["messages"][-1])
+            if not any(m["role"] == "tool" for m in msgs):
+                return [spawn(0, "s1", task="find alpha", name="Alpha Finder"),
+                        spawn(1, "s2", task="find beta", name="alpha finder", read_only=True),
+                        fake_openai.usage_chunk(1, 1)]
+            if last.startswith("Subagent "):  # (they started)
+                return self._call("task_complete", {"summary": "too early"}, id="early")
+            if last.startswith("Not accepted while subagents work"):
+                release.set()
+                return self._done("Waiting for their reports.")
+            if sum(m["role"] == "user" and text(m).startswith("[Subagent ") for m in msgs) < 2:
+                return self._done("Still waiting.")
+            return self._call("task_complete", {"summary": "both reported"}, id="end")
         with tempfile.TemporaryDirectory() as tmp:
             alpha, beta = os.path.join(tmp, "alpha.txt"), os.path.join(tmp, "beta.txt")
-            router = Router({
-                "investigate": [[spawn(0, "s1", task="find alpha", name="Alpha Finder"),
-                                 spawn(1, "s2", task="find beta", name="alpha finder", read_only=True),
-                                 fake_openai.usage_chunk(1, 1)], self._done()],
-                "find alpha": [self._call("write_file", {"path": alpha, "content": "a"}),
-                               self._call("task_complete", {"summary": "alpha is at x.py:3"})],
-                "find beta": [self._call("write_file", {"path": beta, "content": "b"}),
-                              self._call("task_complete", {"summary": "beta report"})]})
+            router = Router({"investigate": main, "find alpha": subagent(alpha, "a", "alpha is at x.py:3"),
+                             "find beta": subagent(beta, "b", "beta report")})
             c = self.make_commander(subagents=True)
             c.client, c.task_summary_enabled = router, False
             status = c.run("investigate")
-            main = [call for call in router.calls if "investigate" in call["messages"][1]["content"]]
-            subs = [call for call in router.calls if call not in main]
-            results = {m["tool_call_id"]: m["content"] for m in main[1]["messages"] if m["role"] == "tool"}
+            main_calls = [call for call in router.calls if "investigate" in call["messages"][1]["content"]]
+            subs = [call for call in router.calls if call not in main_calls]
+            final = main_calls[-1]["messages"]
+            results = {m["tool_call_id"]: m["content"] for m in final if m["role"] == "tool"}
+            reports = [text(m) for m in final if m["role"] == "user" and text(m).startswith("[Subagent ")]
+            waited = next((i for i, m in enumerate(final) if text(m) == "Waiting for their reports."), -2)
             self.check("subagents: the tool is offered, not to the subagents themselves",
-                       "spawn_subagent" in [t["function"]["name"] for t in main[0]["tools"]]
+                       "spawn_subagent" in [t["function"]["name"] for t in main_calls[0]["tools"]]
                        and all("spawn_subagent" not in [t["function"]["name"] for t in s["tools"]] for s in subs)
                        and all("**Subagent:**" in s["messages"][0]["content"] for s in subs))
-            self.check("subagents: their reports are the results, under unique names",
-                       status == "complete"
-                       and results.get("s1") == "Subagent alpha-finder (complete, 2 steps) reports:\nalpha is at x.py:3"
-                       and results.get("s2") == "Subagent alpha-finder-2 (complete, 2 steps) reports:\nbeta report",
+            self.check("subagents: they start in the background, under unique names",
+                       results.get("s1", "").startswith("Subagent alpha-finder started: it works in the background")
+                       and results.get("s2", "").startswith("Subagent alpha-finder-2 started (read-only): "),
                        repr(results))
-            self.check("subagents: those of one turn run in parallel", parallel == [True, True], repr(parallel))
+            self.check("subagents: task_complete is not accepted while they work",
+                       results.get("early", "").startswith(
+                           "Not accepted while subagents work (alpha-finder, alpha-finder-2): their reports come "
+                           "as messages."), repr(results.get("early")))
+            self.check("subagents: a turn without tool calls waits for them; their reports come as messages",
+                       status == "complete" and c.final_summary == "both reported"
+                       and sorted(reports) == ["[Subagent alpha-finder (complete, 2 steps) reports]\nalpha is at x.py:3",
+                                               "[Subagent alpha-finder-2 (complete, 2 steps) reports]\nbeta report"]
+                       and text(final[waited + 1]).startswith("[Subagent ") and len(main_calls) <= 5,
+                       repr([text(m)[:60] for m in final]))
+            self.check("subagents: they run in parallel", parallel == [True, True], repr(parallel))
             self.check("subagents: a read-only one cannot write; the other's changes join the caller's",
                        not os.path.exists(beta) and open(alpha).read() == "a" and alpha in c.changes
                        and any(m["role"] == "tool" and "you are read-only" in m["content"] for s in subs
@@ -4460,21 +4496,76 @@ class TestRunner:
                        and [(p["status"], p["steps"], p["text"]) for p in swarm
                             if p["event"] == "END" and p["agent"] == "alpha-finder"]
                        == [("complete", 2, "alpha is at x.py:3")], repr(swarm))
-            self.check("subagents: their tokens count", c.usage_totals["input_tokens"] == 6, repr(c.usage_totals))
+            self.check("subagents: their tokens count", c.usage_totals["input_tokens"] == len(router.calls),
+                       repr((c.usage_totals, len(router.calls))))
+
+        def sleeper(params):
+            msgs, last = params["messages"], text(params["messages"][-1])
+            if not any(m["role"] == "tool" for m in msgs):
+                return [spawn(0, "w", task="sleepy work", name="sleeper"), fake_openai.usage_chunk(1, 1)]
+            if last == "[Suggestion from user] status?":
+                woke.append(time.monotonic())
+                raise RuntimeError("the endpoint broke")  # (the run ends while the subagent works)
+            waiting.set()
+            return self._done("Waiting.")
+        woke, waiting = [], threading.Event()
+        c = self.make_commander(subagents=True)
+        c.client, c.task_summary_enabled = Router({"main task": sleeper, "sleepy work": [
+            self._call("execute_bash", {"command": "sleep 30"})]}), False
+        outcome = []
+        runner = threading.Thread(target=lambda: outcome.append(c.run("main task")), daemon=True)
+        runner.start()
+        waiting.wait(10)
+        time.sleep(0.3)  # (it waits, the sleeper's command runs)
+        asked = time.monotonic()
+        c.inject_suggestion("status?")
+        runner.join(10)
+        ended = [p for k, p in c.sink.events if k == "SWARM" and p.get("event") == "END"]
+        self.check("subagents: a message from the user wakes a turn that waits for them",
+                   woke and woke[0] - asked < 1, repr(woke and woke[0] - asked))
+        self.check("subagents: the run's end stops the ones still working, their commands too",
+                   outcome == ["error"] and time.monotonic() - asked < 6 and [p["status"] for p in ended] == ["stopped"]
+                   and not c._subagent_runs and not c._subagent_reports, repr((outcome, ended)))
+
+        # their commands never read the keyboard: it belongs to the TUI (or to the steering reader)
+        r, w = os.pipe()
+        parent = self.make_commander(subagents=True)
+        sink = aic.SubagentSink(parent, "kb", 1)
+        sink.agent = aic.TempleAgent(api_base=self.args.api_base, model="m", api_key="k", sink=sink)
+        saved, sys.stdin = sys.stdin, types.SimpleNamespace(isatty=lambda: True, fileno=lambda: r)
+        try:
+            os.write(w, b"keys")
+            sink.agent.execute_bash_command("sleep 0.4")
+        finally:
+            sys.stdin = saved
+        import select as _select
+        left = os.read(r, 10) if _select.select([r], [], [], 0)[0] else b""
+        os.close(r)
+        os.close(w)
+        self.check("subagents: their commands leave the keyboard to the TUI", left == b"keys", repr(left))
+
         c, fake = self.make_fake_commander([self._call("spawn_subagent", {"task": "x"}), self._done()])
         c.run("y")
         self.check("subagents: off (TempleAgent's default), not offered and a call is refused",
                    "spawn_subagent" not in [t["function"]["name"] for t in fake.calls[0]["tools"]]
                    and [m for m in fake.calls[1]["messages"] if m["role"] == "tool"][0]["content"].startswith("Not available"))
         c = self.make_commander(subagents=True, plan_mode=True)
-        c._subagent = lambda name, task, read_only, lock, ids: f"{name}:{read_only}:{ids}"
+        c._subagent = lambda name, task, read_only, ids: f"{name}:{read_only}:{ids}"
+
+        def run(calls):
+            results = c._run_subagents(calls)
+            for thread in list(c._subagent_runs.values()):
+                thread.join(5)
+            with c._subagent_lock:
+                reports, c._subagent_reports = sorted(c._subagent_reports), []
+            return results, reports
+        first, second = (run([{"tool_call_id": "a", "arguments": {"task": "t"}}, {"tool_call_id": "b", "arguments": {}},
+                              {"tool_call_id": "c", "arguments": {"task": "u", "name": "x"}}]),
+                         run([{"tool_call_id": "d", "arguments": {"task": "v"}}]))
         self.check("subagents: in plan mode they are read-only; a task is required; numbered, by turn",
-                   c._run_subagents([{"tool_call_id": "a", "arguments": {"task": "t"}},
-                                     {"tool_call_id": "b", "arguments": {}},
-                                     {"tool_call_id": "c", "arguments": {"task": "u", "name": "x"}}])
-                   == {"a": "subagent:True:(1, 1)", "c": "x:True:(2, 1)",
-                       "b": "ERROR: spawn_subagent needs a 'task' string: the complete brief."}
-                   and c._run_subagents([{"tool_call_id": "d", "arguments": {"task": "v"}}]) == {"d": "subagent:True:(3, 3)"})
+                   first[1] == ["subagent:True:(1, 1)", "x:True:(2, 1)"] and second[1] == ["subagent:True:(3, 3)"]
+                   and first[0]["b"] == "ERROR: spawn_subagent needs a 'task' string: the complete brief."
+                   and first[0]["c"].startswith("Subagent x started (read-only): "), repr((first, second)))
         parser = aic.build_parser()
         self.check("subagents: on by default, --subagents off",
                    parser.parse_args([]).subagents == "on" and parser.parse_args(["--subagents", "off"]).subagents == "off")
@@ -4625,10 +4716,12 @@ class TestRunner:
         hold = threading.Event()
 
         class Router:
-            """Each request gets the next script of the agent it comes from (by its first user message);
-            alpha's second request waits for *hold*."""
+            """Each request gets the next turn of the agent it comes from (by its first user message): the next
+            entry of its script, or what its function makes of the request; alpha's second request waits for
+            *hold*."""
             def __init__(self, scripts):
-                self.scripts, self.lock = {k: list(v) for k, v in scripts.items()}, threading.Lock()
+                self.scripts = {k: v if callable(v) else list(v) for k, v in scripts.items()}
+                self.calls, self.lock = [], threading.Lock()
                 self.chat = types.SimpleNamespace(completions=self)
 
             def create(self, **params):
@@ -4637,14 +4730,20 @@ class TestRunner:
                 if key == "find alpha" and any(m["role"] == "tool" for m in params["messages"]):
                     hold.wait(20)
                 with self.lock:
-                    return iter(self.scripts[key].pop(0))
+                    self.calls.append(params)
+                    script = self.scripts[key]
+                    return iter(script(params) if callable(script) else script.pop(0))
 
         def spawn(index, id, **args):
             return fake_openai.tool_call_chunk(index, id=id, name="spawn_subagent", arguments=json.dumps(args))
+
+        def main(params):  # (it spawns them, then says it is done: that waits for them, then ends the run)
+            if any(m["role"] == "tool" for m in params["messages"]):
+                return self._done()
+            return [spawn(0, "s1", task="find alpha", name="Alpha"),
+                    spawn(1, "s2", task="find beta", name="Beta", read_only=True), fake_openai.usage_chunk(1, 1)]
         router = Router({
-            "investigate": [[spawn(0, "s1", task="find alpha", name="Alpha"),
-                             spawn(1, "s2", task="find beta", name="Beta", read_only=True),
-                             fake_openai.usage_chunk(1, 1)], self._done()],
+            "investigate": main,
             "find alpha": [self._call("execute_bash", {"command": "python3 -c 'print(\"alpha-output\")'"}),
                            self._call("task_complete", {"summary": "## Alpha\nalpha is at x.py:3"})],
             "find beta": [self._call("task_complete", {"summary": "beta report"})]})
@@ -4696,6 +4795,11 @@ class TestRunner:
                 r["the agent log: starts and ends, not their commands"] = (
                     "[subagent alpha] find alpha" in log and "[subagent beta] (read-only) find beta" in log
                     and "[subagent beta] complete after 1 step(s) in " in log and "[alpha] $" not in log)
+                app.prompt.focus()
+                await pilot.press(*"how is it going", "enter")
+                r["a message reaches the agent while they work"] = await until(pilot, lambda: any(
+                    aic._content_text(c["messages"][-1]["content"]) == "[Suggestion from user] how is it going"
+                    for c in router.calls)) and tab.subs[1]["state"] == "running"
                 await pilot.click(f"#subagent-pane-{tab.uid} .rows", offset=(8, 2))
                 await pilot.pause(0.1)
                 work = pane.query_one(".work").plain_text

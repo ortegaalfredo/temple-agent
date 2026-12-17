@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.4"
+__version__ = "3.3.5"
 
 import argparse
 import asyncio
@@ -1374,10 +1374,11 @@ _PLAN_SCHEMA = _tool(
                                            "verify them, open questions"})
 _SUBAGENT_SCHEMA = _tool(
     "spawn_subagent", "Hand a self-contained side task to a subagent: a fresh agent with the same tools and a context of "
-                      "its own, which returns only its final report. Use it to keep your context small: searching or "
-                      "reading many files (a large codebase, documents, logs), researching a question on the web, a "
-                      "separate piece of work. It sees nothing of this conversation: the task must say all it needs. Several calls in "
-                      "one turn run in parallel.", ["task"],
+                      "its own. Use it to keep your context small: searching or reading many files (a large codebase, "
+                      "documents, logs), researching a question on the web, a separate piece of work. It sees nothing "
+                      "of this conversation: the task must say all it needs. It works in the background (several run "
+                      "in parallel) and its final report comes as a message when it ends; meanwhile you can go on.",
+    ["task"],
     task={"type": "string", "description": "The complete brief: the goal, where to look, what to do and not do, and "
                                            "what to report back (e.g. file paths and line numbers, source URLs)"},
     name={"type": "string", "description": "A short label for it, e.g. find-auth-code"},
@@ -1458,6 +1459,14 @@ class TempleAgent:
         self.subagents = subagents  # offer spawn_subagent (--subagents, /subagents)
         self._subagents: set[TempleAgent] = set()  # the ones running, stopped with this agent
         self._subagent_seq = 0  # subagents started so far: each one's number tags its events
+        # Subagents work in the background: the running ones' threads by name, and the reports of those that
+        # ended, which reach the model at its next step. _news wakes a turn that waits for them (a report, a
+        # message from the user, a stop). _asking: one approval or question at a time, this agent's or theirs.
+        self._subagent_runs: dict[str, threading.Thread] = {}
+        self._subagent_reports: list[str] = []
+        self._subagent_lock = threading.Lock()
+        self._news = threading.Event()
+        self._asking = threading.Lock()
         self._images_rejected = False  # the endpoint refused images: they are no longer sent
         self._pending_images: list[tuple[str, dict]] = []  # read_file images, sent after the turn's results
         self._deadline: float | None = None  # this request's --time-limit, as time.monotonic()
@@ -1622,6 +1631,7 @@ class TempleAgent:
         """Stop the run: commands are killed and a pending LLM stream is closed."""
         self.stop_event.set()
         self.resume_event.set()  # a paused run wakes up to stop
+        self._news.set()  # (and one waiting for its subagents)
         for sub in list(self._subagents):
             sub.request_stop()
         for stream in list(self._active_streams):
@@ -2408,7 +2418,8 @@ Rules:
 
     def _subagent_hint(self) -> str:
         return ("; spawn_subagent hands a self-contained side task (searching many files, researching on the "
-                "web) to a helper with a fresh context, keeping yours small") if self.subagents else ""
+                "web) to a helper working in the background with a fresh context, keeping yours small"
+                ) if self.subagents else ""
 
     def _plan_note(self) -> str:
         """Plan mode's limits, or a read-only subagent's, for the system prompt."""
@@ -2607,10 +2618,10 @@ Rules:
         limit = self._output_kill_limit()
         deadline = time.monotonic() + self.command_timeout
         # --nogui: forward the user's keystrokes to the command (only from a real terminal);
-        # with steering the router reads them and sends the command its lines. Never for a
-        # swarm agent: the keyboard belongs to the TUI or to the steering reader.
+        # with steering the router reads them and sends the command its lines. Only the
+        # agent of a terminal sink: a TUI's, a swarm agent's or a subagent's would steal them.
         router = getattr(self.sink, "router", None)
-        watch_stdin = (router is None and not isinstance(self.sink, (TUISink, SwarmSink)) and sys.stdin is not None
+        watch_stdin = (router is None and isinstance(self.sink, (ConsoleSink, JsonSink)) and sys.stdin is not None
                        and sys.stdin.isatty())
         if router is not None and router.tty:
             router.attach(fd)
@@ -2841,7 +2852,8 @@ Rules:
         if self.no_approver:
             return False, None
         try:
-            answer = (self.sink.confirm(command) or "").strip()
+            with self._asking:
+                answer = (self.sink.confirm(command) or "").strip()
         except EOFError:
             self.no_approver = True  # the input is closed: nobody will ever answer
             return False, None
@@ -3385,6 +3397,7 @@ Rules:
         """Queue a mid-run steering message, delivered at the start of the next step."""
         if suggestion and suggestion.strip():
             self.suggestion_queue.put(suggestion.strip())
+            self._news.set()  # (a turn waiting for its subagents takes it at once)
 
     def take_suggestions(self) -> list[str]:
         """The steering messages queued so far, emptying the queue."""
@@ -3497,8 +3510,7 @@ Rules:
 
     def _note_change(self, path: str, before, via: str) -> None:
         path = os.path.normpath(path)
-        if path not in self.changes:
-            self.changes[path] = {"before": before, "via": via}
+        self.changes.setdefault(path, {"before": before, "via": via})  # (atomic: subagents report from their threads)
         self.sink.emit("CHANGES", {"path": path, "count": len(self.changes)})
 
     @staticmethod
@@ -3738,12 +3750,14 @@ Rules:
             elif name == self.SUBAGENT_TOOL and not self.subagents:
                 result = "Not available: subagents are turned off. Do the work yourself."
             elif name == self.SUBAGENT_TOOL:
-                if tcid not in subagent_results:  # this turn's subagents start together and run in parallel
+                if tcid not in subagent_results:  # this turn's subagents start together (one group in the TUI)
                     subagent_results = self._run_subagents([c for c in calls[index:] if c.get("function_name") == name])
                 result = subagent_results[tcid]
             elif name in ("task_complete", self.PLAN_TOOL) and not alone:
                 result = (f"Not accepted: call {name} on its own, after you have seen the results of your other "
                           f"tool calls.")
+            elif name in ("task_complete", self.PLAN_TOOL) and self._subagents_busy:
+                result = self._subagents_note(name)
             elif name == self.PLAN_TOOL:
                 result, ended = self._present_plan(args, suggestions)
                 if ended:
@@ -3833,7 +3847,8 @@ Rules:
         if not question:
             return "ERROR: ask_user requires a 'question' string argument."
         try:
-            answer = (self.sink.ask(question) or "").strip()
+            with self._asking:
+                answer = (self.sink.ask(question) or "").strip()
         except (EOFError, KeyboardInterrupt):
             answer = ""
         if self.stop_event.is_set():
@@ -3853,7 +3868,8 @@ Rules:
         answer = ""
         if not self.no_approver:  # asked even with auto-approve: reviewing the plan is the point
             try:
-                answer = (self.sink.confirm(f"{self.PLAN_TOOL}\n\n{plan}") or "").strip()
+                with self._asking:
+                    answer = (self.sink.confirm(f"{self.PLAN_TOOL}\n\n{plan}") or "").strip()
             except EOFError:
                 self.no_approver = True
             except KeyboardInterrupt:
@@ -3881,9 +3897,9 @@ Rules:
         return self.planning or self.read_only
 
     def _run_subagents(self, calls: list[dict[str, Any]]) -> dict[str, str]:
-        """spawn_subagent calls, all at once in threads: tool_call_id -> the result (its report)."""
+        """spawn_subagent calls: each starts a subagent in the background, a thread; tool_call_id -> the
+        result. When one ends, its report reaches the model at its next step (see _report_subagents)."""
         results: dict[str, str] = {}
-        threads, names, approvals = [], set(), threading.Lock()  # (their approvals come one at a time)
         batch = self._subagent_seq + 1  # this turn's subagents: the number of the first one
         for call in calls:
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
@@ -3892,31 +3908,79 @@ Rules:
                 results[call["tool_call_id"]] = f"ERROR: {self.SUBAGENT_TOOL} needs a 'task' string: the complete brief."
                 continue
             base = "-".join(re.findall(r"[a-z0-9]+", str(args.get("name") or "").lower()))[:30] or "subagent"
-            name = next(n for n in (base, *(f"{base}-{i}" for i in range(2, 99))) if n not in names)
-            names.add(name)
+            name = next(n for n in (base, *(f"{base}-{i}" for i in range(2, 999))) if n not in self._subagent_runs)
             read_only = self.no_writes or args.get("read_only") in (True, "true")
             self._subagent_seq += 1
-            ids = (self._subagent_seq, batch)
 
-            def run(tcid=call["tool_call_id"], name=name, task=task, read_only=read_only, ids=ids):
+            def run(name=name, task=task, read_only=read_only, ids=(self._subagent_seq, batch)):
                 try:
-                    results[tcid] = self._subagent(name, task, read_only, approvals, ids)
-                except Exception as exc:  # (it must answer its call whatever happens)
-                    results[tcid] = f"Subagent {name} failed: {exc!r}"
-            threads.append(threading.Thread(target=run, daemon=True, name=f"subagent-{name}"))
-        self._status("subagents")
-        for thread in threads:
+                    report = self._subagent(name, task, read_only, ids)
+                except Exception as exc:  # (it must report whatever happens)
+                    report = f"[Subagent {name} failed: {exc!r}]"
+                with self._subagent_lock:
+                    if self._subagent_runs.get(name) is threading.current_thread():  # (not: its run ended)
+                        del self._subagent_runs[name]
+                        self._subagent_reports.append(report)
+                self._news.set()
+            thread = threading.Thread(target=run, daemon=True, name=f"subagent-{name}")
+            with self._subagent_lock:
+                self._subagent_runs[name] = thread
             thread.start()
-        for thread in threads:
-            thread.join()
+            results[call["tool_call_id"]] = (
+                f"Subagent {name} started{' (read-only)' if read_only else ''}: it works in the background and its "
+                f"report comes as a message when it ends. Meanwhile go on with other work, or reply without a tool "
+                f"call to wait for it.")
         return results
 
-    def _subagent(self, name: str, task: str, read_only: bool, approvals: threading.Lock,
-                  ids: tuple[int, int] = (0, 0)) -> str:
-        """One subagent: a fresh agent like this one runs *task*; its task_complete summary is the result.
-        Its events are SWARM events tagged with *ids*' first, its number (START and END frame them); the
-        second, the number of the first subagent of its turn, groups those started together."""
-        sink = SubagentSink(self, name, approvals, ids[0])
+    @property
+    def _subagents_busy(self) -> bool:
+        """Subagents still work, or their reports have not reached the model yet."""
+        return bool(self._subagent_runs or self._subagent_reports)
+
+    def _subagents_note(self, name: str) -> str:
+        """The result of task_complete or present_plan called while subagents work."""
+        working = ", ".join(self._subagent_runs)
+        return (f"Not accepted while subagents work{f' ({working})' if working else ''}: their reports come as "
+                f"messages. Wait for them (reply without a tool call), then call {name}.")
+
+    def _report_subagents(self) -> None:
+        """The reports of the subagents that ended since the last step reach the model."""
+        with self._subagent_lock:
+            reports, self._subagent_reports = self._subagent_reports, []
+        for report in reports:
+            self.conversation_history.append({"role": "user", "content": report})
+
+    def _await_subagents(self, deadline: float | None) -> None:
+        """A turn without tool calls while subagents work: wait until one reports, the user writes, the
+        run stops or its time is up."""
+        self._status("subagents")
+        while (self._subagent_runs and not self._subagent_reports and self.suggestion_queue.empty()
+               and not self.stop_event.is_set()):
+            left = 1.0 if deadline is None else deadline - time.monotonic()
+            if left <= 0:
+                return
+            self._news.wait(min(1.0, left))
+            self._news.clear()  # (the loop checks again what it was for)
+
+    def _end_subagents(self) -> None:
+        """The run ended: its subagents still working stop (their reports are not needed), with a few
+        seconds to end their commands."""
+        with self._subagent_lock:
+            threads = list(self._subagent_runs.values())
+            self._subagent_runs.clear()
+            self._subagent_reports.clear()
+        for sub in list(self._subagents):
+            sub.request_stop()
+        end = time.monotonic() + 5
+        for thread in threads:  # (one waiting for an approval goes on when the sink closes)
+            thread.join(max(0.0, end - time.monotonic()))
+
+    def _subagent(self, name: str, task: str, read_only: bool, ids: tuple[int, int] = (0, 0)) -> str:
+        """One subagent: a fresh agent like this one runs *task*; returns its report for the model (its
+        task_complete summary). Its events are SWARM events tagged with *ids*' first, its number (START
+        and END frame them); the second, the number of the first subagent of its turn, groups those
+        started together."""
+        sink = SubagentSink(self, name, ids[0])
         sub = sink.agent = TempleAgent(
             api_base=self.base_url, model=self.model, api_key=self.api_key, show_thinking=self.show_thinking,
             command_timeout=self.command_timeout, max_prompt_len=self.max_prompt_len,
@@ -3934,8 +3998,9 @@ Rules:
         self._subagents.add(sub)
         started = time.monotonic()
         sink.emit("START", {"text": task, "read_only": read_only, "batch": ids[1]})
-        try:
-            status = "stopped" if self.stop_event.is_set() else sub.run(task)
+        try:  # (stopped before it began: this agent, or its run, which ended)
+            ended = self.stop_event.is_set() or self._subagent_runs.get(name) is not threading.current_thread()
+            status = "stopped" if ended else sub.run(task)
         finally:
             self._subagents.discard(sub)
             sub._cleanup()  # (its background jobs end with it)
@@ -3946,7 +4011,7 @@ Rules:
                           "text": report})
         cap = 3 * self.max_output_bytes
         report = report if len(report) <= cap else report[:cap] + "\n[... the rest of the report was cut]"
-        return f"Subagent {name} ({status}, {sub.step_count} steps) reports:\n{report or '(no report)'}"
+        return f"[Subagent {name} ({status}, {sub.step_count} steps) reports]\n{report or '(no report)'}"
 
     def _todo_reminder(self, calls: list[dict[str, Any]]) -> None:
         """Models tend to update their task list late and in batches: after
@@ -4165,6 +4230,7 @@ Rules:
                 if self.debug:
                     self._dump_conversation_history()
                 self._report_jobs()
+                self._report_subagents()
                 self._plan_switch()
                 self._drain_suggestions()
                 if self.on_step:
@@ -4219,6 +4285,9 @@ Rules:
                     self.save_session("output_limit")
                     continue
                 if not content.strip() and not message.get("tool_calls"):
+                    if self._subagents_busy:  # nothing to say: it waits for its subagents
+                        self._await_subagents(deadline)
+                        continue
                     # Nothing to store. A reasoning-only turn gets a nudge; a truly
                     # empty one is retried as is. Three in a row end the run.
                     empty_turns += 1
@@ -4244,8 +4313,9 @@ Rules:
                 # (unanswered) call on disk, closed as "not re-executed" on reload.
                 self.save_session("assistant_message")
                 # A text marker ends the run only in a turn without tool calls: the model must
-                # see their results first.
-                text_turn = not (calls or malformed)
+                # see their results first. While subagents work, such a turn waits for them.
+                waiting = not (calls or malformed) and self._subagents_busy
+                text_turn = not (calls or malformed or waiting)
                 loop_done = text_turn and bool(self.loop_iteration) and _has_marker(content, self.LOOP_COMPLETE_MARKER)
                 done = loop_done or (text_turn and _has_marker(content, self.COMPLETION_MARKER))
                 if calls or malformed:
@@ -4256,6 +4326,8 @@ Rules:
                         completed, status = ((False, "plan") if self.plan_pending
                                              else (True, "loop_complete" if loop_done else "complete"))
                         break
+                elif waiting:
+                    self._await_subagents(deadline)
                 elif not done:
                     self.conversation_history.append({"role": "user", "content": self._continuation_prompt()})
                     self.save_session("continuation_prompt")
@@ -4277,6 +4349,7 @@ Rules:
             if status in ("time_limit", "max_steps") and not self.stop_event.is_set():
                 self._final_answer(status)
         finally:
+            self._end_subagents()
             self.save_session("loop_terminated")
             self.sink.emit("SHUTDOWN", {"reason": "agent_loop_terminated", "steps": step, "completed": completed,
                                         "status": status, "result": self.final_summary,
@@ -4401,10 +4474,11 @@ class SwarmSink(EventSink):
 class SubagentSink(EventSink):
     """A subagent's sink (spawn_subagent): its events reach its caller's sink as SWARM events under its name
     and number (whole replies, not token streams: subagents run in parallel), the files it changes join the
-    caller's, its token usage is added up, and its approvals go to the caller's sink one at a time."""
+    caller's, its token usage is added up, and its approvals go to the caller's sink one at a time (the
+    caller's own included)."""
 
-    def __init__(self, parent: TempleAgent, name: str, approvals: threading.Lock, number: int = 0):
-        self.parent, self.name, self.approvals, self.number = parent, name, approvals, number
+    def __init__(self, parent: TempleAgent, name: str, number: int = 0):
+        self.parent, self.name, self.number = parent, name, number
         self.agent: TempleAgent | None = None
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
 
@@ -4421,7 +4495,9 @@ class SubagentSink(EventSink):
     def confirm(self, command: str, agent: str = "") -> str:
         if self.parent.auto_approve:  # (read live: F2 turns it on and off)
             return "y"
-        with self.approvals:
+        with self.parent._asking:
+            if self.agent and self.agent.stop_event.is_set():  # (its run ended while it waited)
+                return "n"
             return self.parent.sink.confirm(command, self.name)
 
 
@@ -7120,8 +7196,10 @@ if _TEXTUAL_AVAILABLE:
         ("Images", "read_file shows the agent images (PNG, JPEG, GIF, WebP); image paths in a prompt (typed, or a "
                    "file dropped on the terminal) are attached to it · for vision models: without one they are dropped"),
         ("Subagents", "the agent may hand side tasks (a search, a research) to subagents with a fresh context; "
-                      "several run in parallel · the Subagents tab (it opens when they start) shows them as a tree "
-                      "by the turn that started them, with their state, step and current command; a click on one "
+                      "they work in the background, several in parallel, while the agent goes on or waits for their "
+                      "reports (your messages reach it meanwhile) · the Subagents tab (it opens when they start) "
+                      "shows them as a tree by the turn that started them, with their state, step and current "
+                      "command; a click on one "
                       "(or ↑ ↓) shows its work below: its task, replies, commands with their output, and report "
                       "· /subagents off (or --subagents off) turns them off"),
         ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
@@ -7584,6 +7662,7 @@ if _TEXTUAL_AVAILABLE:
             self.thread: threading.Thread | None = None
             self._idle_callbacks: list = []
             self.phase, self._phase_since = "idle", time.monotonic()
+            self.resume_phase = "thinking"  # the phase an approval for a swarm agent or a subagent interrupted
             self.step, self.max_steps = 0, a.max_steps
             self.total_tokens, self.tok_rate = 0, 0.0
             self.retry_text = self.current_command = ""
@@ -7972,10 +8051,12 @@ if _TEXTUAL_AVAILABLE:
             self.subagent_pane.feed(s, event, p)
 
         def subagents_running(self) -> tuple[int, int]:
-            """(running, started) of the subagents of the latest turn that started some."""
+            """(running, started) of the subagents started since the first one still running (none: of the
+            latest turn that started some)."""
             subs = list(self.subs.values())
-            turn = [s for s in subs if s["batch"] == subs[-1]["batch"]] if subs else []
-            return sum(s["state"] == "running" for s in turn), len(turn)
+            first = next((s["batch"] for s in subs if s["state"] == "running"), subs[-1]["batch"] if subs else 0)
+            group = [s for s in subs if s["batch"] >= first]
+            return sum(s["state"] == "running" for s in group), len(group)
 
         def forget_subagents(self) -> None:
             """/clear: the Subagents pane goes with the conversation."""
@@ -8024,6 +8105,8 @@ if _TEXTUAL_AVAILABLE:
                 log.write_line("  type your answer in the prompt and press Enter", _C_DIM)
                 self.app._question_asked(self)
             elif kind == "APPROVAL_REQUEST":
+                if self.phase != "approval":
+                    self.resume_phase = self.phase  # (after a subagent's: the agent may be busy meanwhile)
                 self.set_phase("approval")
                 self.pending_approval, self.pending_agent = p.get("command", ""), p.get("agent", "")
                 self.app._approval_requested(self)
@@ -8510,7 +8593,10 @@ if _TEXTUAL_AVAILABLE:
                     tab.show_queued_suggestion(suggestion)  # the agent reads it after the turn's other calls
                 else:
                     tab.agent_log.write_outside_fold(lambda: tab.agent_log.write_line("  ✗ rejected", "#ffd75f"))
-                tab.set_phase(("subagents" if sub else "swarm") if agent else "running" if approved else "thinking")
+                if not agent:
+                    tab.set_phase("running" if approved else "thinking")
+                elif tab.phase == "approval":
+                    tab.set_phase(tab.resume_phase)
             said = "" if agent else next((_content_text(m.get("content")) for m in reversed(tab.agent.conversation_history)
                                           if m.get("role") == "assistant"), "")  # (its turn: the agent waits for this)
             screen = self._approval_screen = ApprovalScreen(tab.pending_approval, said,

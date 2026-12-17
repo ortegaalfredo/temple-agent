@@ -84,8 +84,9 @@ A similar session in the Norton Commander skin (`--norton`):
 - **Images** — `read_file` shows vision models images (screenshots,
   pictures), and image paths in a prompt are attached to it.
 - **Subagents** — the agent hands side tasks (a search through a large
-  codebase, a web research) to helpers with a fresh context, several in
-  parallel, and gets back only their reports (`--subagents off` turns them off).
+  codebase, a web research) to helpers with a fresh context, which work in
+  the background, several in parallel, while it goes on; it gets back only
+  their reports (`--subagents off` turns them off).
 - **Skills** — folders with a `SKILL.md` in `.agents/skills` or
   `.claude/skills` (the format Claude Code, Codex and OpenCode share) are
   listed to the agent, which follows one when a task matches.
@@ -692,10 +693,15 @@ cannot be shown.
 
 The agent can hand a self-contained side task to a **subagent** with
 `spawn_subagent(task, name, read_only)`: a fresh agent with the same tools,
-endpoint and settings but an empty context, whose final report is the tool's
-result. It keeps the agent's own context small: searching or reading much of
-a large codebase, researching a question on the web, a separate piece of
-work. Several subagents started in one turn run **in parallel**.
+endpoint and settings but an empty context. It keeps the agent's own context
+small: searching or reading much of a large codebase, researching a question
+on the web, a separate piece of work. Subagents work **in the background**,
+several in parallel: the tool returns at once, and each subagent's final
+report reaches the agent as a message when it ends. Meanwhile the agent goes
+on with other work, or ends its turn (a reply without tool calls) to wait for
+the reports; your messages reach it while it waits. It cannot finish
+(`task_complete`, or `present_plan` in plan mode) before their reports are
+in.
 
 - **In the TUI**, a **Subagents** tab opens in the right panel when they
   start: a tree of the subagents by the turn that started them (a click on a
@@ -719,8 +725,10 @@ work. Several subagents started in one turn run **in parallel**.
   searching, as plan mode does: its commands run in the same sandbox, each
   subagent with its own `$TMPDIR`. Subagents cannot start subagents or ask
   you questions.
-- Stopping (`F9`) or pausing the agent stops or pauses its subagents; their
-  background jobs end with them. Their tokens count in the tab's total.
+- Stopping (`F9`) or pausing the agent stops or pauses its subagents, and a
+  run that ends otherwise (an error, the step or time limit) stops the ones
+  still working; their background jobs end with them. Their tokens count in
+  the tab's total.
 
 `--subagents off`, or `/subagents off` in the TUI, turns them off.
 

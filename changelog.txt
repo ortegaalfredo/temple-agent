@@ -1,6 +1,24 @@
 Temple Agent changelog
 ======================
 
+3.3.5
+-----
+
+- TUI: keys typed while subagents ran were lost: their commands read the
+  keyboard (meant for --nogui, where you can answer a command's prompts)
+  and took the keys typed for the prompt, feeding them to the command. Only
+  the --nogui agent's own commands read the keyboard now.
+- Subagents work in the background: spawn_subagent returns at once, and
+  each report reaches the agent as a message when the subagent ends.
+  Meanwhile the agent goes on with other work, or ends its turn to wait; a
+  message from you wakes it at once. Before, it waited inside the tool call
+  until all of them ended, and so did your messages. task_complete (and
+  present_plan) is not accepted before their reports are in; a run that
+  ends otherwise (stop, error, step or time limit) stops the ones still
+  working.
+- Approvals stay one at a time when the agent and its subagents ask
+  together.
+
 3.3.4
 -----
 
