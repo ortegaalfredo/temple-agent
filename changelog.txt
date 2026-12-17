@@ -1,6 +1,25 @@
 Temple Agent changelog
 ======================
 
+3.3.4
+-----
+
+- TUI: Esc twice within a second empties the prompt (Ctrl+Z brings the text
+  back); a single Esc still closes the task list or a diff first.
+
+- Plan mode and read-only subagents: on Linux their commands run in a
+  Landlock sandbox where they write only to a private temporary directory in
+  memory ($TMPDIR, in /dev/shm, removed at the end) and cannot signal other
+  processes, so any command may run (with approval as usual): scripts,
+  loops, sed, pdftotext, a download to $TMPDIR. Writes elsewhere fail with
+  "Permission denied". Without Landlock, only read-only commands, web
+  searches and page fetches run, as before.
+- Read-only commands, which run without asking: a command whose words the
+  shell expands ($x, ${x:-y}, $'..', an unquoted glob or {a,b}) no longer
+  counts, since the check cannot see what it becomes: `find . {-delete,}`
+  passed as read-only and ran find . -delete without asking. tree -R (which
+  writes 00Tree.html files) asks too.
+
 3.3.3
 -----
 

@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.3"
+__version__ = "3.3.4"
 
 import argparse
 import asyncio
@@ -429,7 +429,7 @@ _READ_ONLY_COMMANDS = frozenset(
     "strings md5sum sha1sum sha256sum test [ true false git".split()
     + os.environ.get("AIC_READ_ONLY_COMMANDS", "").split())
 _READ_ONLY_DENY = {"find": ("-exec", "-ok", "-delete", "-fprint", "-fls"), "sort": ("-o", "--output", "--compress"),
-                   "rg": ("--pre", "--hostname-bin"), "tree": ("-o", "--output"),
+                   "rg": ("--pre", "--hostname-bin"), "tree": ("-o", "--output", "-R"),
                    "git": ("--output", "-O", "--open-files-in-pager", "--ext-diff")}
 _GIT_READ_ONLY = frozenset("status diff log show blame ls-files grep rev-parse describe shortlog branch".split())
 _GIT_BRANCH_LIST = frozenset("-a -r -v -vv --all --list --show-current".split())
@@ -449,11 +449,22 @@ def _read_only_words(words: list[str]) -> bool:
     return not any(a.startswith(deny) or (short and re.match(rf"-[^-]*[{short}]", a)) for a in args)
 
 
+# Quoted text, an escaped character, or what the shell expands outside quotes: $, a glob, {a,b}
+_SHELL_TEXT = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[$*?{]|\[(?!\s)""")
+
+
+def _expands(command: str) -> bool:
+    """Whether the shell expands part of *command* into text its words do not show: $x, ${x:-y}, $'..',
+    a glob, {a,b} (`find . {-delete,}` runs find . -delete). Double quotes keep $ only."""
+    return any(m.group()[0] in "$*?{[" or m.group()[0] == '"' and "$" in m.group()
+               for m in _SHELL_TEXT.finditer(command))
+
+
 def _pipelines(command: str) -> list[list[list[str]]] | None:
     """*command*'s pipelines (those of its lists: ;, &&, ||), each a list of its commands' words, when the
-    shell would run nothing else: no substitution, no redirection other than to /dev/null (or 2>&1), no
-    background job, no subshell. None when it cannot tell."""
-    if re.search(r"`|\$\(|<\(|>\(", command):
+    shell would run nothing else: no substitution or other expansion (see _expands), no redirection other
+    than to /dev/null (or 2>&1), no background job, no subshell. None when it cannot tell."""
+    if re.search(r"`|\$\(|<\(|>\(", command) or _expands(command):
         return None
     text = re.sub(r"(?<=\s)(?:\d|&)?>\s*/dev/null(?=\s|$|[;&|])|(?<=\s)\d?>&\d(?=\s|$|[;&|])", " ",
                   command.replace("\\\n", " ").replace("\n", ";"))
@@ -551,8 +562,9 @@ _EXIT_CODES = {"complete": 0, "loop_complete": 0, "plan": 0, "error": 1, "max_st
                "max_iterations": 2, "stopped": 130}
 # What runs without approval, for the model when nobody can approve (see _approval_note)
 _READ_ONLY_HINT = ("Read-only means reading, listing and searching files (cat, head, tail, grep, rg, find, ls, wc, "
-                   "diff, jq, git log/show/diff/grep, and pipelines of them) with no $(...) or backticks, no "
-                   "redirection to a file other than /dev/null and no background job. sed is not among them: "
+                   "diff, jq, git log/show/diff/grep, and pipelines of them) with no $ or backticks, no unquoted "
+                   "glob or {a,b}, no redirection to a file other than /dev/null and no background job. sed is not "
+                   "among them: "
                    "read part of a file (a long output's saved file too) with read_file, head, tail or grep.")
 
 
@@ -1369,9 +1381,8 @@ _SUBAGENT_SCHEMA = _tool(
     task={"type": "string", "description": "The complete brief: the goal, where to look, what to do and not do, and "
                                            "what to report back (e.g. file paths and line numbers, source URLs)"},
     name={"type": "string", "description": "A short label for it, e.g. find-auth-code"},
-    read_only={"type": "boolean", "description": "true: it may only read and search (read_file, read-only commands, "
-                                                 "web searches and page fetches), never change files (default "
-                                                 "false)"})
+    read_only={"type": "boolean", "description": "true: it may only read and search, never change files "
+                                                 "(default false)"})
 _SUBAGENT_NOTE = """
 
 **Subagent:** another agent (your caller) gave you this task and sees nothing of your work but your final report. Do the task, staying within it; when it is done, call task_complete with the report as its summary: everything the caller needs (findings with their sources: file paths and line numbers, URLs; what you changed and how you checked it, what you could not do), complete but concise."""
@@ -1473,6 +1484,8 @@ class TempleAgent:
         self.pane = ""  # the TUI's right-panel tab for this session (status, shell or tools)
         self._job_count = self._output_count = 0
         self._scratch: str | None = None  # temp dir for the cwd file, saved outputs and job logs
+        self._ro_layer: int | None = None  # while read-only, its commands' Landlock layer (see _read_only_layer)
+        self._ro_layer_tried = False
         self.command_env: dict[str, str] = {}  # added to its commands' environment (a swarm's TMPDIR and tag)
 
         self.conversation_history: list[dict[str, Any]] = []
@@ -2399,15 +2412,17 @@ Rules:
 
     def _plan_note(self) -> str:
         """Plan mode's limits, or a read-only subagent's, for the system prompt."""
+        if not self.no_writes:
+            return ""
+        limits = ("your commands run in a sandbox where writing files fails, except in $TMPDIR (a private temporary "
+                  "directory); edit_file and write_file are refused" if self._read_only_layer() is not None else
+                  "read_file, read-only commands, web searches and page fetches (`w3m -dump URL`, `curl -sL URL`) "
+                  "work; edit_file, write_file and every other command are refused")
         if self.planning:
             return f"""
 
-**Plan mode (ON):** the user wants to approve a plan before anything changes. Investigate first with read_file, read-only commands, web searches and page fetches (`w3m -dump URL`, `curl -sL URL`){' and read-only subagents' if self.subagents else ''}; edit_file, write_file and every other command are refused, so change nothing yet. When you know enough, call {self.PLAN_TOOL} with the plan, concise and concrete (what will change and how: files, commands, settings). If the user approves it, plan mode ends and you implement it; otherwise revise it from their feedback and present it again. A request that needs no changes (a question) you answer with task_complete."""
-        if self.read_only:
-            return ("\n\n**Read-only:** you may only read and search: read_file, read-only commands, web searches "
-                    "and page fetches (`w3m -dump URL`, `curl -sL URL`) work; edit_file, write_file and every other "
-                    "command are refused.")
-        return ""
+**Plan mode (ON):** the user wants to approve a plan before anything changes. Investigate first{' (read-only subagents can help)' if self.subagents else ''}: {limits}, so change nothing yet. When you know enough, call {self.PLAN_TOOL} with the plan, concise and concrete (what will change and how: files, commands, settings). If the user approves it, plan mode ends and you implement it; otherwise revise it from their feedback and present it again. A request that needs no changes (a question) you answer with task_complete."""
+        return f"\n\n**Read-only:** you may only read and search: {limits}."
 
     def _plan_switch(self) -> None:
         """/plan turned plan mode on or off since the model last heard: tell it."""
@@ -2423,16 +2438,20 @@ Rules:
         """The tool result of a call plan mode (or a read-only subagent) does not allow."""
         self._log(f"[{'PLAN' if self.planning else 'READ-ONLY'}] Refused: {what}", style="yellow")
         return ("Not run: " + ("plan mode is on" if self.planning else "you are read-only")
-                + ", so only read_file, read-only commands, web searches and page fetches work (no writes, builds, "
-                  "tests or installs). "
+                + (": files are not changed (no edit_file, write_file or background job). "
+                   if self._read_only_layer() is not None else
+                   ", so only read_file, read-only commands, web searches and page fetches work (no writes, builds, "
+                   "tests or installs). ")
                 + (f"Put this step in your plan and present it with {self.PLAN_TOOL}." if self.planning
                    else "Report what you would do instead."))
 
     def _sandbox_note(self) -> str:
         """The sandbox's limits (--sandbox-read/-write/-allow-ports/-disable-network), for the system prompt."""
-        write = ", ".join(self.sandbox_write if self.sandbox_write is not None
-                          else [self.sandbox_write_dir, "/tmp"]) + " and /dev"
-        if not self.sandbox_enabled:
+        read_only = self.no_writes and self._read_only_layer() is not None  # (its commands' own sandbox)
+        write = ("$TMPDIR (a private temporary directory)" if read_only else
+                 ", ".join(self.sandbox_write if self.sandbox_write is not None
+                           else [self.sandbox_write_dir, "/tmp"]) + " and /dev")
+        if not self.sandbox_enabled and not read_only:
             return (f"You are running inside an OS-level sandbox (currently disabled). When the sandbox is active, "
                     f"writes are restricted to {write}.")
         if not self.sandbox_custom:
@@ -2449,7 +2468,7 @@ Rules:
                f"network access only to TCP port{'s' * (len(ports) > 1)} {', '.join(map(str, ports))} (on any "
                f"host); connections to other ports fail")
         tmp = (" (temporary files: $TMPDIR, removed at exit)"  # (--sandbox-write's private one, or a swarm's)
-               if self.sandbox_write is not None
+               if self.sandbox_write is not None and not read_only
                and (self.command_env.get("TMPDIR") or os.environ.get("TMPDIR")) in self.sandbox_write else "")
         return (f"You are running inside an OS-level sandbox with these limits: you may WRITE only to {write}{tmp}; "
                 f"you may {reads}; you may execute programs anywhere; you have {net}. Anything outside these "
@@ -2506,7 +2525,8 @@ Rules:
         removed at exit; "" when none can be made."""
         if self._scratch is None:
             self._scratch = ""
-            for base in (self.command_env.get("TMPDIR"), None, "/tmp"):  # /tmp: a $TMPDIR outside the sandbox
+            for base in ("/dev/shm" if self.no_writes else None,  # (read-only, its commands' only writable place:
+                         self.command_env.get("TMPDIR"), None, "/tmp"):  # in memory) /tmp: a $TMPDIR outside the sandbox
                 with contextlib.suppress(OSError):
                     self._scratch = tempfile.mkdtemp(prefix="aic-", dir=base)
                     break
@@ -2533,13 +2553,31 @@ Rules:
         """Stop the background jobs still running and remove the scratch directory."""
         for proc, *_ in list(self.job_history.values()):
             self._kill_proc(proc)
+        if self._ro_layer is not None:
+            os.close(self._ro_layer)
+        self._ro_layer, self._ro_layer_tried = None, False
         if self._scratch:
             shutil.rmtree(self._scratch, ignore_errors=True)
+
+    def _read_only_layer(self) -> int | None:
+        """While plan mode or read-only: the Landlock ruleset (an fd) its commands apply before exec, leaving them
+        writing only to its scratch directory, their $TMPDIR (see _write_only_to). None where Landlock is not
+        available: then only what _is_read_only and _is_web_read accept runs."""
+        if not self._ro_layer_tried:
+            self._ro_layer_tried = True
+            scratch = self._scratch_dir()
+            self._ro_layer = _write_only_to(scratch) if scratch and not _IS_WINDOWS else None
+        return self._ro_layer
 
     def _execute_posix(self, command: str, cwd: str, cwd_file: str) -> tuple[str, int]:
         # Everything is prepared before the fork: other threads run in this process, so
         # the child only makes system calls (setting os.environ there takes libc's lock).
         env = {**os.environ, **_COMMAND_ENV, **self.command_env, "PWD": cwd, "AIC_CWD_FILE": cwd_file}
+        layer = self._read_only_layer() if self.no_writes else None
+        if layer is not None:  # read-only: it writes only to the scratch directory, its $TMPDIR
+            from py_landlock.landlock_sys import restrict_self
+            from py_landlock.prctl import set_no_new_privs
+            env["TMPDIR"] = self._scratch
         argv = [_POSIX_SHELL, "-c", _SHELL_PRELUDE + (_CWD_TRAP if cwd_file else "") + command]
         winsize = struct.pack("HHHH", 50, 200, 0, 0)  # a wide window: fewer wrapped lines
         try:
@@ -2553,6 +2591,9 @@ Rules:
                     fcntl.ioctl(0, termios.TIOCSWINSZ, winsize)
                 if _confine_command:
                     _confine_command()
+                if layer is not None:  # (it fails closed: an exception here and the command does not run)
+                    set_no_new_privs()
+                    restrict_self(layer, None)
                 os.execve(_POSIX_SHELL, argv, env)
             except BaseException as exc:
                 with contextlib.suppress(Exception):
@@ -3762,7 +3803,8 @@ Rules:
         """An execute_bash call through the approval gate; returns the tool result."""
         background = args.get("background") in (True, "true")  # some models send booleans as strings
         label = f"{command} &" if background else command
-        if self.no_writes and (background or not (_is_read_only(command) or _is_web_read(command))):
+        if self.no_writes and (background or not (self._read_only_layer() is not None or _is_read_only(command)
+                                                  or _is_web_read(command))):
             return self._plan_refusal(f"$ {label}")
         self.sink.emit("CMD_EXEC", {"command": label, "tool_call_id": tcid, "function_name": name})
         approved, suggestion = ((True, None) if self.auto_approve_reads and not background
@@ -7038,7 +7080,8 @@ if _TEXTUAL_AVAILABLE:
 
     _HELP = (
         ("Prompt", "Enter sends · Ctrl+J or Shift+Enter adds a line · ↑/↓ browse history at the first/last line · "
-                   "Ctrl+R searches history · Tab completes /commands · typing while the agent works steers it"),
+                   "Ctrl+R searches history · Tab completes /commands · Esc twice empties it (Ctrl+Z undoes) · "
+                   "typing while the agent works steers it"),
         ("Mouse", "drag selects text (copied automatically) · double-click selects a word, triple-click a line · "
                   "right-click copies the selection, or pastes · middle-click pastes · the wheel scrolls · "
                   "drag the bar between the panels to resize them, double-click it to even them · "
@@ -8192,6 +8235,7 @@ if _TEXTUAL_AVAILABLE:
             self.tab: AgentTab | None = None  # the one on screen
             self._approval_screen: ApprovalScreen | None = None
             self._last_clear = 0.0
+            self._escape_armed = 0.0  # when an Esc in the prompt asked for a second one, which empties it
             self._last_close: tuple = (None, 0.0)
             self._last_status = self._last_tabs = self._last_panes = None
             self._ctx_cache = (None, 0)
@@ -8948,12 +8992,21 @@ if _TEXTUAL_AVAILABLE:
                 panel.show(list(self.agent.todos))
 
         def action_escape(self) -> None:
-            """Esc slides the task list shut, or rolls up the diff open on the Status tab."""
-            panel = self.query_one(TodoPanel)
+            """Esc slides the task list shut, or rolls up the diff open on the Status tab; else, pressed twice
+            within a second in the prompt, it empties the prompt (Ctrl+Z brings the text back)."""
+            panel, prompt, armed = self.query_one(TodoPanel), self.prompt, self._escape_armed
+            self._escape_armed = 0.0
             if panel.shown:
                 panel.hide()
-            elif self.tab.pane == "status":
-                self.tab.status.close_diff()
+            elif self.tab.pane == "status" and self.tab.status.close_diff():
+                pass
+            elif self.focused is prompt and prompt.text:
+                if time.monotonic() - armed < 1:
+                    prompt.clear()
+                    self.notify("Prompt cleared: Ctrl+Z brings it back.", timeout=2)
+                else:
+                    self._escape_armed = time.monotonic()
+                    self.notify("Esc again clears the prompt.", timeout=1)
 
         def sync_todo_panel(self, todos: list | None = None) -> None:
             """Keep an open task list in step with the current tab's (closed when it has none)."""
@@ -9300,6 +9353,35 @@ def _landlock(read: list[str] | None, write: list[str], signals: bool = True):
           | AccessFs.REFER | AccessFs.REMOVE_FILE | AccessFs.REMOVE_DIR)                     # between directories)
     ll.add_path_rule("/dev", "/dev/pts", "/dev/tty", access=AccessFs.IOCTL_DEV)
     return ll
+
+
+def _write_only_to(path: str) -> int | None:
+    """A Landlock ruleset (an fd, close-on-exec), not applied yet: a process under it (on top of any other
+    sandbox) writes only to the directory *path* and the terminal (/dev/null, /dev/tty, /dev/pts), and
+    signals only the processes it starts. A read-only agent's commands apply it. None without Landlock."""
+    try:
+        from py_landlock import AccessFs, Scope
+        from py_landlock.abi import get_supported_fs, get_supported_scope
+        from py_landlock.landlock_sys import PathBeneathAttr, RulesetAttr, add_rule, create_ruleset, get_abi_version
+        abi = get_abi_version()
+        writes = int(get_supported_fs(abi)) & ~int(AccessFs.EXECUTE | AccessFs.READ_FILE | AccessFs.READ_DIR
+                                                   | AccessFs.IOCTL_DEV)
+        fd = create_ruleset(RulesetAttr(writes, 0, int(get_supported_scope(abi)) & int(Scope.SIGNAL)))
+    except Exception:  # (not Linux, no py-landlock, a kernel without Landlock)
+        return None
+    try:
+        for target in (path, "/dev/null", "/dev/tty", "/dev/pts"):
+            if target == path or os.path.exists(target):
+                rule = os.open(target, os.O_PATH | os.O_CLOEXEC)
+                try:  # (a device takes only file rights)
+                    add_rule(fd, PathBeneathAttr(writes if target == path
+                                                 else writes & int(AccessFs.WRITE_FILE | AccessFs.TRUNCATE), rule))
+                finally:
+                    os.close(rule)
+    except Exception:
+        os.close(fd)
+        return None
+    return fd
 
 
 def enable_sandbox(read: list[str] | None = None, write: list[str] | None = None,

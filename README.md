@@ -475,6 +475,7 @@ controls, so they are **not** added to prompt history:
 | `Ctrl+J` / `Shift+Enter` | Insert a new line in the prompt. |
 | `Up` / `Ctrl+P`, `Down` / `Ctrl+N` | Previous / next prompt in history (when the cursor is on the first / last line). |
 | `Ctrl+R` | Reverse incremental search over prompt history. |
+| `Esc` `Esc` | Empty the prompt (twice within a second; `Ctrl+Z` brings the text back). A single `Esc` still closes the task list or a diff first. |
 | `Tab` | Complete a `/command`; otherwise move to the next pane. |
 | `F1` | Help: the current endpoint, model and settings, then the keys and commands. |
 | `F2` | Toggle auto-approve. |
@@ -565,8 +566,10 @@ Commands that only read run without asking: every command of the pipeline or
 list must be one of `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `find`,
 `cd`, `pwd`, `echo`, `stat`, `du`, `diff`, `sort`, `uniq`, `cut`, `jq`,
 `git status/diff/log/show/blame/ls-files/grep`, ... (extend the list with
-`$AIC_READ_ONLY_COMMANDS`), with no `$(...)`, backticks, redirection other
-than to `/dev/null`, background `&`, or writing option (`find -exec/-delete`,
+`$AIC_READ_ONLY_COMMANDS`), with no `$` or backticks, no unquoted glob or
+`{a,b}` (the shell would expand them into words the check cannot see:
+`find . {-delete,}` is `find . -delete`), no redirection other than to
+`/dev/null`, background `&`, or writing option (`find -exec/-delete`,
 `sort -o`, ...). Anything else asks. `read_file` runs without asking too.
 `--confirm-reads` turns this off, so every call asks.
 
@@ -632,12 +635,15 @@ ends the run as usual.
 
 With `--plan`, or `/plan` in the TUI (per tab; `/plan TASK` turns it on and
 starts the task), the agent investigates before it changes anything:
-`read_file`, the read-only commands, web searches, pages fetched to stdout
-(`w3m -dump URL`, `curl -sL URL`, `wget -qO- URL`, optionally piped into
-`w3m -dump -T text/html` and read-only commands such as `head` or `grep`,
-and joined with read-only commands: `cd DIR && …`) and read-only subagents work;
-`edit_file`, `write_file`, background jobs and every other command are
-refused, even with auto-approve on. When it knows enough it calls
+`read_file`, commands and read-only subagents work, but on Linux its
+commands run in a Landlock sandbox where they can write only to a private
+temporary directory in memory (`$TMPDIR`, in `/dev/shm`, removed at the end)
+and cannot signal other processes: any write elsewhere fails with
+"Permission denied". They still ask for approval as usual (a command can
+change things over the network). Without Landlock only the read-only
+commands, web searches and pages fetched to stdout run (`curl -sL URL |
+w3m -dump -T text/html | head`, ...). `edit_file`, `write_file` and
+background jobs are refused, even with auto-approve on. When it knows enough it calls
 `present_plan` with its plan (the goal, what will change and how, the steps, how
 it will verify them), and you are asked to approve it, **even with
 auto-approve on**, since reviewing the plan is the point:
@@ -710,7 +716,9 @@ work. Several subagents started in one turn run **in parallel**.
 - Their approvals go through the same gate, one at a time, the dialog naming
   the subagent; auto-approve covers them too.
 - `read_only: true` (forced in plan mode) limits one to reading and
-  searching. Subagents cannot start subagents or ask you questions.
+  searching, as plan mode does: its commands run in the same sandbox, each
+  subagent with its own `$TMPDIR`. Subagents cannot start subagents or ask
+  you questions.
 - Stopping (`F9`) or pausing the agent stops or pauses its subagents; their
   background jobs end with them. Their tokens count in the tab's total.
 

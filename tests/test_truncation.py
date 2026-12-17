@@ -2754,6 +2754,42 @@ class TestRunner:
         for name, ok in results.items():
             self.check(f"tui ask: {name}", ok, repr(results) if not ok else "")
 
+    def test_tui_prompt_escape(self):
+        """Esc twice within a second empties the prompt; Ctrl+Z brings the text back."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui prompt escape: skipped (textual missing)", True)
+            return
+        import asyncio
+        args = argparse.Namespace(
+            api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=True,
+            no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=10,
+            debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
+            request=[], session_file="", instance_number=1, session_msg="[SESSION] off",
+            sandbox_enabled=False, sandbox_msg="[SANDBOX] off", sandbox_write_dir=os.getcwd(),
+            loop="", max_iterations=10, verify="", confirm_reads=False)
+
+        async def scenario():
+            app = aic.CommanderApp(args, aic.PromptHistory(None))
+            results = {}
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.2)
+                prompt = app.prompt
+                await pilot.press(*"a draft")
+                await pilot.press("escape")
+                results["one Esc keeps the text"] = prompt.text == "a draft"
+                await pilot.press("escape")
+                results["a second one empties the prompt"] = prompt.text == ""
+                await pilot.press("ctrl+z")
+                results["Ctrl+Z brings it back"] = prompt.text == "a draft"
+                await pilot.press("escape")
+                await pilot.pause(1.1)
+                await pilot.press("escape")
+                results["two a second apart do not"] = prompt.text == "a draft"
+            return results
+
+        for name, ok in asyncio.run(scenario()).items():
+            self.check(f"tui prompt escape: {name}", ok)
+
     def test_tui_status(self):
         """The Status tab: changed files (file tools and, via git, commands) with
         diffs, jobs, the context, folding, tab badges, the session and /clear."""
@@ -3323,8 +3359,10 @@ class TestRunner:
         ro = aic._is_read_only
         safe = ["ls -la", "git status", "grep -rn 'a|b' src | head -5", "cat x 2>/dev/null || echo none",
                 "cd sub && ls", "find . -name '*.py'", "git log --oneline -5", "sort a | uniq -c",
-                "wc -l a b 2>&1", "git branch -a"]
+                "wc -l a b 2>&1", "git branch -a", "[ -f x ] && cat x", "cat ~/.bashrc", "echo '$HOME'"]
         unsafe = ["rm x", "ls > out", "ls >| out", "echo $(rm x)", "cat `x`", "ls; rm -rf x", "ls\nrm x",
+                  "find . {-delete,}", "find . $'-delete'", "echo -delete; find . $_", "find . ${X:--delete}",
+                  "rg {--pre=sh,} x .", "uniq a*", "ls *.py", 'grep x "$f"', "tree -R -H . -L 1",
                   "find . -delete", "find . -exec rm {} +", "git push", "git branch -D x", "sort -o out x",
                   "./ls", "FOO=1 ls", "ls &", "uniq a b", "cat a#b; rm x", "ls | sh", "tee x", "python3 -c 1",
                   "git -c core.pager=x log", "git diff --output=x", "cat <(rm x)", "'unterminated", "",
@@ -3345,6 +3383,34 @@ class TestRunner:
             c.run("look")
             self.check(f"read-only: {'only writes ask' if reads else '--confirm-reads asks for all'}",
                        asked == expected, repr(asked))
+
+    def test_read_only_sandbox(self):
+        """Plan mode and read-only subagents: with Landlock any command runs, writing only to the agent's
+        $TMPDIR (in /dev/shm); without it, only what _is_read_only and _is_web_read accept."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self.make_commander(read_only=True)
+            c.cwd = c.start_cwd = tmp
+            run = lambda command: c._run_command("t", "execute_bash", command, {}, [])  # noqa: E731
+            if c._read_only_layer() is not None:
+                wrote = run('touch x; echo in-tmp > "$TMPDIR/y" && cat "$TMPDIR/y"')
+                self.check("read-only sandbox: any command runs, writing only to its $TMPDIR",
+                           "Permission denied" in wrote and "in-tmp" in wrote and not os.listdir(tmp)
+                           and c._scratch.startswith("/dev/shm/")
+                           and "n1\nn2" in run("for i in 1 2; do echo n$i; done"), repr(wrote))
+                self.check("read-only sandbox: the prompt says so", "except in $TMPDIR" in c.get_system_prompt())
+                scratch = c._scratch
+                c._cleanup()
+                self.check("read-only sandbox: its $TMPDIR goes with it", not os.path.exists(scratch))
+        original = aic._write_only_to
+        aic._write_only_to = lambda path: None
+        try:
+            c = self.make_commander(read_only=True)
+            self.check("read-only sandbox: without Landlock, only read-only commands run",
+                       c._run_command("t", "execute_bash", "touch x", {}, []).startswith("Not run: you are read-only")
+                       and "read-only commands, web searches" in c.get_system_prompt())
+        finally:
+            aic._write_only_to = original
 
     def test_todo_reminder(self):
         """A task list left unchanged for TODO_REMINDER_STEPS steps of tool calls gets a
@@ -4151,9 +4217,10 @@ class TestRunner:
             results = [m["content"] for m in c.conversation_history if m["role"] == "tool"]
             self.check("plan: present_plan is offered and the prompt says plan mode",
                        "present_plan" in tools(fake.calls[0]) and "Plan mode (ON)" in fake.calls[0]["messages"][0]["content"])
-            self.check("plan: writes and other commands are refused",
-                       results[0].startswith("Not run: plan mode is on") and results[1].startswith("Not run: plan mode")
-                       and not os.path.exists(target) or open(target).read() == "done", repr(results[:2]))
+            self.check("plan: file tools are refused; a command cannot write (sandboxed, or refused without Landlock)",
+                       results[0].startswith("Not run: plan mode is on")
+                       and (results[1].startswith("Not run: plan mode") or "Permission denied" in results[1])
+                       and open(target).read() == "done", repr(results[:2]))
             self.check("plan: read-only commands run", "Command executed with exit code 0" in results[2], results[2])
             self.check("plan: the approval is asked even with auto-approve", asked == [f"present_plan\n\n{plan_text}"],
                        repr(asked))
@@ -4927,6 +4994,7 @@ def main():
     runner.test_tui_rejection_suggestion()
     runner.test_tui_ask()
     runner.test_tui_status()
+    runner.test_tui_prompt_escape()
     runner.test_git_changes_many_untracked()
     runner.test_git_changes_staged_rename()
     runner.test_model_choice()
@@ -4939,6 +5007,7 @@ def main():
     runner.test_headless_cli()
     runner.test_shell_and_cwd()
     runner.test_read_only_commands()
+    runner.test_read_only_sandbox()
     runner.test_todo_and_task_complete()
     runner.test_limits_end_with_an_answer()
     runner.test_nobody_to_approve()
