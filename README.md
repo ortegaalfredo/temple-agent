@@ -634,7 +634,8 @@ With `--plan`, or `/plan` in the TUI (per tab; `/plan TASK` turns it on and
 starts the task), the agent investigates before it changes anything:
 `read_file`, the read-only commands, web searches, pages fetched to stdout
 (`w3m -dump URL`, `curl -sL URL`, `wget -qO- URL`, optionally piped into
-read-only commands such as `head` or `grep`) and read-only subagents work;
+`w3m -dump -T text/html` and read-only commands such as `head` or `grep`,
+and joined with read-only commands: `cd DIR && …`) and read-only subagents work;
 `edit_file`, `write_file`, background jobs and every other command are
 refused, even with auto-approve on. When it knows enough it calls
 `present_plan` with its plan (the goal, what will change and how, the steps, how

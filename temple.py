@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.2"
+__version__ = "3.3.3"
 
 import argparse
 import asyncio
@@ -449,12 +449,12 @@ def _read_only_words(words: list[str]) -> bool:
     return not any(a.startswith(deny) or (short and re.match(rf"-[^-]*[{short}]", a)) for a in args)
 
 
-def _is_read_only(command: str) -> bool:
-    """True when every command of *command*'s pipelines and lists only reads:
-    no substitution, no redirection other than to /dev/null, no background
-    job. Anything it cannot tell is not read-only."""
+def _pipelines(command: str) -> list[list[list[str]]] | None:
+    """*command*'s pipelines (those of its lists: ;, &&, ||), each a list of its commands' words, when the
+    shell would run nothing else: no substitution, no redirection other than to /dev/null (or 2>&1), no
+    background job, no subshell. None when it cannot tell."""
     if re.search(r"`|\$\(|<\(|>\(", command):
-        return False
+        return None
     text = re.sub(r"(?<=\s)(?:\d|&)?>\s*/dev/null(?=\s|$|[;&|])|(?<=\s)\d?>&\d(?=\s|$|[;&|])", " ",
                   command.replace("\\\n", " ").replace("\n", ";"))
     try:
@@ -462,71 +462,89 @@ def _is_read_only(command: str) -> bool:
         lex.whitespace_split, lex.commenters = True, ""  # a '#' mid-word is no comment to the shell
         tokens = list(lex)
     except ValueError:
-        return False
-    words: list[str] = []
+        return None
+    pipelines, pipeline, words = [], [], []
     for token in tokens + [";"]:
         if token in ("|", "||", "&&", ";"):
-            if words and not _read_only_words(words):
-                return False
+            if words:
+                pipeline.append(words)
+            elif token == "|":  # (a pipe from nothing)
+                return None
+            if token != "|" and pipeline:
+                pipelines.append(pipeline)
+                pipeline = []
             words = []
         elif token and set(token) <= set("();<>|&"):
-            return False
+            return None
         else:
             words.append(token)
-    return bool(tokens)
+    return pipelines if tokens else None
 
 
-# Page fetches to stdout plan mode allows: (flags alone, flags taking a value); wget's -O only as "-"
-_FETCH_FLAGS = {"curl": (r"-[sSLfIik]+|--(silent|show-error|location|fail|compressed|head|include)",
-                         r"-m|--max-time|-A|--user-agent"),
-                "wget": (r"-q|-qO-|-O-|--quiet|-nv", r"-O|-T|--timeout|-U|--user-agent"),
-                "w3m": (r"-dump", r"-cols")}
+def _is_read_only(command: str) -> bool:
+    """True when every command of *command*'s pipelines and lists only reads (see _pipelines). Anything it
+    cannot tell is not read-only."""
+    pipelines = _pipelines(command)
+    return pipelines is not None and all(_read_only_words(words) for pipeline in pipelines for words in pipeline)
 
 
-def _web_words(words: list[str]) -> bool:
-    """One command that only reads the web: the ddgr search the system prompt shows, or one http(s) page
-    fetched to stdout with _FETCH_FLAGS."""
+# Web reads to stdout plan mode allows: (flags alone, flags taking a value); wget's -O only as "-". ddgr's
+# exclude -j and --url-handler, which open a result with a program.
+_FETCH_FLAGS = {"curl": (r"-[sSLfIik]+|--(silent|show-error|location|fail|compressed|head|include|insecure)",
+                         r"-m|--max-time|--connect-timeout|-A|--user-agent"),
+                "wget": (r"-q|-qO-|-O-|--quiet|-nv|--no-verbose",
+                         r"-q?O|--output-document|-T|--timeout|-t|--tries|-U|--user-agent"),
+                "w3m": (r"-dump", r"-cols|-T"),
+                "ddgr": (r"--json|-x|--expand|-C|--nocolor|--np|--noprompt|--unsafe|--noua",
+                         r"-n|--num|-r|--reg|-t|--time|-w|--site")}
+
+
+def _web_words(words: list[str], piped: bool = False) -> bool:
+    """One command that only reads the web, to stdout: a ddgr search, or one http(s) page fetched with
+    _FETCH_FLAGS; *piped* (fed by a |): w3m -dump turning the page it is given into text."""
     name, args = os.path.basename(words[0]), words[1:]
-    if name.startswith("python"):
-        return len(args) > 2 and args[:2] == ["-m", "ddgr"]
-    urls = [a for a in args if re.match(r"https?://", a)]
-    if name not in _FETCH_FLAGS or len(urls) != 1:
+    if name.startswith("python") and args[:2] == ["-m", "ddgr"]:
+        name, args = "ddgr", args[2:]
+    if name not in _FETCH_FLAGS:
         return False
-    flags, (single, valued) = [a for a in args if a not in urls], _FETCH_FLAGS[name]
-    i, to_stdout = 0, name != "wget"
-    while i < len(flags):
-        if re.fullmatch(single, flags[i]):
-            to_stdout |= flags[i].endswith("O-")
-        elif re.fullmatch(valued, flags[i]) and i + 1 < len(flags) and (flags[i] != "-O" or flags[i + 1] == "-"):
-            to_stdout |= flags[i] == "-O"
-            i += 1
-        else:
-            return False
+    (single, valued), to_stdout, rest, i = _FETCH_FLAGS[name], name != "wget", [], 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith("-") or a == "-":
+            rest.append(a)
+        elif re.fullmatch(single, a):
+            to_stdout |= a.endswith("O-")
+        else:  # a flag and its value: -X V, --xx V, --xx=V or -XV
+            flag, value = (a.split("=", 1) if a.startswith("--") and "=" in a
+                           else (a, None) if a.startswith("--") or re.fullmatch(valued, a) else (a[:2], a[2:]))
+            if value is None and i + 1 < len(args):
+                i += 1
+                value = args[i]
+            output = flag in ("-O", "-qO", "--output-document")  # (wget's file to write)
+            if not re.fullmatch(valued, flag) or value is None or output and value != "-":
+                return False
+            to_stdout |= output
         i += 1
-    return to_stdout and (name != "w3m" or "-dump" in flags)
+    if piped:
+        return name == "w3m" and not rest and "-dump" in args
+    if name == "ddgr":
+        return bool(rest)
+    return (to_stdout and len(rest) == 1 and rest[0].startswith(("http://", "https://"))
+            and (name != "w3m" or "-dump" in args))
 
 
 def _is_web_read(command: str) -> bool:
-    """A web search or page fetch (see _web_words), alone or piped into read-only commands (| head, | grep):
-    plan mode and read-only subagents may run it, with approval as usual."""
-    if re.search(r"`|\$\(|<\(|>\(", command):
-        return False
-    try:
-        lex = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
-        lex.whitespace_split, lex.commenters = True, ""
-        tokens = list(lex)
-    except ValueError:
-        return False
-    segments, words = [], []
-    for token in tokens + ["|"]:
-        if token == "|" and words:
-            segments.append(words)
-            words = []
-        elif set(token) <= set("();<>|&"):  # (any other operator, or an empty segment)
+    """Web searches and page fetches (see _web_words), alone or piped into read-only commands and w3m
+    (| w3m -dump -T text/html | head), in lists with read-only commands (cd DIR && ...; ... || true): plan
+    mode and read-only subagents may run them, with approval as usual."""
+    pipelines, fetches = _pipelines(command) or [], 0
+    for first, *rest in pipelines:
+        web = _web_words(first)
+        if not (web or _read_only_words(first)) or not all(
+                _read_only_words(words) or web and _web_words(words, piped=True) for words in rest):
             return False
-        else:
-            words.append(token)
-    return _web_words(segments[0]) and all(_read_only_words(seg) for seg in segments[1:])
+        fetches += web
+    return fetches > 0
 
 # Process exit status per run()/run_loop() outcome (--nogui).
 _EXIT_CODES = {"complete": 0, "loop_complete": 0, "plan": 0, "error": 1, "max_steps": 2, "time_limit": 2,

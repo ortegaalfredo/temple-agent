@@ -4214,7 +4214,18 @@ class TestRunner:
                                         "curl https://a.org | sort -o out", "curl https://a.org?a=1&b=2",
                                         "wget https://a.org", "wget -O out https://a.org", "w3m https://a.org",
                                         "curl file:///etc/passwd", "curl https://a.org https://b.org",
-                                        "curl https://a.org; rm x", "curl https://a.org || true", "| head"])))
+                                        "curl https://a.org; rm x", "curl https://a.org && rm x", "| head"])))
+        self.check("plan: web reads piped into w3m, in lists with read-only commands",
+                   all(map(ws, ["cd /tmp && python3 -m ddgr --json -n 10 'a b' 2>/dev/null | head -c 4000",
+                                "wget -qO- --timeout=30 https://a.org | w3m -dump -T text/html 2>/dev/null | head",
+                                "which w3m 2>/dev/null; echo ---; curl -sL -m30 https://a.org | w3m -dump -T text/html",
+                                "w3m -dump -T text/html https://a.org | head", "curl https://a.org || true",
+                                "python3 -m ddgr --json -n10 -t m --site=a.org x"]))
+                   and not any(map(ws, ["curl https://a.org | w3m -T text/html", "echo x | w3m -dump -T text/html",
+                                        "curl https://a.org | w3m -dump -o x=1", "ls; cat x", "python3 -m ddgr -j x",
+                                        "python3 -m ddgr --url-handler=sh x", "python3 -m ddgr --json",
+                                        "wget -qO- --output-document=out https://a.org", "wget -qOout https://a.org",
+                                        "curl https://a.org | | head"])))
         c, fake = self.make_fake_commander([self._done(), self._done(), self._done()], persist_history=True)
         c.run("one")
         c.plan_mode = True

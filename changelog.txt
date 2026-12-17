@@ -1,6 +1,17 @@
 Temple Agent changelog
 ======================
 
+3.3.3
+-----
+
+- Plan mode and read-only subagents refused web reads in the forms agents
+  write: a search or page fetch now also runs piped into w3m (curl -sL URL |
+  w3m -dump -T text/html | head), in lists with read-only commands (cd DIR
+  && ..., ...; echo ---, ... || true), with 2>/dev/null or 2>&1, and with
+  --flag=value or -XV options (wget --timeout=30, ddgr -n10).
+- The ddgr search allowed there takes only its search options: -j and
+  --url-handler, which open a result with a program, are refused.
+
 3.3.2
 -----
 
