@@ -1678,6 +1678,13 @@ class TestRunner:
                    clean("10%\r50%\r100%\ndone\n") == "100%\ndone\n", repr(clean("10%\r50%\r100%\ndone\n")))
         self.check("clean: CRLF normalized", clean("x\r\ny\r\n") == "x\ny\n")
         self.check("clean: overstrike removed", clean("b\x08bo\x08ol\x08ld") == "bold")
+        for name, raw, want in (
+                ("a line erased, then drawn again (pip, npm, cargo)", "Get 10%\r\x1b[KGet 50%\r\x1b[KDone\n", "Done\n"),
+                ("erased whole, the cursor sent to column 1", "fetching metadata\x1b[2K\x1b[1Gadded 3\n", "added 3\n"),
+                ("a shorter text that erases the rest", "Counting: 100%\rDone\x1b[K\n", "Done\n"),
+                ("a shorter text that does not", "12345\rab\n", "ab345\n"),
+                ("a counter that backs up", "10%\b\b\b20%\b\b\b30%\n", "30%\n")):
+            self.check(f"clean: {name}", clean(raw) == want, repr(clean(raw)))
         c = self.make_commander()
         out, code = c.execute_bash_command("printf 'a\\033[32mgreen\\033[0m\\n'; printf '1\\r2\\r3\\n'")
         self.check("execute: output is model-friendly", out == "agreen\n3\n", repr(out))
@@ -1697,6 +1704,10 @@ class TestRunner:
             self.check("timeout: raises CommandTimeoutError", False)
         except aic.CommandTimeoutError as exc:
             self.check("timeout: partial output kept", "before-timeout" in exc.output, repr(exc.output))
+        try:
+            c.execute_bash_command("trap 'echo last words; exit 3' TERM; while :; do sleep 0.05; done")
+        except aic.CommandTimeoutError as exc:
+            self.check("timeout: so is what it prints as it is stopped", "last words" in exc.output, repr(exc.output))
 
     def test_process_response_argument_shapes(self):
         c = self.make_commander()
@@ -2790,6 +2801,355 @@ class TestRunner:
         for name, ok in asyncio.run(scenario()).items():
             self.check(f"tui prompt escape: {name}", ok)
 
+    @staticmethod
+    def _tui_args(**overrides):
+        return argparse.Namespace(**{**dict(
+            api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=True,
+            no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=10,
+            debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
+            request=[], session_file="", instance_number=1, session_msg="[SESSION] off",
+            sandbox_enabled=False, sandbox_msg="[SANDBOX] off", sandbox_write_dir=os.getcwd(),
+            loop="", max_iterations=10, verify="", confirm_reads=False), **overrides})
+
+    def test_tui_small_fixes(self):
+        """A one-line ``` is no code block; a prompt may start with a path; a mistyped command comes back to be
+        corrected; /settings with another model forgets what the old one refused and its smaller window; F7
+        zooms the pane with the focus; the options' help; Ctrl+F while the log grows and is trimmed."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui fixes: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+
+        async def scenario(tmp):
+            app = aic.CommanderApp(self._tui_args(), aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.2)
+                tab, log = app.tab, app.tab.agent_log
+                tab.agent.task_summary_enabled = False
+                tab.agent.client = fake_openai.FakeOpenAIClient([self._done("ok\nTASKCOMPLETE")])
+                tab.write_answer("Run this:\n```pip install x```\n**bold** after")
+                r["```code``` on one line opens no code block"] = "pip install x\nbold after" in log.plain_text
+
+                shot = os.path.join(tmp, "a shot.txt")
+                with open(shot, "w") as f:
+                    f.write("x")
+                app._submit(f"{tmp}/nothing.txt what is this?")
+                await pilot.pause(0.5)
+                r["a prompt that starts with a path is a request"] = (
+                    "Unknown command" not in log.plain_text
+                    and any("what is this?" in str(m.get("content")) for m in tab.agent.conversation_history))
+                exists, os.path.exists = os.path.exists, lambda path: True
+                try:
+                    r["a lone / is none, and a command wins over a folder of its name"] = (
+                        [app._is_path(word) for word in ("/", "/session", "/Tab", "/home")] == [False, False, False, True])
+                finally:
+                    os.path.exists = exists
+                app.prompt.set_text("/sesion")
+                app.prompt.focus()
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                r["a mistyped command is named, and back in the prompt"] = (
+                    "Unknown command /sesion (did you mean /session?)" in log.plain_text and app.prompt.text == "/sesion")
+                app.prompt.set_text("")
+
+                agent = tab.agent
+                agent._images_rejected = True
+                aic._CONTEXT_WINDOWS[(agent.base_url, agent.model)] = 32768
+                agent._fit_context_window()
+                fitted = agent.max_prompt_len
+                app.action_settings()
+                await pilot.pause(0.1)
+                shown = app.screen.query_one("#set-max_prompt_len", aic.Input).value
+                app.screen.query_one("#set-model", aic.Input).value = "other-model"
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                r["another model: images again, and the context length asked for"] = (
+                    (fitted, shown, agent.max_prompt_len, agent._images_rejected) == (32768, "80000", 80000, False))
+
+                for name, pane in (("help", tab.help), ("status", tab.status), ("tools", tab.console_log)):
+                    app.show_pane(name)
+                    await pilot.pause(0.05)
+                    pane.focus()
+                    await pilot.press("f7")
+                    await pilot.pause(0.05)
+                    r[f"F7 zooms the {name} pane when it has the focus"] = app.screen.maximized is pane
+                    await pilot.press("f7")
+                    await pilot.pause(0.05)
+                r["no %% in the options' help"] = not any("%%" in text for _, text in aic.HelpPane._options())
+
+                tools = tab.console_log
+                tools.clear()
+                tools.max_lines = 60
+                for i in range(50):
+                    tools.write_line(f"needle {i}")
+                app.show_pane("tools")
+                tools.focus()
+                await pilot.press("ctrl+f", *"needle")
+                await pilot.pause(0.1)
+                find, seen = app.query_one(aic.FindBar), []
+                line = lambda: tools._lines[find._at[0] - tools._dropped].plain  # noqa: E731
+                seen.append((line(), find.border_subtitle.split()[0]))
+                for i in range(50, 120):  # more matches come, and the oldest lines go
+                    tools.write_line(f"needle {i}")
+                await pilot.press("up")
+                seen.append((line(), find.border_subtitle.split()[0]))
+                await pilot.press("down", "down")
+                seen.append((line(), find.border_subtitle.split()[0]))
+                count = len(tools._lines) - 1
+                first = 120 - count  # the oldest one left
+                want = [("needle 49", "50/50"), ("needle 119", f"{count}/{count}"), (f"needle {first + 1}", f"2/{count}")]
+                r["Ctrl+F steps through the log as it is now"] = seen == want or first <= 49 and seen == [
+                    ("needle 49", "50/50"), ("needle 48", f"{49 - first}/{count}"), ("needle 50", f"{51 - first}/{count}")]
+                if not r["Ctrl+F steps through the log as it is now"]:
+                    r["Ctrl+F detail"] = repr((seen, want))
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                results = asyncio.run(scenario(tmp))
+        finally:
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+            aic._CONTEXT_WINDOWS.clear()
+        for name, ok in results.items():
+            self.check(f"tui fixes: {name}", ok is True, repr(ok))
+
+    def test_tui_small_terminal(self):
+        """On 80x24: every pane has its tab and the active agent's tab is in sight, a dialog shows all of itself
+        (a long command, list or text scrolls or is cut inside it), lines break between items."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("small terminal: skipped (textual missing)", True)
+            return
+        import asyncio
+
+        async def scenario(look):
+            r = {}
+            app = look(self._tui_args(auto_approve=False), aic.PromptHistory(None))
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.2)
+                tab = app.tab
+                strip = lambda bar: (bar.render(), [a for start, end, a in bar._spans if end <= bar.size.width])[1]  # noqa: E731
+                tab.subs[1] = {"name": "one", "number": 1, "batch": 1, "state": "complete", "started": 0.0, "ended": 1.0,
+                               "steps": 1, "command": "", "read_only": False, "task": "t", "events": [], "result": ""}
+                panes = app.query_one("#tabs")
+                r["every pane has its tab"] = strip(panes) == [f"show_pane('{p}')" for p in (*aic._PANES[:4], "subagents")]
+                tab.subs.clear()
+                hints = [w.render().plain if hasattr(w.render(), "plain") else str(w.render())
+                         for w in tab.status.query(aic._Rows)]
+                r["the context's parts and the hints wrap inside the pane, indented"] = (
+                    any("tool results" in h for h in hints) and any("shows its diff." in h for h in hints)
+                    and all(line.startswith(" ") and aic.cell_len(line) <= tab.status.size.width
+                            for h in hints for line in h.splitlines())
+                ) or repr(hints)
+                bar = str(app._status_bar.render())
+                r["the status line says how commands are approved, and no idle rate"] = (
+                    "approve: ask" in bar and "tok/s" not in bar and aic.cell_len(bar) <= 80 or repr(bar))
+                r["the start says what asks for approval"] = "except those that only read" in " ".join(
+                    tab.agent_log.plain_text.split())
+
+                for _ in range(8):
+                    await app.run_action("new_tab")
+                seen = []
+                for pos in (1, 5, 9):
+                    await app.run_action(f"select_tab({pos})")
+                    seen.append({f"select_tab({pos})", "new_tab", "tab_switcher"} <= {*strip(app.query_one("#agent-tabs"))})
+                r["the active agent's tab is in sight, with + and the way to the rest"] = all(seen) or repr(seen)
+
+                long = "write_file a.py (+60 -0)\n\n" + "\n".join(f"+line {i}" for i in range(60))
+                for name, screen, box in (
+                        ("a long command", aic.ApprovalScreen(long, "I will write the file now. " * 9), "#approval"),
+                        ("a long plan", aic.ApprovalScreen("present_plan\n\n" + "\n".join(f"{i}. do" for i in range(40))),
+                         "#approval"),
+                        ("60 models", aic.ModelScreen([f"m{i}" for i in range(60)], "x", "m40"), "#models"),
+                        ("the settings", aic.SettingsScreen({}), "#settings"),
+                        ("30 tabs", aic.TabSwitcher(app.tabs * 4, app.tabs[-1]), "#switcher-box"),
+                        ("a long prompt found", aic.ReverseSearchScreen(["find\n" + "line\n" * 50]), "#search")):
+                    app.push_screen(screen)
+                    await pilot.pause(0.15)
+                    if box == "#search":
+                        await pilot.press(*"find")
+                    elif box == "#settings":
+                        await pilot.press("enter")  # (an error: its line shows too)
+                    await pilot.pause(0.15)
+                    dialog = app.screen.query_one(box)
+                    inside = all(dialog.region.contains_region(w.region) for w in dialog.children if w.display)
+                    options = app.screen.query(aic.OptionList)
+                    r[f"{name}: the whole dialog is in view"] = (
+                        inside and dialog.region.bottom <= 24 and dialog.virtual_size.height <= dialog.size.height
+                        and all(0 <= o.highlighted - o.scroll_offset.y < o.size.height for o in options)
+                        or repr((dialog.region, [w.region for w in dialog.children])))
+                    if name == "a long command":
+                        command = app.screen.query_one("#approval-cmd")
+                        await pilot.press("pagedown", "down")
+                        r["the keys scroll a long command while a button has the focus"] = (
+                            command.scroll_offset.y == 11 and app.focused.id == "yes" and bool(dialog.border_subtitle))
+                    app.screen.dismiss(None)
+                    await pilot.pause(0.05)
+                inner = tab.subagent_pane.query_one(aic.OutputLog).styles
+                r["the subagent's work has one line above it, no box in the box"] = (
+                    not inner.border_left[0] and not inner.border_bottom[0] and bool(inner.border_top[0]))
+            return r
+
+        saved = aic.Widget.render_lines, aic.ScrollBar.renderer
+        for look in (aic.CommanderApp, aic.TempleApp):
+            try:
+                results = asyncio.run(scenario(look))
+            finally:
+                aic.Widget.render_lines, aic.ScrollBar.renderer = saved
+            for name, ok in results.items():
+                self.check(f"small terminal ({look.__name__}): {name}", ok is True, repr(ok))
+
+    def test_tui_shell(self):
+        """The Shell tab: a taller prompt keeps the shell's lines, a full-screen program leaves nothing behind,
+        and output does not move the lines being read back."""
+        if not aic._TEXTUAL_AVAILABLE or aic.pyte is None or aic._IS_WINDOWS:
+            self.check("tui shell: skipped (textual or pyte missing)", True)
+            return
+        import asyncio
+
+        async def scenario():
+            app = aic.CommanderApp(self._tui_args(), aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(120, 30)) as pilot:
+                app.show_pane("shell")
+                sh = app.tab.shell
+
+                async def until(done, secs=5.0):
+                    end = time.monotonic() + secs
+                    while not done() and time.monotonic() < end:
+                        await pilot.pause(0.05)
+                    return done()
+                text = lambda: "\n".join(sh._screen.display) if sh._screen else ""  # noqa: E731
+                await until(lambda: sh._screen is not None)
+                sh._send(b"PS1='$ '; clear; echo one-$((1+0)); echo two-$((1+1))\r")
+                await until(lambda: "two-2" in text())
+                app.prompt.focus()
+                app.prompt.set_text("a\nb\nc\nd\ne\nf")
+                await pilot.pause(0.3)
+                grown = text()
+                app.prompt.set_text("")
+                await pilot.pause(0.3)
+                r["a taller prompt keeps its lines"] = "one-1" in grown and "one-1" in text() and "two-2" in text()
+
+                sh._send(b"printf '\\033[?1049h\\033[HFULL%s' SCREEN; sleep 0.4; printf '\\033[?1049l'; echo back-$((2+3))\r")
+                during = await until(lambda: "FULLSCREEN" in text() and "one-1" not in text())
+                await until(lambda: "back-5" in text())
+                r["a full-screen program has the screen to itself, and leaves it as it was"] = (
+                    during and "FULLSCREEN" not in text() and "one-1" in text())
+
+                sh._send(b"seq 1001 1200; sleep 0.5; seq 2001 2020\r")
+                await until(lambda: "1200" in text())
+                sh._scroll_by(60)
+                top = lambda: sh.render_line(0).text.strip()  # noqa: E731
+                before, hint = top(), str(sh.border_subtitle)
+                await until(lambda: "2020" in text())
+                r["output does not move the lines being read back"] = before.isdigit() and top() == before
+                r["it says how to return"] = "lines back" in hint
+                await pilot.pause(0.1)
+                sh.focus()
+                await pilot.press("space")
+                r["a key returns to the end"] = sh._scroll == 0 and not sh.border_subtitle
+            return r
+
+        for name, ok in asyncio.run(scenario()).items():
+            self.check(f"tui shell: {name}", ok)
+
+    def test_tui_repaints(self):
+        """What changes is painted, and only that: a log after writes, folds and scrolling equals a full
+        repaint; a pane whose text is the same is left alone; the default look repaints the rows that blink."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui repaints: skipped (textual missing)", True)
+            return
+        import asyncio
+        import random
+
+        async def scenario():
+            r, rnd = {}, random.Random(5)
+            saved = aic.Widget.render_lines, aic.ScrollBar.renderer
+            app = aic.TempleApp(self._tui_args(), aic.PromptHistory(None))
+            try:
+                async with app.run_test(size=(100, 26)) as pilot:
+                    await pilot.pause(0.3)
+                    log = app.tab.agent_log
+                    rows = lambda: [strip.text for strip in log.render_lines(  # noqa: E731
+                        aic.Region(0, 0, log.region.width, log.region.height))]
+                    differ, trail = [], []
+                    for _ in range(120):
+                        op, text = rnd.choice(["write"] * 6 + ["line", "line", "fold", "end", "end", "open", "up", "down"]), \
+                            " ".join(rnd.choice(["alpha", "beta gamma", "x" * 50, "é漢字"]) for _ in range(rnd.randint(1, 6)))
+                        trail.append(op)
+                        if op == "write":
+                            log.write(text + rnd.choice(["", "", "\n"]))
+                        elif op == "line":
+                            log.write_line(text)
+                        elif op == "fold":
+                            log.begin_fold(text[:20], linger=True)
+                        elif op == "end":
+                            log.end_fold()
+                        elif op == "open":
+                            log.set_open_line([(text, "bold")])
+                        else:
+                            log.scroll_relative(y=-4 if op == "up" else 4, animate=False, immediate=True)
+                        await pilot.pause(0.01)
+                        while log._anim:
+                            await pilot.pause(0.02)
+                        await pilot.pause(0.01)
+                        painted = rows()
+                        log._cache.clear()
+                        log.refresh()
+                        if painted != rows():
+                            differ.append(trail[-4:])
+                    r["a log after each write equals a full repaint"] = not differ or repr(differ[:3])
+
+                    log.clear()
+                    log.write_line("steady " * 3)
+                    log.write("two ")
+                    await pilot.pause(0.05)
+                    painted, real = [], log.render_line
+                    log.render_line = lambda y: painted.append(y) or real(y)
+                    log.write("tokens")
+                    await pilot.pause(0.1)
+                    del log.render_line
+                    r["a token repaints from its row down"] = bool(painted) and min(painted) == 1 or repr(painted)
+
+                    app.show_pane("status")
+                    await pilot.pause(0.6)
+                    updates, real = [], aic.Static.update
+                    aic.Static.update = lambda self, *a, **kw: updates.append(self) or real(self, *a, **kw)
+                    try:
+                        for _ in range(3):
+                            app.tab.status.update(force=True)
+                    finally:
+                        aic.Static.update = real
+                    r["a Status tab with nothing new is not drawn again"] = not updates or repr(updates)
+
+                    log.write_line("it failed", "#ff8787")
+                    log.write_line("plain bold", "bold #e5e5e5")
+                    app.prompt.focus()
+                    colors = {"it failed": set(), "Prompt": set(), "plain bold": set()}
+                    for _ in range(14):
+                        await pilot.pause(0.07)
+                        for strip in app.screen._compositor.render_strips(app.size):
+                            for name, seen in colors.items():
+                                seen.update(seg.style.color.name for seg in strip if name in seg.text)
+                    r["a warning and the Prompt title blink, other lines do not"] = (
+                        [len(seen) for seen in colors.values()] == [2, 2, 1]) or repr(colors)
+                    row = next(y for y, text in enumerate(rows()) if "it failed" in text)
+                    await pilot.pause(0.3)
+                    r["only their rows are painted for it"] = aic._TosBlink.rows.get(log) == {row} or repr(aic._TosBlink.rows)
+                    app.app_focus = False
+                    await pilot.pause(0.6)
+                    r["nothing blinks while another window has the focus"] = aic._TosBlink.on is False
+            finally:
+                aic.Widget.render_lines, aic.ScrollBar.renderer = saved
+            return r
+
+        for name, ok in asyncio.run(scenario()).items():
+            self.check(f"tui repaints: {name}", ok is True, repr(ok))
+
     def test_tui_status(self):
         """The Status tab: changed files (file tools and, via git, commands) with
         diffs, jobs, the context, folding, tab badges, the session and /clear."""
@@ -2962,14 +3322,15 @@ class TestRunner:
             agent = self.make_commander()
             agent.cwd = agent.start_cwd = os.path.join(repo, "work", "proj")
             agent._STATUS_LIMIT = 40
-            for command in ("echo y > new.txt", "rm old.txt", "mkdir sub && echo z > sub/f.txt", "rm ../../a.txt"):
+            for command in ("echo y > new.txt; mkdir __pycache__; echo c > __pycache__/m.cpython-312.pyc", "rm old.txt",
+                            "mkdir sub && echo z > sub/f.txt", "rm ../../a.txt"):
                 state = agent._git_state(agent.cwd)
                 agent.execute_bash_command(command)
                 agent._note_git_changes(state)
             got = {os.path.relpath(p, repo): c["before"] for p, c in agent.changes.items()}
             self.check("git changes: the largest untracked directory is left out",
                        state is not None and state[3] == ("junk/",), repr(state and state[3]))
-            self.check("git changes: files created and deleted in untracked directories are found",
+            self.check("git changes: files created and deleted in untracked directories are found, not Python's caches",
                        got == {"work/proj/new.txt": None, "work/proj/old.txt": False,
                                "work/proj/sub/f.txt": None, "a.txt": "x\n"}, repr(got))
         finally:
@@ -3000,6 +3361,173 @@ class TestRunner:
                        got == {"new.txt": None, "old.txt": "mv me\n"}, repr(got))
         finally:
             shutil.rmtree(repo, ignore_errors=True)
+
+    def test_git_changes_cost(self):
+        """Commands that only read take no git status; the files of a commit made or checked out by a command
+        get their old texts from two git processes, however many they are."""
+        import tempfile
+        if not shutil.which("git"):
+            self.check("git changes cost: skipped (git missing)", True)
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.realpath(tmp)
+            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
+            files = {f"d {i % 3}/f{i}.txt": f"old {i}\n" for i in range(40)} | {"é.txt": "caf\u00e9\n", "empty": ""}
+            for name, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(repo, name)), exist_ok=True)
+                with open(os.path.join(repo, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            with open(os.path.join(repo, "bin"), "wb") as f:
+                f.write(b"\x00\xff")
+            for step in (["init", "-q", "."], ["add", "-A"], ["commit", "-qm", "one"]):
+                subprocess.run([*git, *step], check=True, capture_output=True)
+            c = self.make_commander()
+            c.track_changes, c.cwd, c.start_cwd = True, repo, repo
+            calls, real = [], c._git
+            c._git = lambda root, *a, **kw: (calls.append(a[0]), real(root, *a, **kw))[1]
+            run = lambda command: c._run_command("t", "execute_bash", command, {}, [])  # noqa: E731
+            run("ls; cat empty")
+            self.check("git changes cost: a command that only reads runs no git", not calls, repr(calls))
+            run("for f in d*/* é.txt empty bin; do echo new > \"$f\"; done; rm 'd 0/f0.txt'; echo x > added; git add -A; "
+                "git -c user.name=t -c user.email=t@t commit -qm two")
+            got = {os.path.relpath(p, repo): change["before"] for p, change in c.changes.items()}
+            self.check("git changes cost: every file's text before the commit", got == {**files, "bin": False, "added": None},
+                       repr({k: v for k, v in got.items() if v != files.get(k)}))
+            self.check("git changes cost: two git processes read them", calls.count("cat-file") == 2 and "show" not in calls,
+                       repr(calls))
+            c._TEXTS_LIMIT, c.changes = 20, {}
+            run("git checkout -q HEAD~1")
+            kept = [change["before"] for change in c.changes.values() if isinstance(change["before"], str)]
+            self.check("git changes cost: what they add to the session has a limit", len(c.changes) == 44
+                       and 0 < sum(map(len, kept)) <= 20, repr(kept))
+
+    def test_robustness(self):
+        """What servers and saved sessions really contain: tool call ids used again in every turn, a tool's
+        name repeated in every chunk, a Retry-After header, a first request that does not fit; and options
+        that make no sense are refused at the start."""
+        call = lambda id, command: {"id": id, "type": "function", "function": {  # noqa: E731
+            "name": "execute_bash", "arguments": json.dumps({"command": command})}}
+        turn = lambda *calls: {"role": "assistant", "content": "", "tool_calls": list(calls)}  # noqa: E731
+        c = self.make_commander()
+        out, _ = c._repair_loaded_history([
+            {"role": "system", "content": "s"}, {"role": "user", "content": "u"}, turn(call("call_0", "ls")),
+            {"role": "tool", "tool_call_id": "call_0", "content": "x"}, turn(call("call_0", "make"))])
+        self.check("robustness: an unanswered last call is closed though an earlier turn used its id",
+                   [m["role"] for m in out][-2:] == ["assistant", "tool"], repr(out[-2:]))
+        out, _ = c._repair_loaded_history([
+            {"role": "system", "content": "s"}, {"role": "user", "content": "u"}, turn(call("a", "ls"), call("b", "make")),
+            {"role": "tool", "tool_call_id": "a", "content": "x"}])
+        self.check("robustness: so is the unanswered one of a turn answered in part",
+                   [m.get("tool_call_id") for m in out[-2:]] == ["a", "b"], repr(out[-2:]))
+
+        chunk = lambda text: fake_openai.tool_call_chunk(0, id="c1", name="execute_bash", arguments=text)  # noqa: E731
+        c, _ = self.make_fake_commander([[chunk('{"comm'), chunk('and": "echo hi"}'), fake_openai.usage_chunk(1, 1)],
+                                         self._done()])
+        c.run("x")
+        names = [tc["function"]["name"] for m in c.conversation_history for tc in m.get("tool_calls") or ()]
+        self.check("robustness: a tool name repeated in every chunk is one name", names == ["execute_bash"], repr(names))
+
+        try:
+            import httpx2 as httpx  # (openai 3)
+        except ImportError:
+            import httpx
+        dropped = type("ReadError", (Exception,), {"__module__": "httpx2._exceptions"})
+        self.check("robustness: a connection lost in the middle of a reply is retried, whatever the HTTP library",
+                   [aic._is_retryable(e) for e in (dropped("x"), httpx.ReadError("x"), ValueError("x"))] == [True, True, False])
+        import openai
+
+        def refusal(kind, status, text, **headers):
+            request = httpx.Request("POST", "http://localhost:1/v1")
+            return kind(text, response=httpx.Response(status, headers=headers, request=request), body=None)
+        for headers, least, most, limit in (({"retry-after": "7"}, 7, 7, 0), ({"retry-after": "99999"}, 1, 300, 0),
+                                            ({}, 1, 4, 0), ({"retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"}, 1, 4, 0),
+                                            ({"retry-after": "120"}, 25, 30, 30)):  # (--time-limit 30)
+            c, _ = self.make_fake_commander([refusal(openai.RateLimitError, 429, "slow down", **headers), self._done()])
+            c.time_limit = limit
+            waits = []
+            c.stop_event.wait = lambda s=None, waits=waits: waits.append(s) or False  # (no real sleep)
+            c.run("x")
+            self.check(f"robustness: a 429 with {headers or 'no Retry-After'} waits {least} to {most} s",
+                       bool(waits) and least <= waits[0] <= most, repr(waits))
+
+        c, _ = self.make_fake_commander([refusal(openai.BadRequestError, 400, "maximum context length exceeded"),
+                                          self._done()])
+        titled = threading.Event()
+        c.task_summary_enabled, c.generate_task_summary = True, lambda *a: titled.set()
+        c.run("x")
+        self.check("robustness: a session whose first request did not fit gets its title too", titled.wait(2))
+
+        parse, refused = aic.build_parser().parse_args, []
+        for argv in ("--timeout 0", "--max-steps -1", "--max-output-bytes 0", "--max-prompt-len x", "--max-tokens 0",
+                     "--compress-target 1.5", "--compress-target 0", "--max-iterations -1", "--swarm -2"):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    parse(argv.split())
+            except SystemExit:
+                refused.append(argv)
+        self.check("options: values that make no sense are refused", len(refused) == 9, repr(refused))
+        ok = parse(["--timeout", "5", "--max-iterations", "0", "--compress-target", "0.25"])
+        self.check("options: good ones are taken", (ok.timeout, ok.max_iterations, ok.compress_target) == (5, 0, 0.25))
+
+        c = self.make_commander()
+        c._start_job("sleep 0.3")
+        time.sleep(1)
+        *_, started, ended = c.job_history[1]
+        self.check("jobs: when one ended is known without anybody looking", ended and 0.2 < ended - started < 0.9,
+                   repr((started, ended)))
+        c._cleanup()
+
+    def test_shell_screen(self):
+        """The Shell tab's terminal: every line printed is on screen or in the scrollback, once and in order,
+        through resizes and full-screen programs (which draw on the alternate screen)."""
+        if aic.pyte is None:
+            self.check("shell screen: skipped (pyte missing)", True)
+            return
+        import random
+        bad = []
+        for case in range(300):
+            rnd = random.Random(case)
+            cols, lines, want, log = rnd.randint(8, 40), rnd.randint(2, 12), [], []
+            screen = aic._ScrollbackScreen(cols, lines)
+            stream = aic._ShellStream(screen)
+            for _ in range(rnd.randint(1, 20)):
+                op = rnd.random()
+                if op < 0.55:
+                    for _ in range(rnd.randint(1, 6)):
+                        want.append(f"L{len(want) + 1}")
+                        stream.feed(f"{want[-1]}\r\n".encode())
+                elif op < 0.85:
+                    screen.resize(rnd.randint(2, 12), rnd.choice([cols, rnd.randint(8, 40)]))
+                else:
+                    code = rnd.choice(["1049", "1047", "47"])
+                    stream.feed(f"\x1b[?{code}h\x1b[H\x1b[2J".encode() + b"FULL\r\n" * rnd.randint(0, 20))
+                    if rnd.random() < 0.5:
+                        screen.resize(rnd.randint(2, 12), cols)
+                    stream.feed(b"FULL\r\n" * rnd.randint(0, 5) + f"\x1b[?{code}l".encode())
+                log.append(round(op, 2))
+            rows = ["".join(row[x].data for x in range(8)).rstrip() for row in screen.history.top]
+            rows += [row.rstrip() for row in screen.display]
+            while rows and not rows[-1]:
+                rows.pop()
+            if rows != want:
+                bad.append((case, rows[-6:], want[-6:]))
+        self.check("shell screen: no line lost, repeated or left by a full-screen program", not bad, repr(bad[:2]))
+        for name, sent, want in (
+                ("reset", b"\x1bc\x1b[!p\x1b[?3;4l\x1b[4l\x1b>ready", "ready"),
+                ("vim's questions", b"\x1b[>4;2m\x1b[?4mone\x1bP+q544e\x1b\\\x1bP$qm\x1b\\\x1b[0%m two\x1b[>c", "one two"),
+                ("mc's modes", b"\x1b[?1001s\x1b[?1001hleft\x1b[?1001r right", "left right"),
+                ("the kitty keyboard", b"\x1b[?u\x1b[>1u\x1b[=5;1uok\x1b[<1u", "ok"),
+                ("a string cut short", b"\x1b_Gabc\x1b[1mbold", "bold"),
+                ("the saved cursor", b"\x1b[sfar\x1b[unear", "near")):
+            got = set()
+            for size in (1, 2, 3, 100):  # (however the output is split)
+                screen = aic._ScrollbackScreen(20, 3)
+                screen.write_process_input = lambda data: None
+                stream = aic._ShellStream(screen)
+                for i in range(0, len(sent), size):
+                    stream.feed(sent[i:i + size])
+                got.add((screen.display[0].rstrip(), screen.buffer[0][0].underscore))
+            self.check(f"shell screen: {name}: nothing printed, misread or lost", got == {(want, False)}, repr(got))
 
     def test_model_choice(self):
         """No --model: the server's models, picked in the terminal (--nogui) or in a
@@ -3125,7 +3653,7 @@ class TestRunner:
                 r["its summary ends with the time it finished"] = bool(
                     re.fullmatch(r"  ✓ exit 0 · [\d.]+s · 2 lines · \d\d:\d\d:\d\d", lines[echo + 3].plain))
                 r["the end of the task shows its steps, duration and time"] = any(
-                    re.fullmatch(r"✓ task complete · \d+ step\(s\) · [\d.]+s · \d\d:\d\d:\d\d", line.plain)
+                    re.fullmatch(r"✓ task complete · \d+ steps? · [\d.]+s · \d\d:\d\d:\d\d", line.plain)
                     for line in lines if line.rule)
                 r["long durations read in hours"] = (aic._fmt_secs(1.5), aic._fmt_secs(75), aic._fmt_secs(3725)) == (
                     "1.5s", "1m15s", "1h02m05s")
@@ -3250,6 +3778,23 @@ class TestRunner:
             self.check("files: edit_file keeps CRLF line endings", open(path, newline="").read() == "a\r\nc\r\n")
             r = call("edit_file", path=os.path.join(tmp, "nope.py"), old_string="a", new_string="b")
             self.check("files: edit_file on a missing file", "does not exist" in r, r)
+            call("edit_file", path=path, old_string="c", new_string="c\nd")
+            self.check("files: lines added to a CRLF file end as its others", open(path, newline="").read() == "a\r\nc\r\nd\r\n",
+                       repr(open(path, newline="").read()))
+            r = call("edit_file", path=path, old_string="a", new_string="a")
+            self.check("files: an edit that changes nothing is an error", r.startswith("ERROR") and "the same" in r, r)
+            code = "import os\n\ndef area(w, h):\n    if w < 0:\n        return 0\n    return w * h\n"
+            for name, old, shown in (("spacing", "  if w < 0:\n      return 0\n", "4\t    if w < 0:\n5\t        return 0\n"),
+                                     ("one line of several", "    if w < 0:\n        return None\n    return w * h",
+                                      "4\t    if w < 0:\n5\t        return 0\n6\t    return w * h\n"),
+                                     ("part of the only line", "def area(width, h):", "3\tdef area(w, h):\n")):
+                call("write_file", path=path, content=code)
+                r = call("edit_file", path=path, old_string=old, new_string="x")
+                self.check(f"files: a string that differs in {name}: the error shows the closest lines",
+                           "not found" in r and shown in r and open(path).read() == code, r)
+            call("write_file", path=path, content="x\ny\nx\n")
+            r = call("edit_file", path=path, old_string="x", new_string="z")
+            self.check("files: an ambiguous string: the error says where", "at lines 1, 3" in r, r)
             c.max_output_bytes = 30
             call("write_file", path=path, content="".join(f"line {i}\n" for i in range(1, 21)))
             r = call("read_file", path=path)
@@ -3359,15 +3904,44 @@ class TestRunner:
         ro = aic._is_read_only
         safe = ["ls -la", "git status", "grep -rn 'a|b' src | head -5", "cat x 2>/dev/null || echo none",
                 "cd sub && ls", "find . -name '*.py'", "git log --oneline -5", "sort a | uniq -c",
-                "wc -l a b 2>&1", "git branch -a", "[ -f x ] && cat x", "cat ~/.bashrc", "echo '$HOME'"]
+                "wc -l a b 2>&1", "git branch -a", "[ -f x ] && cat x", "cat ~/.bashrc", "echo '$HOME'",
+                "# look around\nls", "ls  # a comment; rm x", 'grep "foo$" x', 'echo "\\$5"', "rg --pretty x .",
+                "cd sub &&\nls -la", "ls |\n head -3", "ls\n\npwd\n", "ls \\\n  -la", "git diff --output-indicator-new=x",
+                "sed -n '10,20p' f", "sed -n '/^def a/,/^$/p;$=' f g", "cat x | sed -n 5p", "date '+%F %T'",
+                "command -v node", "sleep 2 && tail -5 x.log", "file -b x.png",
+                # patterns whose matches cannot be options that write, and $?, a number
+                "ls *.py", "wc -l src/*.ts *.md", "grep -rn foo . --include=*.py", "rg foo --glob=*.py", "sort ./*.txt",
+                "git diff src/*.py", "find src/* -name x", "grep x f; echo $?", 'ls; echo "exit: $?"',
+                # awk that only prints
+                "awk 'NR>=10 && NR<=20 {printf \"%d\\t%s\\n\", NR, $0}' f", "awk -F: '{print $1}' f", "awk -F , -v n=3 '$1==n' f",
+                "awk 'NR>1 {print $2}' f", "awk 'length > 120' f g", "printf '%s\\n' a -v", "test -d a && [ -f b ]"]
         unsafe = ["rm x", "ls > out", "ls >| out", "echo $(rm x)", "cat `x`", "ls; rm -rf x", "ls\nrm x",
                   "find . {-delete,}", "find . $'-delete'", "echo -delete; find . $_", "find . ${X:--delete}",
-                  "rg {--pre=sh,} x .", "uniq a*", "ls *.py", 'grep x "$f"', "tree -R -H . -L 1",
+                  "rg {--pre=sh,} x .", "uniq a*", 'grep x "$f"', "tree -R -H . -L 1",
                   "find . -delete", "find . -exec rm {} +", "git push", "git branch -D x", "sort -o out x",
                   "./ls", "FOO=1 ls", "ls &", "uniq a b", "cat a#b; rm x", "ls | sh", "tee x", "python3 -c 1",
                   "git -c core.pager=x log", "git diff --output=x", "cat <(rm x)", "'unterminated", "",
                   "sort -no out x", "git grep -iO x", "tree -ao out", "printenv",
-                  "rg --hostname-bin ./x --hyperlink-format 'x://{host}{path}' foo ."]
+                  "rg --hostname-bin ./x --hyperlink-format 'x://{host}{path}' foo .",
+                  # what the shell joins, splits or drops: line continuations, comments, quotes, control characters
+                  "find . -name victim -del\\\nete", "ls #'\nrm victim #'", "ls # list \\\nrm victim",
+                  "find . \"a\\\nb\" {-delete,} \"c\"", "find ';' x -delete", "ls\r#x\nrm y", "ls \\", "ls\x0brm x",
+                  # abbreviated long options, and an input of - before the output
+                  "sort --o=out x", "sort --co=./prog x", "git grep --open=./prog x", "cat x | uniq - out",
+                  "uniq -- a b", "file -C -m x", "file --comp",
+                  # sed, date and command do more than print
+                  "sed -i 5p f", "sed -n 5p f -i", "sed -n '1w out' f", "sed -n '1p\nw out' f", "sed '1e rm x' f",
+                  "sed -n '/a/w out' f", "sed -n 's/a/b/w out' f", "sed -f script f", "sed -n -e 5p f",
+                  "date -s 2020-01-01", "date 010100002020", "command rm x", "command -p ls",
+                  # a file's name may be an option (-delete, -o, --pre=x.py), a second operand or a script
+                  "find *", "find . -name *", "sort *.txt", "rg x *", "git diff *", "tree -*", "file *", "uniq src/*",
+                  "sed -n *", "sed -n 5p *", "awk *", "date *", "test *", "printf *", "l* x", "git grep --o*=x y",
+                  # these set a variable (then ls is another program), or run the $(..) of a subscript
+                  "printf -v PATH bin; ls", "printf -vPATH bin", "printf '-v' x y", "test -v 'a[$(rm x)]'",
+                  "[ ! -v 'a[$(rm x)]' ]", "printf \"-$?\" && rm x",
+                  "awk '{print > $1}' f", "awk '{print >> \"out\"}' f", "awk '{print | \"sh\"}' f", "awk '{system($0)}' f",
+                  "awk 'BEGIN{\"rm x\" | getline}'", "awk '/{/ {print > \"out\"}' f", "awk -f prog f", "awk -i inplace 1 f",
+                  "awk '@load \"x\"; 1' f", "awk 1 f -i", "awk -o x f", "awk"]
         self.check("read-only: plain reads qualify", all(ro(cmd) for cmd in safe), [cmd for cmd in safe if not ro(cmd)])
         self.check("read-only: writes, substitutions and unknowns do not", not any(ro(cmd) for cmd in unsafe),
                    [cmd for cmd in unsafe if ro(cmd)])
@@ -3652,6 +4226,18 @@ class TestRunner:
             answer = sink.confirm("ls")
         self.check("steer: the console sink asks through the router", answer == "n" and "Run it?" in shown.getvalue(),
                    repr(answer))
+        command = "echo one\n" + "x" * 400 + "\nrm -rf important"
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            thread = threading.Thread(target=lambda: sink.confirm(command, "sub"))
+            thread.start()
+            until(lambda: "Run it?" in shown.getvalue())
+            sink.emit("SWARM", {"agent": "other", "event": "CMD_EXEC", "subagent": 2, "command": "grep x y"})
+            during = shown.getvalue()
+            os.write(w, b"n\n")
+            thread.join(5)
+        self.check("nogui: a subagent's command is shown whole before it is approved", command in during, during)
+        self.check("nogui: what another one prints does not hide the question",
+                   "grep x y" in during and during.endswith(f"[sub] {aic._RUN_IT}"), during[-200:])
         os.close(w)
         until(lambda: sink.router._closed)
         os.close(r)
@@ -4462,6 +5048,12 @@ class TestRunner:
                        "spawn_subagent" in [t["function"]["name"] for t in main_calls[0]["tools"]]
                        and all("spawn_subagent" not in [t["function"]["name"] for t in s["tools"]] for s in subs)
                        and all("**Subagent:**" in s["messages"][0]["content"] for s in subs))
+            described = next(t["function"]["description"] for t in main_calls[0]["tools"]
+                             if t["function"]["name"] == "spawn_subagent")
+            self.check("subagents: at most 80 steps, which their prompt and the tool's description state",
+                       all("You have 80 steps (each reply of yours is one) and must call task_complete before they "
+                           "run out" in s["messages"][0]["content"] for s in subs)
+                       and "It has at most 80 steps" in described, described)
             self.check("subagents: they start in the background, under unique names",
                        results.get("s1", "").startswith("Subagent alpha-finder started: it works in the background")
                        and results.get("s2", "").startswith("Subagent alpha-finder-2 started (read-only): "),
@@ -4486,7 +5078,7 @@ class TestRunner:
             self.check("subagents: they and their commands show under their names",
                        {p["agent"] for p in swarm if p.get("event") == "CMD_EXEC"} == {"alpha-finder"}
                        and "[subagent alpha-finder-2] (read-only) find beta" in lines
-                       and any(line.startswith("[subagent alpha-finder] complete after 2 step(s) in ") for line in lines),
+                       and any(line.startswith("[subagent alpha-finder] complete after 2 steps in ") for line in lines),
                        repr(lines))
             self.check("subagents: their events carry their number, START (with the turn) and END (the report) "
                        "frame them",
@@ -4526,6 +5118,31 @@ class TestRunner:
         self.check("subagents: the run's end stops the ones still working, their commands too",
                    outcome == ["error"] and time.monotonic() - asked < 6 and [p["status"] for p in ended] == ["stopped"]
                    and not c._subagent_runs and not c._subagent_reports, repr((outcome, ended)))
+
+        def boss(params):
+            msgs = params["messages"]
+            if not any(m["role"] == "tool" for m in msgs):
+                return [spawn(0, "e", task="endless work", name="endless"), fake_openai.usage_chunk(1, 1)]
+            if not any(m["role"] == "user" and text(m).startswith("[Subagent ") for m in msgs):
+                return self._done("Waiting.")
+            return self._call("task_complete", {"summary": "got it"}, id="end")
+        router = Router({"boss task": boss, "endless work": lambda params: (
+            self._done("partial findings") if params.get("tool_choice") == "none"
+            else self._call("execute_bash", {"command": "true"}))})
+        c = self.make_commander(subagents=True, max_steps=4)  # (a lower --max-steps is theirs too)
+        c.client, c.task_summary_enabled = router, False
+        status = c.run("boss task")
+        calls = {key: [call for call in router.calls
+                       if key in next(text(m) for m in call["messages"] if m["role"] == "user")]
+                 for key in ("boss task", "endless work")}
+        work = calls["endless work"]
+        report = next((text(m) for m in calls["boss task"][-1]["messages"] if text(m).startswith("[Subagent ")), "")
+        self.check("subagents: told to finish near their step limit, at it they report without tools",
+                   status == "complete" and len(work) == 5 and work[-1].get("tool_choice") == "none"
+                   and "You have 4 steps" in work[0]["messages"][0]["content"]
+                   and any("near its limit: 3 steps left" in text(m) for m in work[1]["messages"])
+                   and report == "[Subagent endless (max_steps, 4 steps) reports]\npartial findings",
+                   repr((status, len(work), report)))
 
         # their commands never read the keyboard: it belongs to the TUI (or to the steering reader)
         r, w = os.pipe()
@@ -4590,13 +5207,14 @@ class TestRunner:
             skill(user, ".claude/skills", "pdf", "---\nname: pdf\ndescription: user pdf\n---\n")
             notes = skill(user, ".agents/skills", "notes", "---\ndescription: Take notes.\n---\n")
             skill(user, ".agents/skills", "bad", "no front matter")
+            said = skill(user, ".agents/skills", "said", "\ufeff---\nname: said\ndescription: Use when asked for \"it\"\n---\n")
             try:
                 os.chdir(proj)
                 os.environ["HOME"] = user
                 found = aic.find_skills(proj)
                 self.check("skills: found, the project's first, names from the folder when missing",
                            found == {"pdf": ("Fill and merge PDF forms.", pdf), "review": ("Review a diff.", review),
-                                     "notes": ("Take notes.", notes)}, repr(found))
+                                     "notes": ("Take notes.", notes), "said": ('Use when asked for "it"', said)}, repr(found))
                 c = self.make_commander()
                 prompt = c.get_system_prompt()
                 self.check("skills: listed in the system prompt",
@@ -4794,7 +5412,7 @@ class TestRunner:
                 log = tab.agent_log.plain_text
                 r["the agent log: starts and ends, not their commands"] = (
                     "[subagent alpha] find alpha" in log and "[subagent beta] (read-only) find beta" in log
-                    and "[subagent beta] complete after 1 step(s) in " in log and "[alpha] $" not in log)
+                    and "[subagent beta] complete after 1 step in " in log and "[alpha] $" not in log)
                 app.prompt.focus()
                 await pilot.press(*"how is it going", "enter")
                 r["a message reaches the agent while they work"] = await until(pilot, lambda: any(
@@ -4805,7 +5423,7 @@ class TestRunner:
                 work = pane.query_one(".work").plain_text
                 r["a click selects another: its work, its report"] = (
                     pane.selected is tab.subs[2] and "find beta" in work and work.count("beta report") == 1
-                    and "✓ task complete · 1 step(s)" in work)
+                    and "✓ task complete · 1 step" in work)
                 await pilot.press("up")  # (the click focused the pane)
                 r["↑ selects the one above"] = app.focused is pane and pane.selected is tab.subs[1]
                 hold.set()
@@ -4814,7 +5432,7 @@ class TestRunner:
                 work = pane.query_one(".work").plain_text
                 r["all done: none running, its report"] = (
                     "none running" in pane.query_one(".head").content.plain
-                    and work.count("alpha is at x.py:3") == 1 and "✓ task complete · 2 step(s)" in work
+                    and work.count("alpha is at x.py:3") == 1 and "✓ task complete · 2 steps" in work
                     and "subagents" not in app._last_status and " Subagents " in tabs.build(140).plain)
                 await pilot.click(f"#subagent-pane-{tab.uid} .rows", offset=(2, 0))
                 await pilot.pause(0.1)
@@ -5098,9 +5716,16 @@ def main():
     runner.test_tui_rejection_suggestion()
     runner.test_tui_ask()
     runner.test_tui_status()
+    runner.test_tui_small_fixes()
+    runner.test_tui_small_terminal()
+    runner.test_tui_shell()
+    runner.test_tui_repaints()
     runner.test_tui_prompt_escape()
     runner.test_git_changes_many_untracked()
     runner.test_git_changes_staged_rename()
+    runner.test_git_changes_cost()
+    runner.test_robustness()
+    runner.test_shell_screen()
     runner.test_model_choice()
     runner.test_tui_clipped_commands()
     runner.test_completion_marker()

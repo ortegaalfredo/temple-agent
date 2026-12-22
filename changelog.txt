@@ -1,6 +1,78 @@
 Temple Agent changelog
 ======================
 
+3.3.6
+-----
+
+- Subagents have at most 80 steps (fewer under a lower --max-steps), and
+  their prompt tells them to report before the steps run out: near the end
+  they are told to finish, and at the limit they report without tools,
+  from what they found. Before, they had the agent's own limit (1000 by
+  default) and could go on for long. spawn_subagent's description gives the
+  limit too, so the agent hands out tasks that fit.
+- Approvals: some commands that write or run something counted as read-only
+  and ran without asking: with an option broken over two lines (find
+  -del\<newline>ete) or abbreviated (sort --o=FILE), with a line hidden by a
+  quote or a backslash in the comment before it, with an output file after
+  "-" (uniq - OUT), and printf -v, which can set PATH and so decide which
+  program the next command runs. They ask now, and so does file -C.
+- Approvals: more commands that only read run without asking: sed and awk
+  that only print (sed -n '10,20p' FILE, awk 'NR>1 {print $2}' FILE), date,
+  file, comm, paste, tac, rev, fold, seq, sleep, cksum, sha512sum, nproc,
+  free, uptime, lscpu, lsblk, command -v; several lines and comments; $?;
+  and a pattern without quotes where no file's name can turn into an option
+  that writes (ls *.py, grep --include=*.py, sort src/*; sort * asks).
+- --nogui: a subagent's command or diff is shown whole before you approve it
+  (a long one was cut, its last lines never shown), and the question stays
+  the last line while other subagents print.
+- edit_file: when old_string is not in the file, the error shows the closest
+  lines with their numbers; when it occurs several times, at which lines. An
+  edit that changes nothing is an error, and files with Windows line endings
+  keep them in every line.
+- Commands: what a command printed just before its time limit is no longer
+  lost. Progress bars and other lines drawn again reach the model as a
+  terminal shows them (pip's ended in "Doneloading 100%"). Some commands
+  held the agent for 100 ms after they had ended.
+- Endpoints: one that is busy and says for how long (Retry-After) is given
+  that time, up to 5 minutes and never past --time-limit; before, the
+  retries could be over within 30 seconds. A connection lost in the middle
+  of a reply is retried with every version of the openai library: with early
+  3.x ones it ended the run. Servers that repeat a tool's name in every
+  chunk, or use the same call ids in every turn, work.
+- A conversation whose first request did not fit gets its title too. A
+  SKILL.md saved with a byte order mark is read. Options that make no sense
+  (--timeout 0, --max-steps -1, --compress-target 3) are refused at the
+  start.
+- Speed: git is asked for changes only around commands that may write, so an
+  ls or grep step no longer waits for it (up to 0.4 s in a repository with
+  many untracked files), and the old texts of all files a command changed
+  come from two git processes, not one each (a checkout that changes 3,000
+  files: 8.7 s before, 1.4 s now). One command's texts add at most 8 MB to
+  the session; files beyond that are listed without a diff. The TUI takes
+  half the CPU when idle (4% of a core, not 8%; with --norton 2%, not 5%),
+  about 30% less while a reply streams and over 40% less while a command
+  prints.
+- TUI, Shell tab: vim, less, htop and other full-screen programs leave the
+  shell as it was when they end; the lines on screen survive a change of
+  size; reading back stays in place while a command prints; control
+  sequences that vim, tmux or mc send no longer show as text or stop the
+  output.
+- TUI, small terminals: dialogs fit at 80x24 (their buttons could be out of
+  view), every pane keeps its tab, and so do the current agent and "+" (a
+  click on ‹ or › lists the hidden ones). The status line puts the approval
+  mode and the sandbox first, and hints wrap between words.
+- TUI: ↑ ↓ PgUp PgDn scroll a long command, diff or plan in the approval
+  dialog. A prompt that starts with a path (a file dropped on the terminal)
+  is a prompt, not an unknown command; a mistyped command stays in the
+  prompt, with a suggestion. F7 zooms the Subagents, Swarm and Help panes
+  too. Ctrl+F keeps up with a log that grows. Ctrl+click finds paths
+  relative to the agent's directory. After /settings changes the model,
+  images are sent again and the context length is the one you set, not the
+  last model's. ```code``` on one line does not turn the rest of a reply
+  into code. Notices about other tabs name the key that works (Ctrl+G N).
+  Status shows how long a background job really ran, and leaves Python's
+  __pycache__ out of the changes.
+
 3.3.5
 -----
 

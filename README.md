@@ -132,7 +132,7 @@ A similar session in the Norton Commander skin (`--norton`):
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - An OpenAI-compatible API endpoint (any provider that exposes the
   `/chat/completions` interface).
 
@@ -225,7 +225,7 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). Lowered to the model's context window when the server reports a smaller one. |
 | `--max-tokens` | Maximum tokens per model reply, thinking included (default: `20000`, and at most half of `--max-prompt-len`); also reserved out of `--max-prompt-len`. Raise it if big edits get cut off. |
 | `--max-output-bytes` | Maximum output bytes returned from commands (default: `10240`). |
-| `--max-steps` | Maximum number of agent loop steps before stopping (default: `1000`). Near the end the model is told to finish; at the limit it answers in one last call without tools, and that reply is the run's result. |
+| `--max-steps` | Maximum number of agent loop steps before stopping (default: `1000`). Near the end the model is told to finish; at the limit it answers in one last call without tools, and that reply is the run's result. [Subagents](#subagents) have at most 80. |
 | `--time-limit SECONDS` | Wall-clock limit of each request (default: none), checked between steps: a command or reply under way finishes first. In its last 15% the model is told to finish; at the limit it answers in one last call without tools, whose reply is the result (exit status `2`). The system prompt names the limit. |
 | `--result-format text\|json` | The `task_complete` summary is the run's result, for programs that read it (the `RESULT` event, `SHUTDOWN`'s `result`). `text` asks for the complete result there instead of a short report; `json` also requires one JSON value, an object or an array: a summary that is not is refused with the parse error (up to 3 times), and a code fence around it is dropped. |
 | `--debug` | Dump the full conversation history before every LLM call (see [Debugging](#debugging)). |
@@ -364,7 +364,8 @@ gives it Norton Commander's):
   the status line to it; the prompt keeps a draft per tab. A tab shows `◆` when
   its agent waits for approval (the dialog opens when you select it) and `●`
   when a run finished while you were elsewhere (a background tab waiting for
-  approval pulses). The `×` of the current tab (or
+  approval pulses). When they do not all fit, `‹` and `›` stand for the hidden
+  ones (a click lists them all). The `×` of the current tab (or
   `/closetab`) closes it: its agent stops, its shell exits and its session is
   discarded (asked twice if there is a conversation). After a restart the tab
   that was on screen is selected again, each on the right-pane tab it showed.
@@ -398,10 +399,11 @@ gives it Norton Commander's):
   **Changes** lists the files the agent changed in this conversation with
   their `+added −removed` lines — made with its file tools, or with commands
   inside a git repository (found by comparing `git status` and `HEAD` around
-  each command; `AIC_TRACK_CHANGES=0` turns that off), as a folder tree: a
-  click on a folder folds it, and a click on a file unrolls its diff against
-  the file before the agent first touched it right under it (a second click or
-  `Esc` rolls it up). The list is saved with the session and `/clear` empties it.
+  each command that may write, without Python's `__pycache__`;
+  `AIC_TRACK_CHANGES=0` turns that off), as a folder tree: a click on a folder
+  folds it, and a click on a file unrolls its diff against the file before the
+  agent first touched it right under it (a second click or `Esc` rolls it up).
+  The list is saved with the session and `/clear` empties it.
   **Jobs** shows the running command with its last lines of output, and the
   background jobs with their latest output and a `stop` button (finished ones
   with their exit code).
@@ -413,7 +415,8 @@ gives it Norton Commander's):
   *Tools* shows every command the agent runs with its live output and exit
   code; the output folds to its `▸ $ command · N lines` header once the
   command completes, and so does a session summary (click to unfold).
-  *Shell* is an embedded, colored interactive shell with scrollback. It
+  *Shell* is an embedded, colored interactive shell with scrollback; `vim`,
+  `less` or `htop` have the pane to themselves and leave it as it was. It
   is independent of the agent: a `cd` there never changes the directory the
   agent works in, which stays the one Temple Agent was started in.
   *Help* shows the version and the project's home page, a short tutorial,
@@ -426,8 +429,9 @@ gives it Norton Commander's):
 - **Prompt**: a multi-line input box (it grows with its content).
 - **Status line**: what the agent is doing (thinking, writing, running a
   command, waiting for approval, retrying) with elapsed time, step count,
-  context usage against the prompt budget, cumulative tokens, tokens/second,
-  the approval mode, sandbox state, model, working directory and session file.
+  context usage against the prompt budget, the approval mode, sandbox state,
+  cumulative tokens, tokens/second (while a reply arrives), model, working
+  directory and session file; what does not fit is cut at the right.
 - **Function-key bar**: `1 Help · 2 Auto · 3 Panes · 4 Copy · 5 Paste ·
   6 Focus · 7 Zoom · 8 Clear · 9 Stop · 10 Quit`; the labels are clickable.
 
@@ -458,7 +462,7 @@ controls, so they are **not** added to prompt history:
 | `/pause` | `/resume`, `/unpause` | Pause the agent after its current step without ending the run (the running command or reply finishes first); `/pause` again, `/resume` or `/unpause` goes on with the same conversation, step count and reasoning. Messages typed while paused are delivered on resume. |
 | `/newtab` | — | Open a new agent tab (same as `Ctrl+T`). |
 | `/closetab` | — | Close the current agent tab, discarding its conversation (twice if it has one). |
-| `/tab N` | — | Select agent tab N (same as `Alt+N`). |
+| `/tab N` | — | Select agent tab N (same as `Ctrl+G`, then `N`'s number). |
 | `/quit` | `/exit` | Exit the application; while an agent runs, after a confirmation (the agent is stopped). |
 | `/approve`, `/reject`, `/suggest <text>` | — | Answer a pending approval (normally done in the approval dialog). |
 | `/ask [on\|off]` | — | Toggle (or set) whether the current tab's agent may [ask you questions](#questions-from-the-agent). |
@@ -483,7 +487,7 @@ controls, so they are **not** added to prompt history:
 | `F3` | Cycle the right pane: Status → Shell → Tools → Help (→ Swarm, Subagents once used). |
 | `F4` / `F5` | Copy (the selection, or the last answer) / paste. |
 | `F6` | Move the focus to the next pane (also the way out of the Shell). |
-| `F7` | Zoom the focused pane to full screen; `Escape` restores it. |
+| `F7` | Zoom the pane with the focus (from the prompt, the agent log) to full screen; `F7` or `Escape` restores it. |
 | `F8` (twice) | Clear the conversation. |
 | `F9` | Stop the agent (a pending LLM response is cut off immediately). |
 | `Ctrl+C` | Copy the selection; otherwise stop a running agent; while idle, ask to quit (press it again to quit). |
@@ -491,7 +495,7 @@ controls, so they are **not** added to prompt history:
 | `Ctrl+F` | Find in the agent log, or in the Tools pane or a diff when it has the focus: incremental and case-insensitive; `Enter`/`↑` previous match, `↓` next, `Esc` closes. A match inside folded output unfolds it. |
 | `Ctrl+T` | Open a new agent tab. |
 | `Ctrl+G` | Go to an agent tab: a list opens; `1`…`9` or `↑`/`↓` `Enter` select, `Ctrl+G` again (or `Tab`) the next tab, `N` a new tab, `X` closes the highlighted one, `Esc` cancels. Plain control keys work in every terminal, unlike Alt/Ctrl+digit, which terminals such as Tilix and GNOME Terminal keep for themselves. |
-| `Y` / `N` / `A` | In the approval dialog: approve / reject / always approve. |
+| `Y` / `N` / `A` | In the approval dialog: approve / reject / always approve; `↑` `↓` `PgUp` `PgDn` scroll a long command or diff. |
 
 While the **Shell** tab has the focus, every key except the function keys and
 the agent-tab keys (`Ctrl+T`, `Ctrl+G`) goes
@@ -528,8 +532,9 @@ use `F6` or the mouse to leave it.
 - **Drag** the bar between the panes to resize them; double-click it to split
   them evenly.
 - The mouse wheel scrolls every pane, including the shell's scrollback
-  (`Shift+PgUp` / `Shift+PgDn` too). Start with `--no-mouse` to leave the
-  mouse entirely to your terminal.
+  (`Shift+PgUp` / `Shift+PgDn` too), where the lines you are reading stay in
+  place while the shell prints; any key returns to the end. Start with
+  `--no-mouse` to leave the mouse entirely to your terminal.
 
 ### Prompt history
 
@@ -546,9 +551,10 @@ older match, `Enter` accepts a match back into the prompt, and
 
 ## The approval gate
 
-By default every command the agent proposes must be approved before it runs.
-This keeps you in control of what executes on your system. The TUI shows the
-command (syntax highlighted) in a dialog:
+By default every command the agent proposes must be approved before it runs,
+except those that only read (see below). This keeps you in control of what
+executes on your system. The TUI shows the command (syntax highlighted) in a
+dialog:
 
 - **Yes** (`Y`) — the command runs.
 - **No** (`N`, `Escape`) — the command is skipped and the agent is told it was
@@ -560,18 +566,23 @@ command (syntax highlighted) in a dialog:
 
 The file tools go through the same gate: `edit_file` and `write_file` show
 the change as a unified diff (in `--nogui` mode the diff is printed before the
-question). An edit whose `old_string` is missing or ambiguous is refused
-before you are asked.
+question, and a subagent's command in full). An edit whose `old_string` is
+missing or ambiguous is refused before you are asked, and the agent is shown
+the closest lines of the file, or where the string occurs, to correct it.
 
 Commands that only read run without asking: every command of the pipeline or
 list must be one of `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `find`,
 `cd`, `pwd`, `echo`, `stat`, `du`, `diff`, `sort`, `uniq`, `cut`, `jq`,
-`git status/diff/log/show/blame/ls-files/grep`, ... (extend the list with
-`$AIC_READ_ONLY_COMMANDS`), with no `$` or backticks, no unquoted glob or
-`{a,b}` (the shell would expand them into words the check cannot see:
-`find . {-delete,}` is `find . -delete`), no redirection other than to
-`/dev/null`, background `&`, or writing option (`find -exec/-delete`,
-`sort -o`, ...). Anything else asks. `read_file` runs without asking too.
+`sha256sum`, `date`, `git status/diff/log/show/blame/ls-files/grep`, `sed`
+and `awk` when they only print (`sed -n '10,20p' FILE`,
+`awk 'NR>1 {print $2}' FILE`), ... (extend the list with
+`$AIC_READ_ONLY_COMMANDS`), with no `$` or backticks, no `{a,b}` (the shell
+would expand them into words the check cannot see: `find . {-delete,}` is
+`find . -delete`), no redirection other than to `/dev/null`, background `&`,
+or writing option (`find -exec/-delete`, `sort -o`, ...). A pattern without
+quotes is fine where no file's name can turn into such an option: `ls *.py`,
+`grep --include=*.py` and `sort src/*` run, `sort *` asks. Whatever the check
+cannot tell for sure asks. `read_file` runs without asking too.
 `--confirm-reads` turns this off, so every call asks.
 
 For a moment after the dialog opens its keys are ignored, so typing that was
@@ -725,6 +736,10 @@ in.
   searching, as plan mode does: its commands run in the same sandbox, each
   subagent with its own `$TMPDIR`. Subagents cannot start subagents or ask
   you questions.
+- A subagent has at most 80 steps (fewer under a lower `--max-steps`), and
+  its prompt tells it to report before they run out: near the end it is told
+  to finish, and at the limit it writes its report without tools, from what
+  it has found. The agent knows the limit, to hand out tasks that fit.
 - Stopping (`F9`) or pausing the agent stops or pauses its subagents, and a
   run that ends otherwise (an error, the step or time limit) stops the ones
   still working; their background jobs end with them. Their tokens count in
@@ -979,7 +994,7 @@ reloads it on every startup, so nothing already produced is lost to a crash, a
 
 The status line at startup reports what happened, e.g.
 `[SESSION] Persisting session to /project/.aicsession` or
-`[SESSION] Restored 14 message(s) from .aicsession (session 20260828_134851, step 4)`.
+`[SESSION] Restored 14 messages from .aicsession (session 20260828_134851, step 4)`.
 
 ### The session file format
 

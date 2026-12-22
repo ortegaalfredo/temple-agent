@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.5"
+__version__ = "3.3.6"
 
 import argparse
 import asyncio
@@ -18,6 +18,7 @@ import bisect
 import codecs
 import collections
 import contextlib
+import copy
 import difflib
 import glob
 import json
@@ -25,7 +26,6 @@ import os
 import queue
 import re
 import select
-import shlex
 import shutil
 import signal
 import struct
@@ -59,7 +59,7 @@ try:  # optional: the TUI (--nogui runs without it)
     from textual.app import App, ComposeResult
     from textual.binding import Binding
     from textual.containers import Horizontal, Vertical, VerticalScroll
-    from textual.geometry import Offset, Size
+    from textual.geometry import Offset, Region, Size
     from textual.markup import escape as escape_markup
     from textual.message import Message
     from textual.screen import ModalScreen
@@ -87,15 +87,54 @@ if pyte is not None:
     class _ScrollbackScreen(pyte.Screen):
         """pyte.HistoryScreen minus its paging, which hooks every attribute
         access (most of the shell's CPU time under heavy output). Lines that
-        scroll off the top go to ``history.top``, as in HistoryScreen."""
+        scroll off the top go to ``history.top``, as in HistoryScreen. Plus the
+        alternate screen that full-screen programs (vim, less, htop) draw on."""
 
         def __init__(self, columns: int, lines: int, history: int = 5000):
             self.history = _Scrollback(collections.deque(maxlen=history))
+            self.pushed = 0  # lines that went to the history so far (its length stops growing when it is full)
+            self.main: tuple | None = None  # on the alternate screen: the normal one's (rows, cursor, lines)
             super().__init__(columns, lines)
 
         def reset(self) -> None:
             super().reset()
             self.history.top.clear()
+            self.main = None
+
+        def _push(self, *rows) -> None:
+            if self.main is None:
+                self.history.top.extend(rows)
+                self.pushed += len(rows)
+
+        def resize(self, lines: int | None = None, columns: int | None = None) -> None:
+            """As terminals do: fewer lines drop the empty ones under the cursor, then the top ones into the
+            history (pyte loses those); more lines bring them back, if the cursor is at the bottom."""
+            lines = lines or self.lines
+            up = (max(0, self.cursor.y + 1 - lines) if lines < self.lines
+                  else 0 if self.main or self.cursor.y < self.lines - 1
+                  else -min(lines - self.lines, len(self.history.top)))
+            rows = [self.buffer[y] for y in range(self.lines)]
+            self._push(*rows[:max(0, up)])
+            rows = [self.history.top.pop() for _ in range(-up)][::-1] + rows[max(0, up):]
+            self.buffer.clear()
+            self.buffer.update(enumerate(rows[:lines]))
+            self.cursor.y, self.lines, self.margins = max(0, self.cursor.y - up), lines, None
+            super().resize(lines, columns)
+
+        def set_mode(self, *modes, **kwargs) -> None:
+            if kwargs.get("private") and {47, 1047, 1049} & {*modes} and self.main is None:
+                self.main = dict(self.buffer), copy.copy(self.cursor), self.lines
+                self.buffer.clear()
+            super().set_mode(*modes, **kwargs)
+
+        def reset_mode(self, *modes, **kwargs) -> None:
+            if kwargs.get("private") and {47, 1047, 1049} & {*modes} and self.main is not None:
+                (rows, self.cursor, was), now, self.main = self.main, self.lines, None
+                self.buffer.clear()
+                self.buffer.update(rows)
+                self.lines, self.margins = was, None
+                self.resize(now)  # (the pane may have changed size meanwhile)
+            super().reset_mode(*modes, **kwargs)
 
         def erase_in_display(self, how: int = 0, *args, **kwargs) -> None:
             super().erase_in_display(how, *args, **kwargs)
@@ -108,11 +147,33 @@ if pyte is not None:
 
         def index(self) -> None:
             top, bottom = self.margins or pyte.screens.Margins(0, self.lines - 1)
-            if self.cursor.y == bottom:
-                self.history.top.append(self.buffer[top])
+            if self.cursor.y == bottom and not top:
+                self._push(self.buffer[top])
             super().index()
 
     _Scrollback = collections.namedtuple("_Scrollback", "top")
+
+    class _ShellStream(pyte.ByteStream):
+        """The sequences that pyte does not know, which vim, tmux, mc and reset send: it would print the end of
+        some, read others as colors, or raise and lose the output after them."""
+
+        _UNKNOWN = re.compile(rb"\x1b(?:\[(?:[<=>][0-?]*[ -/]*|[0-?]*[ -/]+)[@-~]|[PX^_][^\x1b]*(?:\x1b\\|(?=\x1b[^\\])))")
+        _UNFINISHED = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|[PX^_][^\x1b]*\x1b?)?\Z")
+        _held = b""  # a sequence that the next output finishes
+
+        def feed(self, data: bytes) -> None:
+            data = self._UNKNOWN.sub(b"", self._held + data)
+            cut = self._UNFINISHED.search(data)
+            self._held = re.sub(rb"\A(\x1b[PX^_])[^\x1b]+", rb"\1", cut[0]) if cut else b""
+            data = data[:cut.start()] if cut else data
+            super().feed(data.replace(b"\x1b[s", b"\x1b7").replace(b"\x1b[u", b"\x1b8"))  # save and restore the cursor
+
+        def _send_to_parser(self, data: str) -> bool | None:
+            try:
+                return self._parser.send(data)
+            except Exception:  # a known sequence in a form that pyte does not take: only that one is lost
+                self._initialize_parser()
+                return True
 
 try:
     _DDGR_AVAILABLE = find_spec("ddgr") is not None
@@ -224,6 +285,24 @@ def _seconds(raw: str) -> float:
     return value
 
 
+def _at_least(low: int):
+    """An option's type: a whole number, *low* or more."""
+    def parse(raw: str) -> int:
+        with contextlib.suppress(ValueError):
+            if int(raw) >= low:
+                return int(raw)
+        raise argparse.ArgumentTypeError(f"a whole number, {low} or more: {raw!r}")
+    return parse
+
+
+def _fraction(raw: str) -> float:
+    """--compress-target: above 0 and below 1."""
+    with contextlib.suppress(ValueError):
+        if 0 < float(raw) < 1:
+            return float(raw)
+    raise argparse.ArgumentTypeError(f"a number between 0 and 1: {raw!r}")
+
+
 def _setting_text(value: Any) -> str:
     """A setting as typed back: 0.95, 20, "" for none."""
     return "" if value is None else f"{value:g}" if isinstance(value, float) else str(value)
@@ -247,28 +326,34 @@ _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)
 # An escape sequence cut off at the end of a chunk (completed by the next one).
 _ESC_TAIL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*|[ -/]*)?\Z")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ERASE_RE = re.compile(r"\x1b\[(?:0?[JK]|(2)K)")  # erase to the end of the line (or screen), or the whole line
 
 
 def _strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from text."""
-    return _ANSI_RE.sub("", text)
+    """Remove ANSI escape sequences from text ("cursor to column 1" becomes the \\r it amounts to)."""
+    return _ANSI_RE.sub(lambda m: "\r" if m[0][-1] == "G" and m[0][2:-1] in ("", "0", "1") else "", text)
 
 
-def _apply_cr(line: str) -> str:
-    """Resolve carriage returns like a terminal: later text overwrites the line."""
-    out = ""
-    for seg in line.split("\r"):
-        out = seg + out[len(seg):]
+def _redrawn(line: str) -> str:
+    """*line* as a terminal shows it: text after a \\r or \\b overwrites what is there, a \\0 erases what follows."""
+    out, pos = "", 0
+    for part in re.split("([\r\b\0])", line):
+        if part == "\0":
+            out = out[:pos]
+        elif part in ("\r", "\b"):
+            pos = max(0, pos - 1) if part == "\b" else 0
+        else:
+            out, pos = out[:pos] + part + out[pos + len(part):], pos + len(part)
     return out
 
 
 def _clean_command_output(text: str) -> str:
     """Make raw PTY output model-friendly: no escape codes, progress-bar
-    rewrites collapsed to their final state, no stray control characters."""
+    rewrites (and man pages' overstrikes) collapsed to their final state, no stray control characters."""
+    text = _ERASE_RE.sub(lambda m: "\r\0" if m[1] else "\0", text.replace("\0", ""))
     text = _strip_ansi(text).replace("\r\n", "\n")
-    text = re.sub(".\x08", "", text)  # overstrike bold/underline (man pages)
-    if "\r" in text:
-        text = "\n".join(_apply_cr(line) if "\r" in line else line for line in text.split("\n"))
+    if re.search("[\r\b\0]", text):
+        text = "\n".join(map(_redrawn, text.split("\n")))
     return _CTRL_RE.sub("", text)
 
 
@@ -314,7 +399,7 @@ def _drop_images(msg: dict, why: str) -> None:
     """Replace *msg*'s images by a note, in place (an endpoint without vision, or compression)."""
     n = _image_count(msg)
     if n:
-        msg["content"] = f"{_content_text(msg['content'])}\n[{n} image{'s' * (n > 1)} removed: {why}]".lstrip()
+        msg["content"] = f"{_content_text(msg['content'])}\n[{_count(n, 'image')} removed: {why}]".lstrip()
 
 
 def _prompt_images(text: str, cwd: str) -> list[str]:
@@ -336,7 +421,7 @@ _SKILL_DIRS = (".agents/skills", ".claude/skills")  # of the project, then of th
 def _front_matter(path: str) -> dict[str, str]:
     """A SKILL.md's YAML front matter, simply: `key: value` lines, indented lines continuing the value."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:  # (Windows editors may start it with a BOM)
             m = re.match(r"---[ \t]*\r?\n(.*?)\r?\n---", f.read(16384), re.S)
     except OSError:
         return {}
@@ -347,7 +432,7 @@ def _front_matter(path: str) -> dict[str, str]:
             meta[key] = f"{meta[key]} {line.strip()}".strip()
         elif ":" in line and not line.startswith("#"):
             key, _, value = (s.strip() for s in line.partition(":"))
-            meta[key] = "" if value in (">", "|", ">-", "|-", ">+", "|+") else value.strip("\"'")
+            meta[key] = "" if value in (">", "|", ">-", "|-", ">+", "|+") else re.sub(r"""^(["'])(.*)\1$""", r"\2", value)
     return meta
 
 
@@ -426,13 +511,24 @@ def _minutes(seconds: float | None) -> str:
 _READ_ONLY_COMMANDS = frozenset(
     "ls cat head tail wc grep egrep fgrep rg find pwd cd echo printf stat du df which type tree diff cmp sort "
     "uniq cut tr nl column jq basename dirname realpath readlink whoami id uname ps od hexdump "
-    "strings md5sum sha1sum sha256sum test [ true false git".split()
+    "strings md5sum sha1sum sha256sum sha512sum cksum test [ true false git file comm paste tac rev fold seq sleep "
+    "nproc free uptime lscpu lsblk date sed awk command".split()
     + os.environ.get("AIC_READ_ONLY_COMMANDS", "").split())
-_READ_ONLY_DENY = {"find": ("-exec", "-ok", "-delete", "-fprint", "-fls"), "sort": ("-o", "--output", "--compress"),
-                   "rg": ("--pre", "--hostname-bin"), "tree": ("-o", "--output", "-R"),
+_READ_ONLY_DENY = {"find": ("-exec", "-ok", "-delete", "-fprint", "-fls"),
+                   "sort": ("-o", "--output", "--compress-program"),
+                   "rg": ("--pre", "--hostname-bin"), "tree": ("-o", "--output", "-R"), "file": ("-C", "--compile"),
                    "git": ("--output", "-O", "--open-files-in-pager", "--ext-diff")}
 _GIT_READ_ONLY = frozenset("status diff log show blame ls-files grep rev-parse describe shortlog branch".split())
 _GIT_BRANCH_LIST = frozenset("-a -r -v -vv --all --list --show-current".split())
+# These are read-only with such arguments alone (a \0 after each): the date printed; command -v; sed printing
+# lines (-n '10,20p', '/^def/p', '$p') and nothing else; awk without system(), pipes, @load or a > that may write
+# (before the first { it compares); printf and test without -v: it sets a variable (PATH!) or runs a subscript's $(..)
+_SED_LINE = r"(?:\d+|\$|/(?:[^/\\\[\n\0]|\\[^\n\0])*/I?)"
+_READ_ONLY_ARGS = {"date": r"((\+[^\0]*|-[uR]|-I\w*|--utc)\0)*", "command": r"-[vV]\0([^\0]*\0)*",
+                   "sed": rf"(-[nEr]+\0)*({_SED_LINE}(,[+~]?{_SED_LINE})?!?[p=][; ]*)+\0([^-\0][^\0]*\0)*",
+                   "awk": r"(-F\0?[^\0]+\0|-v\0?\w+=[^\0]*\0)*(?!-|[^\0]*(system|getline))"
+                          r"[^\0|@{]*(\{([^\0|@>]|>=)*)?\0([^-\0][^\0]*\0)*",
+                   "printf": r"(?!-v)([^\0]*\0)*", **dict.fromkeys(("test", "["), r"((?!-v\0)[^\0]*\0)*")}
 
 
 def _read_only_words(words: list[str]) -> bool:
@@ -442,54 +538,72 @@ def _read_only_words(words: list[str]) -> bool:
     if name == "git" and not (args and args[0] in _GIT_READ_ONLY
                               and (args[0] != "branch" or set(args[1:]) <= _GIT_BRANCH_LIST)):
         return False
-    if name == "uniq" and sum(not a.startswith("-") for a in args) > 1:  # uniq IN OUT writes OUT
+    if name == "uniq" and ("--" in args or sum(a == "-" or a[:1] != "-" for a in args) > 1):  # uniq IN OUT writes OUT
+        return False
+    if name in _READ_ONLY_ARGS and not re.fullmatch(_READ_ONLY_ARGS[name], "".join(a + "\0" for a in args)):
         return False
     deny = _READ_ONLY_DENY.get(name, ())
     short = "".join(d[1] for d in deny if len(d) == 2)  # -o also hides in -no
-    return not any(a.startswith(deny) or (short and re.match(rf"-[^-]*[{short}]", a)) for a in args)
+    return not any(  # (long options may be abbreviated: --out=FILE)
+        len(a) > 2 and any(d.startswith(a.partition("=")[0]) for d in deny) if a.startswith("--")
+        else a.startswith(deny) or (short and re.match(rf"-[^-]*[{short}]", a)) for a in args)
 
 
-# Quoted text, an escaped character, or what the shell expands outside quotes: $, a glob, {a,b}
-_SHELL_TEXT = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[$*?{]|\[(?!\s)""")
+# The pieces of a word the shell takes as it stands: quoted text, an escaped character, $? (a number), plain ones.
+# What it would expand is none of them ($x, `..`, $'..', {a,b}: `find . {-delete,}` runs find . -delete); a * or ?
+# is one, where _glob_only_reads.
+_SHELL_PIECE = r"""'[^']*'|"(?:[^"\\$`]|\\.|\$\?|\$(?=["| )]))*"|\\.|\$\?|[^\s\\'"`${\[;&|()<>\x00-\x1f]"""
+# A command's tokens: nothing to run (blanks, joined lines, comments, output to /dev/null or 2>&1), operators, words
+_SHELL_TOKEN = re.compile(rf"""(?P<skip>(?:[ \t]|\\\n)+|\#[^\n]*|\d?>&\d(?![^ \t\n;&|])
+                               |[\d&]?>[ \t]*/dev/null(?![^ \t\n;&|]))
+                               |(?P<op>\|\|?|&&|;|\n)|(?P<word>\[(?=[ \t])|(?:{_SHELL_PIECE})+)""", re.S | re.X)
 
 
-def _expands(command: str) -> bool:
-    """Whether the shell expands part of *command* into text its words do not show: $x, ${x:-y}, $'..',
-    a glob, {a,b} (`find . {-delete,}` runs find . -delete). Double quotes keep $ only."""
-    return any(m.group()[0] in "$*?{[" or m.group()[0] == '"' and "$" in m.group()
-               for m in _SHELL_TEXT.finditer(command))
+def _shell_word(word: str) -> str:
+    """What a command gets for *word*: its quotes and escapes resolved."""
+    def resolve(m) -> str:
+        piece = m[0]
+        if piece[0] == '"':
+            return re.sub(r'\\([\\"$`\n])|\$\?', lambda e: (e[1] or "0").strip("\n"), piece[1:-1])
+        return (piece[1:-1] if piece[0] == "'" else piece[1:].strip("\n") if piece[0] == "\\"
+                else "0" if piece == "$?" else piece)
+    return re.sub(_SHELL_PIECE, resolve, word, flags=re.S)
+
+
+def _glob_only_reads(name: str, word: str) -> bool:
+    """Whether command *name* only reads with whatever files match *word*, an argument with an unquoted * or ?
+    (their names replace it): with options that write, none may be an option (a file called -delete)."""
+    if name in _FETCH_FLAGS:
+        return word.startswith(("http://", "https://"))
+    return name in _READ_ONLY_COMMANDS and name != "uniq" and name not in _READ_ONLY_ARGS and (
+        name not in _READ_ONLY_DENY or bool(re.match(r"[^-*?]|--[\w-]+=", word)))
 
 
 def _pipelines(command: str) -> list[list[list[str]]] | None:
     """*command*'s pipelines (those of its lists: ;, &&, ||), each a list of its commands' words, when the
-    shell would run nothing else: no substitution or other expansion (see _expands), no redirection other
-    than to /dev/null (or 2>&1), no background job, no subshell. None when it cannot tell."""
-    if re.search(r"`|\$\(|<\(|>\(", command) or _expands(command):
-        return None
-    text = re.sub(r"(?<=\s)(?:\d|&)?>\s*/dev/null(?=\s|$|[;&|])|(?<=\s)\d?>&\d(?=\s|$|[;&|])", " ",
-                  command.replace("\\\n", " ").replace("\n", ";"))
-    try:
-        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
-        lex.whitespace_split, lex.commenters = True, ""  # a '#' mid-word is no comment to the shell
-        tokens = list(lex)
-    except ValueError:
-        return None
-    pipelines, pipeline, words = [], [], []
-    for token in tokens + [";"]:
-        if token in ("|", "||", "&&", ";"):
-            if words:
-                pipeline.append(words)
-            elif token == "|":  # (a pipe from nothing)
+    shell would run nothing else: no expansion (but see _SHELL_PIECE), no redirection other than to /dev/null
+    (or 2>&1), no background job, no subshell. None when it cannot tell."""
+    if _IS_WINDOWS:  # PowerShell: \ is no escape, and curly quotes are quotes
+        command = command.replace("\\", "/") if command.isascii() else "$"
+    pipelines, pipeline, words, last = [], [], [], None  # last: the token before
+    for m in _SHELL_TOKEN.finditer(command + "\n"):
+        if m.start() != (last.end() if last else 0) or m["word"] and last and last["word"]:
+            return None  # (something that is no token before it; a [ inside a word)
+        last = m
+        if m["word"]:
+            words.append(_shell_word(m["word"]))
+            glob = {"*", "?"} & set(re.findall(_SHELL_PIECE, m["word"], re.S))
+            if glob and not _glob_only_reads(words[0], words[-1]):
                 return None
-            if token != "|" and pipeline:
+        elif m["op"] and (words or m["op"] != "\n"):  # (a line may end after an operator)
+            if not words:
+                return None
+            pipeline.append(words)
+            words = []
+            if m["op"] != "|":
                 pipelines.append(pipeline)
                 pipeline = []
-            words = []
-        elif token and set(token) <= set("();<>|&"):
-            return None
-        else:
-            words.append(token)
-    return pipelines if tokens else None
+    return pipelines if last and last["op"] and last.end() > len(command) and pipelines and not pipeline else None
 
 
 def _is_read_only(command: str) -> bool:
@@ -562,10 +676,11 @@ _EXIT_CODES = {"complete": 0, "loop_complete": 0, "plan": 0, "error": 1, "max_st
                "max_iterations": 2, "stopped": 130}
 # What runs without approval, for the model when nobody can approve (see _approval_note)
 _READ_ONLY_HINT = ("Read-only means reading, listing and searching files (cat, head, tail, grep, rg, find, ls, wc, "
-                   "diff, jq, git log/show/diff/grep, and pipelines of them) with no $ or backticks, no unquoted "
-                   "glob or {a,b}, no redirection to a file other than /dev/null and no background job. sed is not "
-                   "among them: "
-                   "read part of a file (a long output's saved file too) with read_file, head, tail or grep.")
+                   "diff, jq, git log/show/diff/grep, and pipelines of them) with no $ or backticks, no {a,b}, "
+                   "patterns in quotes (find -name '*.py'), no redirection to a file other than /dev/null and no "
+                   "background job. sed and awk are only to print lines: sed -n '10,20p' FILE, awk 'NR>=10 && "
+                   "NR<=20' FILE (or read part of a file, a long output's saved file too, with read_file, head, "
+                   "tail or grep).")
 
 
 def _diff_stat(diff: list[str]) -> tuple[int, int]:
@@ -606,7 +721,15 @@ def _is_retryable(exc: Exception) -> bool:
         return exc.status_code in (408, 409, 425, 429) or exc.status_code >= 500
     if isinstance(exc, (openai.APIConnectionError, openai.APIError, ConnectionError, TimeoutError)):
         return True
-    return type(exc).__module__.split(".")[0] in ("httpx", "httpcore")
+    return type(exc).__module__.startswith(("httpx", "httpcore"))  # (httpx2 with openai 3)
+
+
+def _retry_after(exc: Exception) -> float:
+    """The seconds a busy endpoint asks to wait (its Retry-After header, at most 5 minutes), or 0."""
+    try:
+        return min(300.0, float(exc.response.headers["retry-after"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return 0.0
 
 
 def _is_param_rejection(exc: Exception) -> bool:
@@ -1151,13 +1274,17 @@ def _fmt_secs(s: float) -> str:
     return f"{m}m{sec:02d}s" if m < 60 else f"{m // 60}h{m % 60:02d}m{sec:02d}s"
 
 
+def _count(n, noun: str) -> str:
+    return f"{n} {noun}{'s' * (n != 1)}"
+
+
 def _swarm_line(p: dict) -> tuple[str, str] | None:
     """A SWARM event worth a line in the console or the TUI's agent log: (text, style), or None."""
     name, event, text = p.get("agent", "?"), p.get("event"), " ".join(str(p.get("text") or "").split())
     if p.get("subagent") and event == "START":
         return f"[subagent {name}]{' (read-only)' if p.get('read_only') else ''} {text[:300]}", "yellow"
     if p.get("subagent") and event == "END":
-        return (f"[subagent {name}] {p.get('status')} after {p.get('steps')} step(s) in "
+        return (f"[subagent {name}] {p.get('status')} after {_count(p.get('steps'), 'step')} in "
                 f"{_fmt_secs(p.get('duration') or 0)}", "green" if p.get("status") == "complete" else "yellow")
     return {"MESSAGE": (f"[{name}] {text}", "cyan"), "START": (f"[{name}] joined: {text[:200]}", "bold bright_yellow"),
             "CMD_EXEC": (f"[{name}] " + TempleAgent.command_label(p.get("function_name"), " ".join(
@@ -1178,6 +1305,7 @@ class ConsoleSink(EventSink):
     def __init__(self):
         self._at_line_start = True
         self._stream = None
+        self._prompt = ""  # the question that waits for an answer
         self._lock = threading.RLock()
         self._tty = sys.stdout.isatty()
         self._color = self._tty and not os.environ.get("NO_COLOR")
@@ -1197,6 +1325,8 @@ class ConsoleSink(EventSink):
             self._write("\n")
         self._write(text + "\n", style, out)
         self._stream = None
+        if self._prompt:  # a subagent's line: the question stays the last one
+            self._write(self._prompt)
 
     def emit(self, kind: str, payload: dict):
         text = payload.get("text", "")
@@ -1243,15 +1373,18 @@ class ConsoleSink(EventSink):
         with self._lock:
             if not self._at_line_start:
                 self._write("\n")
-        if self.router:
-            sys.stdout.write(prompt)
-            sys.stdout.flush()
-            answer = self.router.answer()
-            tty = self.router.tty
-        else:
-            with contextlib.suppress(ImportError):
-                import readline  # noqa: F401  (line editing for the answer)
-            answer, tty = input(prompt), sys.stdin.isatty()
+            if self.router:
+                self._write(prompt)
+            self._prompt, self._at_line_start = prompt, False
+        try:
+            if self.router:
+                answer, tty = self.router.answer(), self.router.tty
+            else:
+                with contextlib.suppress(ImportError):
+                    import readline  # noqa: F401  (line editing for the answer)
+                answer, tty = input(prompt), sys.stdin.isatty()
+        finally:
+            self._prompt = ""
         if not tty:  # nothing echoed the answer's newline
             print(answer)
         self._at_line_start = True
@@ -1259,10 +1392,14 @@ class ConsoleSink(EventSink):
 
     def confirm(self, command: str, agent: str = "") -> str:
         prompt = f"[{agent}] {_confirm_prompt(command)}" if agent else _confirm_prompt(command)
+        if agent and ("\n" in command or len(command) > 300):  # all of it: _swarm_line cuts, and has no diffs
+            with self._lock:
+                self._line(command, colors.YELLOW)
         return self.input(f"{colors.BOLD}{colors.YELLOW}{prompt}{colors.END}" if self._color else prompt)
 
     def ask(self, question: str) -> str:
-        self._line(f"[QUESTION] {question}", colors.BOLD + colors.YELLOW)
+        with self._lock:
+            self._line(f"[QUESTION] {question}", colors.BOLD + colors.YELLOW)
         return self.input("Your answer: ")
 
 
@@ -1372,12 +1509,14 @@ _PLAN_SCHEMA = _tool(
     plan={"type": "string", "description": "The plan, in markdown: the goal, what you found, what will change and "
                                            "how (files, commands, settings), the steps in order, how you will "
                                            "verify them, open questions"})
+_SUBAGENT_MAX_STEPS = 80  # a subagent's step limit (--max-steps, if lower): its prompt tells it to report before
 _SUBAGENT_SCHEMA = _tool(
     "spawn_subagent", "Hand a self-contained side task to a subagent: a fresh agent with the same tools and a context of "
                       "its own. Use it to keep your context small: searching or reading many files (a large codebase, "
                       "documents, logs), researching a question on the web, a separate piece of work. It sees nothing "
                       "of this conversation: the task must say all it needs. It works in the background (several run "
-                      "in parallel) and its final report comes as a message when it ends; meanwhile you can go on.",
+                      "in parallel) and its final report comes as a message when it ends; meanwhile you can go on. "
+                      f"It has at most {_SUBAGENT_MAX_STEPS} steps (its replies), so give it a task that fits.",
     ["task"],
     task={"type": "string", "description": "The complete brief: the goal, where to look, what to do and not do, and "
                                            "what to report back (e.g. file paths and line numbers, source URLs)"},
@@ -1386,7 +1525,7 @@ _SUBAGENT_SCHEMA = _tool(
                                                  "(default false)"})
 _SUBAGENT_NOTE = """
 
-**Subagent:** another agent (your caller) gave you this task and sees nothing of your work but your final report. Do the task, staying within it; when it is done, call task_complete with the report as its summary: everything the caller needs (findings with their sources: file paths and line numbers, URLs; what you changed and how you checked it, what you could not do), complete but concise."""
+**Subagent:** another agent (your caller) gave you this task and sees nothing of your work but your final report. Do the task, staying within it; when it is done, call task_complete with the report as its summary: everything the caller needs (findings with their sources: file paths and line numbers, URLs; what you changed and how you checked it, what you could not do), complete but concise. You have {steps} steps (each reply of yours is one) and must call task_complete before they run out: plan your work to fit them; if it cannot, report what you found and what is left."""
 
 
 class TempleAgent:
@@ -1429,6 +1568,7 @@ class TempleAgent:
         self.show_thinking = show_thinking
         self.command_timeout = command_timeout
         self.max_prompt_len = max_prompt_len
+        self.asked_prompt_len = 0  # what it was before the model's context window lowered it
         self.max_output_bytes = max_output_bytes
         self.max_tokens = 20000  # completion reservation, sent as the reply cap (see _max_tokens_param)
         self.debug = debug
@@ -1480,7 +1620,7 @@ class TempleAgent:
         self._todo_quiet = 0  # steps with tool calls since the last todo update (see _todo_reminder)
         self._todo_reminded: list | None = None  # the list as it was at the last reminder
         self.jobs: dict[int, tuple] = {}  # background jobs still to report: n -> (Popen, log path, command)
-        self.job_history: dict[int, tuple] = {}  # every job, for the TUI: n -> (Popen, log path, command, start)
+        self.job_history: dict[int, list] = {}  # every job, for the TUI: n -> [Popen, log path, command, start, end]
         # Files the agent changed: path -> {"before": text before its first change (None: it did
         # not exist, False: binary or too large), "via": "file" or "bash"}. Bash edits are found
         # with git status around each command (AIC_TRACK_CHANGES=0 turns that off).
@@ -1809,19 +1949,21 @@ class TempleAgent:
         cleaned = self._merge_assistant_runs(cleaned)
         cleaned, moved = self._results_after_calls(cleaned)
         notes += moved
-        if cleaned[-1].get("role") == "assistant":
-            answered = {m.get("tool_call_id") for m in cleaned if m.get("role") == "tool"}
-            for tc in cleaned[-1].get("tool_calls") or []:
-                tcid = tc.get("id") if isinstance(tc, dict) else None
-                if not tcid or tcid in answered:
-                    continue
-                fn = (tc.get("function") or {}).get("name") or "unknown function"
-                cleaned.append(self._tool_result(
-                    tcid, f"[SESSION RECOVERED] This tool call ({fn}) was issued in a previous "
-                          f"Temple Agent session that ended before its result was recorded, so it was "
-                          f"NOT re-executed. Do not assume it had any effect; verify the current state "
-                          f"before retrying it."))
-                notes.append(f"closed an unanswered tool call ({fn})")
+        last = next((i for i in range(len(cleaned) - 1, -1, -1) if cleaned[i].get("role") == "assistant"), 0)
+        answered = [m.get("tool_call_id") for m in cleaned[last + 1:] if m.get("role") == "tool"]
+        end = last + 1 + len(answered)  # (only the last turn's: servers may use the same ids in every turn)
+        for tc in cleaned[last].get("tool_calls") or []:
+            tcid = tc.get("id") if isinstance(tc, dict) else None
+            if not tcid or tcid in answered:
+                continue
+            fn = (tc.get("function") or {}).get("name") or "unknown function"
+            cleaned.insert(end, self._tool_result(
+                tcid, f"[SESSION RECOVERED] This tool call ({fn}) was issued in a previous "
+                      f"Temple Agent session that ended before its result was recorded, so it was "
+                      f"NOT re-executed. Do not assume it had any effect; verify the current state "
+                      f"before retrying it."))
+            end += 1
+            notes.append(f"closed an unanswered tool call ({fn})")
         return cleaned, notes
 
     @staticmethod
@@ -1905,7 +2047,7 @@ class TempleAgent:
                         for path, c in (changes.items() if isinstance(changes, dict) else ())
                         if isinstance(c, dict) and isinstance(c.get("before"), (str, type(None), bool))}
         if notify:
-            self._log(f"[SESSION] Restored {len(restored)} message(s) from {os.path.basename(self.session_file)} "
+            self._log(f"[SESSION] Restored {_count(len(restored), 'message')} from {os.path.basename(self.session_file)} "
                       f"(session {self.session_id}, step {self.step_count})", style="green")
             last = restored[-1]
             if last.get("role") == "assistant":
@@ -2059,7 +2201,7 @@ class TempleAgent:
             self.conversation_history = kept
         if not any(m.get("role") == "user" for m in self.conversation_history):
             self.conversation_history.append({"role": "user", "content": _CONTINUE_PROMPT})
-        self._log(f"[COMPRESS] Condensed {condensed} tool output(s), dropped {dropped} message(s); prompt is "
+        self._log(f"[COMPRESS] Condensed {_count(condensed, 'tool output')}, dropped {_count(dropped, 'message')}; prompt is "
                   f"now ~{self._estimate_input_tokens(self.conversation_history)} tokens.", style="yellow")
 
     def _llm_summarize(self, messages: list[dict], previous_summary: str | None) -> str:
@@ -2262,7 +2404,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
         if not any(m.get("role") == "user" for m in new_history):
             new_history.append({"role": "user", "content": _CONTINUE_PROMPT})
         self.conversation_history = new_history
-        self._log(f"[COMPRESS] Summarized {len(log) - len(retained) + (request is not None)} message(s); "
+        self._log(f"[COMPRESS] Summarized {_count(len(log) - len(retained) + (request is not None), 'message')}; "
                   f"prompt is now ~{self._estimate_input_tokens(new_history)} tokens.", style="yellow")
 
     def _refresh_system_prompt(self):
@@ -2626,7 +2768,7 @@ Rules:
         if router is not None and router.tty:
             router.attach(fd)
         exit_code: int | None = None
-        timed_out = eof = False
+        timed_out, eof, note, pause = False, False, b"", 0.1
         os.set_blocking(fd, False)
         try:
             while True:
@@ -2640,20 +2782,20 @@ Rules:
                     timed_out = True
                     break
                 watched = ([] if eof else [fd]) + ([sys.stdin.fileno()] if watch_stdin else [])
-                ready = select.select(watched, [], [], 0.1)[0] if watched else []
-                if not watched:
-                    time.sleep(0.1)
+                ready = select.select(watched, [], [], pause)[0]
+                if eof:
+                    pause = min(0.1, pause * 2)
                 if fd in ready:
                     data = self._read_available(fd)
-                    if data is None:
-                        eof = True  # every slave fd closed; the process may still be running
+                    if data is None:  # every slave fd closed: the process is ending (or, rarely, goes on)
+                        eof, pause = True, 0.001
                     elif data:
                         output += data
                         held = self._emit_output(decoder, held, data, command)
                         if len(output) > limit:
                             self._log_error(f"[OUTPUT LIMIT] Command output exceeded {limit} bytes. Stopping command.")
                             exit_code = self._kill_process_group(pid)
-                            output += f"\n[killed: the output passed {limit} bytes]\n".encode()
+                            note = f"\n[killed: the output passed {limit} bytes]\n".encode()
                             break
                 if watch_stdin and sys.stdin.fileno() in ready:
                     try:
@@ -2672,11 +2814,12 @@ Rules:
                     break
                 if wpid:
                     exit_code = _exit_code(status)
-                    data = self._read_available(fd)  # what the child left in the PTY buffer
-                    if data:
-                        output += data
-                        held = self._emit_output(decoder, held, data, command)
                     break
+            data = self._read_available(fd)  # what the command left in the PTY buffer
+            if data:
+                output += data
+                held = self._emit_output(decoder, held, data, command)
+            output += note
         finally:
             tail = held + decoder.decode(b"", final=True)
             if tail:
@@ -2931,6 +3074,21 @@ Rules:
         more = f"\n[lines {start}-{end} of {total}; call read_file with offset={end + 1} to continue]"
         return "".join(out) + (more if end < total else "")
 
+    @staticmethod
+    def _closest_lines(text: str, wanted: str) -> str:
+        """The lines of *text* closest to *wanted* (most lines alike, spacing aside), numbered; "" when none is."""
+        lines, at = text.replace("\r\n", "\n").split("\n"), collections.defaultdict(list)
+        for i, line in enumerate(lines):
+            at[" ".join(line.split())].append(i)
+        wanted = [" ".join(line.split()) for line in wanted.strip("\r\n").split("\n")]
+        starts = collections.Counter(i - k for k, line in enumerate(wanted) if line for i in at.get(line, ()))
+        if not starts and len(at) <= 20000:  # no line in common: the one most like the longest line
+            line = max(wanted, key=len)
+            starts.update(at[near][0] - wanted.index(line) for near in difflib.get_close_matches(line, at, 1))
+        first = max(0, starts.most_common(1)[0][0]) if starts else 0
+        return "\n".join(f"{i + 1}\t{lines[i]}" for i in range(first, min(len(lines), first + len(wanted), first + 60))
+                         )[:4000] if starts else ""
+
     def _prepare_file_tool(self, name: str, args: dict) -> tuple[str, str, Any]:
         """Check a file tool call before it is approved. Returns (summary, preview,
         action): action() performs the call and returns its result; when the
@@ -2962,17 +3120,24 @@ Rules:
                 return summary, f"ERROR: {path} does not exist (use write_file to create it).", None
             if not isinstance(old, str) or not old or not isinstance(new, str):
                 return summary, "ERROR: edit_file requires a non-empty 'old_string' and a 'new_string' string.", None
-            if old not in before and "\r\n" in before:  # models write \n line endings
-                old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+            if old == new:
+                return summary, "ERROR: old_string and new_string are the same: the edit would change nothing.", None
+            if "\r\n" in before and (old not in before or not re.search(r"(?<!\r)\n", before)):
+                old, new = (re.sub(r"\r?\n", "\r\n", text) for text in (old, new))  # models write \n line endings
             count = before.count(old)
             if not count:
-                return summary, (f"ERROR: old_string was not found in {path}. Re-read the file with read_file and "
-                                 f"copy the text exactly (indentation included, without line-number prefixes)."), None
+                near = self._closest_lines(before, old)
+                return summary, (f"ERROR: old_string was not found in {path}. "
+                                 + (f"The closest text there, with line numbers:\n{near}\nCopy" if near
+                                    else "Re-read the file with read_file and copy")
+                                 + " the text exactly (indentation included, without line-number prefixes)."), None
             if count > 1 and not replace_all:
-                return summary, (f"ERROR: old_string occurs {count} times in {path}. Include more surrounding "
+                at = [before.count("\n", 0, m.start()) + 1 for m, _ in zip(re.finditer(re.escape(old), before), range(9))]
+                return summary, (f"ERROR: old_string occurs {count} times in {path} (at lines "
+                                 f"{', '.join(map(str, at))}{', …' * (count > 9)}). Include more surrounding "
                                  f"lines to make it unique, or set replace_all to true."), None
             after = before.replace(old, new, -1 if replace_all else 1)
-            done = f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+            done = f"replaced {_count(count if replace_all else 1, 'occurrence')} in {path}"
         diff = [ln if ln.endswith("\n") else ln + "\n" for ln in
                 difflib.unified_diff(before.splitlines(True), after.splitlines(True), f"a/{path}", f"b/{path}", n=2)]
         added, removed = _diff_stat(diff)
@@ -3198,10 +3363,12 @@ Rules:
                 attempt += 1
                 if attempt == max_attempts or not _is_retryable(exc):
                     raise
-                wait = min(60, 2 ** attempt)
-                self._log(f"[API ERROR] {_describe_error(exc)}. Retrying in {wait}s "
+                wait = max(2 ** attempt, _retry_after(exc))
+                if self._deadline:  # not past --time-limit
+                    wait = min(wait, max(1, round(self._deadline - time.monotonic())))
+                self._log(f"[API ERROR] {_describe_error(exc).rstrip('.')}. Retrying in {wait:g}s "
                           f"(attempt {attempt}/{max_attempts}).", style="yellow")
-                self._status("api_retry", retry=f"retry {attempt}/{max_attempts} in {wait}s")
+                self._status("api_retry", retry=f"retry {attempt}/{max_attempts} in {wait:g}s")
                 if self.stop_event.wait(wait):
                     return self._assistant_response(None, stopped=True)
 
@@ -3294,7 +3461,8 @@ Rules:
                     if tc.id:
                         entry["id"] = tc.id
                     if tc.function:
-                        entry["function"]["name"] += tc.function.name or ""
+                        if tc.function.name != entry["function"]["name"]:  # (some servers repeat it in every chunk)
+                            entry["function"]["name"] += tc.function.name or ""
                         if tc.function.arguments:
                             arguments[index].append(tc.function.arguments)
         finally:
@@ -3514,10 +3682,10 @@ Rules:
         self.sink.emit("CHANGES", {"path": path, "count": len(self.changes)})
 
     @staticmethod
-    def _git(root: str, *args: str) -> subprocess.CompletedProcess | None:
+    def _git(root: str, *args: str, data: bytes = b"") -> subprocess.CompletedProcess | None:
         try:
             return subprocess.run(["git", "--no-optional-locks", "-C", root, *args], capture_output=True,
-                                  timeout=10, stdin=subprocess.DEVNULL)
+                                  timeout=10, input=data)
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -3562,8 +3730,8 @@ Rules:
             if len(entry) < 4:
                 continue
             origin = entry[0] if entry[0] in "RC" else ""
-            if entry.endswith("/"):
-                continue  # a nested repository
+            if entry.endswith("/") or "__pycache__/" in entry:
+                continue  # a nested repository; what running Python leaves behind
             path = os.path.normpath(os.path.join(root, entry[3:]))
             state[path] = self._stat(path)
             if entry[:2] == "??":
@@ -3624,24 +3792,41 @@ Rules:
             paths += [os.path.normpath(os.path.join(root, n)) for n in
                       (names.stdout.decode("utf-8", "replace").split("\0") if names and not names.returncode else ())
                       if n and os.path.normpath(os.path.join(root, n)) not in old]
-        for path in dict.fromkeys(paths):
-            if path in self.changes:
-                continue
+        paths = [p for p in dict.fromkeys(paths) if p not in self.changes]
+        texts = self._git_texts(root, head, [p for p in paths if p not in old and p not in untracked])
+        for path in paths:
+            before_text = texts.get(path)  # (it matched the commit before the command, or did not exist)
             if path in old:  # it already differed from HEAD: its text before the command, if kept
                 cached = self._dirty_text.get(path)
                 before_text = cached[1] if cached and cached[0] == old[path] else None if old[path] is None else False
-            else:  # it matched the commit before the command (or did not exist; untracked: no git show each)
-                shown = None if path in untracked else self._git(root, "show", f"{head}:" + os.path.relpath(path, root).replace(os.sep, "/"))
-                before_text = None if not head or not shown or shown.returncode else (
-                    False if len(shown.stdout) > self._SNAPSHOT_LIMIT else self._decode_or_false(shown.stdout))
             self._note_change(path, before_text, "bash")
 
-    @staticmethod
-    def _decode_or_false(data: bytes):
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return False
+    _TEXTS_LIMIT = 8 << 20  # what one command's changed files may add to the session: the rest have no diff
+
+    def _git_texts(self, root: str, commit: str, paths: list[str]) -> dict:
+        """The texts *paths* had in *commit*, as file_snapshot gives them (a checkout may change thousands of
+        files: two git processes for all of them)."""
+        paths = [p for p in paths if "\n" not in p]
+        if not commit or not paths:
+            return {}
+        names = "".join(f"{commit}:{os.path.relpath(p, root).replace(os.sep, '/')}\n" for p in paths)
+        found = self._git(root, "cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)", data=names.encode())
+        texts, wanted, left = {}, [], self._TEXTS_LIMIT
+        for path, row in zip(paths, found.stdout.decode("utf-8", "replace").splitlines() if found else ()):
+            kind, _, rest = row.partition(" ")
+            if kind == "blob":  # (else it is not in that commit)
+                size, oid = rest.split()
+                texts[path] = False
+                if int(size) <= min(left, self._SNAPSHOT_LIMIT):
+                    left -= int(size)
+                    wanted.append((path, int(size), oid))
+        blobs = self._git(root, "cat-file", "--batch=", data="".join(f"{oid}\n" for *_, oid in wanted).encode())
+        at = 1  # (each: an empty header line, the text and a line break)
+        for path, size, _ in wanted if blobs and not blobs.returncode else ():
+            with contextlib.suppress(UnicodeDecodeError):
+                texts[path] = blobs.stdout[at:at + size].decode("utf-8")
+            at += size + 2
+        return texts
 
     def _start_job(self, command: str) -> str:
         """Start *command* in the background, logging to a file; its exit is reported by _report_jobs."""
@@ -3664,7 +3849,12 @@ Rules:
         except (OSError, subprocess.SubprocessError) as exc:
             return done(f"ERROR: the background job could not start: {exc}", 1)
         self.jobs[n] = (proc, log, command)
-        self.job_history[n] = (proc, log, command, time.time())
+        job = self.job_history[n] = [proc, log, command, time.time(), None]
+
+        def note_end() -> None:
+            proc.wait()
+            job[4] = time.time()
+        threading.Thread(target=note_end, daemon=True, name=f"job-{n}").start()
         stop = f"taskkill /PID {proc.pid} /T /F" if _IS_WINDOWS else f"kill -- -{proc.pid}"
         return done(f"Started background job {n} (pid {proc.pid}) in {cwd}. Its output goes to {log} (read it "
                     f"with tail or grep); you will be told when it exits. Stop it with: {stop}", 0)
@@ -3715,7 +3905,7 @@ Rules:
         of an accepted (and verified) task_complete call, else None."""
         finish = None
         if malformed:
-            self._log(f"[INFO] {len(malformed)} tool call(s) had malformed JSON arguments; "
+            self._log(f"[INFO] {_count(len(malformed), 'tool call')} had malformed JSON arguments; "
                       f"asking the model to re-issue them.")
         for bad in malformed:
             self.conversation_history.append(self._tool_result(bad["tool_call_id"], (
@@ -3821,13 +4011,14 @@ Rules:
                                                   or _is_web_read(command))):
             return self._plan_refusal(f"$ {label}")
         self.sink.emit("CMD_EXEC", {"command": label, "tool_call_id": tcid, "function_name": name})
-        approved, suggestion = ((True, None) if self.auto_approve_reads and not background
-                                and _is_read_only(command) else self.get_user_confirmation(label))
+        reads = not background and _is_read_only(command)
+        approved, suggestion = ((True, None) if self.auto_approve_reads and reads else self.get_user_confirmation(label))
         if not approved:
             return self._not_approved("command", suggestion, suggestions)
         if background:
             return self._start_job(command)
-        cwd, git = self.cwd, self._git_state(self.cwd)
+        cwd = self.cwd  # (a command that only reads changes no file; a job running meanwhile may)
+        git = self._git_state(cwd) if self.jobs or not (reads or self.no_writes) else None
         try:
             output, code = self.execute_bash_command(command)
             result = f"Command executed with exit code {code}.\nOutput:\n{output}"
@@ -3928,8 +4119,8 @@ Rules:
             thread.start()
             results[call["tool_call_id"]] = (
                 f"Subagent {name} started{' (read-only)' if read_only else ''}: it works in the background and its "
-                f"report comes as a message when it ends. Meanwhile go on with other work, or reply without a tool "
-                f"call to wait for it.")
+                f"report comes as a message when it ends. Meanwhile go on with other work, or wait for it by "
+                f"replying without a tool call (sleep only wastes steps).")
         return results
 
     @property
@@ -3984,7 +4175,7 @@ Rules:
         sub = sink.agent = TempleAgent(
             api_base=self.base_url, model=self.model, api_key=self.api_key, show_thinking=self.show_thinking,
             command_timeout=self.command_timeout, max_prompt_len=self.max_prompt_len,
-            max_output_bytes=self.max_output_bytes, sink=sink, max_steps=self.max_steps,
+            max_output_bytes=self.max_output_bytes, sink=sink, max_steps=min(self.max_steps, _SUBAGENT_MAX_STEPS),
             compress_algorithm=self.compress_algorithm, compress_target=self.compress_target, fast=self.fast,
             reasoning_effort=self.reasoning_effort, sandbox_enabled=self.sandbox_enabled,
             sandbox_write_dir=self.sandbox_write_dir, sandbox_read=self.sandbox_read,
@@ -3993,7 +4184,7 @@ Rules:
             time_limit=max(60.0, self._deadline - time.monotonic()) if self._deadline else 0, read_only=read_only)
         self._equip(sub)
         sub.task_summary_enabled, sub.start_cwd, sub.cwd = False, self.cwd, self.cwd
-        sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE
+        sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE.format(steps=sub.max_steps)
         sub.resume_event = self.resume_event  # (/pause holds it too)
         self._subagents.add(sub)
         started = time.monotonic()
@@ -4073,7 +4264,7 @@ Rules:
         near_time = time_left is not None and time_left <= self.time_limit * self.WRAP_UP_SHARE
         if not near_time and steps_left > max(3, self.max_steps // 20):
             return False
-        left = f"about {_minutes(time_left)}" if near_time else f"{steps_left} step{'s' * (steps_left != 1)}"
+        left = f"about {_minutes(time_left)}" if near_time else _count(steps_left, "step")
         self._log(f"[LIMIT] {left} left: the model is told to finish.", style="yellow")
         self.conversation_history.append({"role": "user", "content": (
             f"[SYSTEM NOTE] This request is near its limit: {left} left. Stop exploring and finish now: call "
@@ -4146,7 +4337,7 @@ Rules:
         if window and window < self.max_prompt_len:
             self._log(f"[CONTEXT] {self.model} is served with a {window}-token context window: the max prompt "
                       f"length goes from {self.max_prompt_len} to {window}.", style="yellow")
-            self.max_prompt_len = window
+            self.asked_prompt_len, self.max_prompt_len = self.max_prompt_len, window
 
     # What an agent learns of its endpoint (refusals, measurements), passed on to the agents it starts
     _ENDPOINT_LEARNED = ("_send_reasoning", "_effort_rejected", "_token_param", "_token_ratio", "_images_rejected")
@@ -4212,7 +4403,7 @@ Rules:
         self.final_summary = ""
         usage_before = dict(self.usage_totals)  # SHUTDOWN reports this run's share
         deadline = self._deadline = time.monotonic() + self.time_limit if self.time_limit > 0 else None
-        warned = False
+        warned, untitled = False, self.task_summary_enabled and self.loop_iteration <= 1
         try:
             while step < self.max_steps and not self.stop_event.is_set():
                 self._wait_if_paused(step)
@@ -4254,7 +4445,8 @@ Rules:
                     status = "error"
                     break
                 overflow_retries = 0
-                if step == 1 and self.task_summary_enabled and self.loop_iteration <= 1:  # never delays the task
+                if untitled:  # after the first reply: it never delays the task
+                    untitled = False
                     threading.Thread(target=self.generate_task_summary, args=(user_request, generation),
                                      daemon=True).start()
                 message = response["choices"][0]["message"]
@@ -4417,8 +4609,8 @@ Rules:
                 status = "max_iterations"
             if self.stop_event.is_set():
                 status = "stopped"
-            self._log({"loop_complete": f"[LOOP] Objective complete after {self.loop_iteration} iteration(s).",
-                       "max_iterations": f"[LOOP] Stopped after the maximum of {max_iterations} iteration(s).",
+            self._log({"loop_complete": f"[LOOP] Objective complete after {_count(self.loop_iteration, 'iteration')}.",
+                       "max_iterations": f"[LOOP] Stopped after the maximum of {_count(max_iterations, 'iteration')}.",
                        "stopped": "[LOOP] Stopped.", "error": "[LOOP] Stopped: the iteration failed."}[status],
                       style="green" if status == "loop_complete" else "yellow")
             return status
@@ -4957,6 +5149,7 @@ if _TEXTUAL_AVAILABLE:
             self._tail_line: _Line | None = None  # the line those rows were computed for
             self._width = 0
             self._cache: dict[int, Strip] = {}
+            self._fresh = 0  # rows from here on changed since they were last painted (see _settle)
             self._cr = False  # a '\r' ended the last chunk: decided by what follows
             self._fold: _Line | None = None  # header of the fold new lines join
             self._linger = False  # the open fold stays open when it ends (until it scrolls out of view)
@@ -4979,8 +5172,7 @@ if _TEXTUAL_AVAILABLE:
                 yield
             finally:
                 self._bulk = False
-                self._cache.clear()
-                self._settle(follow)
+                self._settle(follow, 0)
 
         def write(self, text: str, style="") -> None:
             """Append streamed text: '\\n' ends a line, a lone '\\r' rewinds it."""
@@ -5059,17 +5251,15 @@ if _TEXTUAL_AVAILABLE:
                     head.runs = [(len(head.plain), head.runs[0][1] if head.runs else "")]
                     a, b = (bisect.bisect_left(self._rows, (k, -1, -1)) for k in (hi, hi + 1))
                     self._rows[a:b] = self._line_rows(hi)
-                    self._cache.clear()
-                    self._settle(self._at_bottom())
+                    self._settle(self._at_bottom(), a)
             elif count:  # retitle the header, then roll the fold up
-                head.plain = f"▾ {head.plain} · {count} line{'s' * (count != 1)}"
+                head.plain = f"▾ {head.plain} · {_count(count, 'line')}"
                 head.runs, head.folded = [(len(head.plain), head.runs[0][1] if head.runs else "")], False
                 a, b = (bisect.bisect_left(self._rows, (k, -1, -1)) for k in (hi, hi + 1))
                 self._rows[a:b] = self._line_rows(hi)
                 if linger:
                     self._lingering.append((head, hi + self._dropped, len(self._lines) - 2 - hi))
-                    self._cache.clear()
-                    self._settle(self._at_bottom())
+                    self._settle(self._at_bottom(), a)
                 else:
                     self.toggle_fold(head, follow=self._at_bottom())
 
@@ -5196,11 +5386,11 @@ if _TEXTUAL_AVAILABLE:
             start = end - len(lines)
             if not lines or start < 0 or self._lines[-1].plain or self._lines[start:end] != lines:
                 return False
-            follow = self._at_bottom()
-            del self._rows[bisect.bisect_left(self._rows, (start, -1, -1)):]
+            follow, first = self._at_bottom(), bisect.bisect_left(self._rows, (start, -1, -1))
+            del self._rows[first:]
             del self._lines[start:end]
             self._tail = 0
-            self._settle(follow)
+            self._settle(follow, first)
             return True
 
         def close_line(self, settle: bool = True) -> None:
@@ -5260,19 +5450,29 @@ if _TEXTUAL_AVAILABLE:
                 rows = rows[:line.clip]
             self._rows.extend(rows)
             self._tail, self._tail_line = keep + len(rows), line
-            for key in [k for k in self._cache if k >= first]:
-                del self._cache[key]
+            self._fresh = min(self._fresh, first)
 
-        def _settle(self, follow: bool) -> None:
+        def _settle(self, follow: bool, first: int | None = None) -> None:
+            """After a write: the view brought up to date. *first*: the first row that changed, if it is above
+            the open line's. Only the rows from there on are painted again, unless the view scrolls."""
             self._retail()
+            first = self._fresh = min(self._fresh, len(self._rows) if first is None else first)
             excess = len(self._lines) - self.max_lines
             if excess > max(50, self.max_lines // 10):
                 self._trim(excess)
+                first = 0
+            for key in [k for k in self._cache if k >= first]:
+                del self._cache[key]
             if self._bulk:
                 return
+            self._fresh = len(self._rows)
             self._roll_up_unseen(follow)
             self._rows_changed(follow)
-            self.refresh()
+            top, (width, height) = first - int(self.scroll_y), self.size
+            if top <= 0:
+                self.refresh()
+            elif top < height:
+                self.refresh(Region(0, top, width, height - top))
 
         def _trim(self, count: int) -> None:
             """Drop the oldest *count* lines, keeping the viewport on the same text."""
@@ -5336,8 +5536,8 @@ if _TEXTUAL_AVAILABLE:
             title = line.plain
             if not title:
                 return Text("─" * width, style)
-            if cell_len(title) > width - 6:
-                title = title[:max(1, width - 7)] + "…"
+            if cell_len(title) > width - 4:
+                title = title[:max(1, width - 5)] + "…"
             out = Text("── ", style)
             out.append(title, style)
             out.append(" " + "─" * max(0, width - cell_len(title) - 4), style)
@@ -5695,7 +5895,7 @@ if _TEXTUAL_AVAILABLE:
                 return
             self.head = None
             fence = _MD_FENCE_RE.match(raw)
-            if fence:
+            if fence and not (fence[1][0] == "`" and "`" in raw[fence.end():]):  # (```code``` on one line is none)
                 self.fence = fence.group(1)
                 self._emit([(raw, _C_DIM)])
             elif _MD_HR_RE.match(raw):
@@ -5722,8 +5922,7 @@ if _TEXTUAL_AVAILABLE:
         def __init__(self, **kwargs):
             super().__init__(placeholder="Find…", **kwargs)
             self.target: OutputLog | None = None
-            self._matches: list[tuple[int, int]] = []
-            self._pos = 0
+            self._at = (0, 0)  # the match shown: (line, counting those trimmed away, offset)
 
         def start(self, log: OutputLog) -> None:
             self.target, self.display = log, True
@@ -5741,18 +5940,20 @@ if _TEXTUAL_AVAILABLE:
             self.action_step(-1)
 
         def _search(self) -> None:
-            self._matches = self.target.find_all(self.value) if self.value and self.target else []
-            self._pos = len(self._matches)
+            self._at = (1 << 60, 0)
             self.action_step(-1)
 
         def action_step(self, delta: int) -> None:
-            if not self._matches:
+            """The next match in the log as it is now: lines come, and the oldest go, while it is read."""
+            found = [(i + self.target._dropped, k) for i, k in self.target.find_all(self.value)] if self.value else []
+            if not found:
                 self.border_subtitle = f"no matches · {self.HINT}" if self.value else self.HINT
                 return
-            self._pos = (self._pos + delta) % len(self._matches)
-            i, k = self._matches[self._pos]
-            self.target.show_match(i, k, k + len(self.value))
-            self.border_subtitle = f"{self._pos + 1}/{len(self._matches)} · {self.HINT}"
+            pos = bisect.bisect_left(found, self._at)
+            pos = (pos + (delta if delta < 0 or self._at in found[pos:pos + 1] else 0)) % len(found)
+            self._at = i, k = found[pos]
+            self.target.show_match(i - self.target._dropped, k, k + len(self.value))
+            self.border_subtitle = f"{pos + 1}/{len(found)} · {self.HINT}"
 
         def action_close(self) -> None:
             self.display = False
@@ -5927,6 +6128,7 @@ if _TEXTUAL_AVAILABLE:
             elif self._screen is not None and (cols, rows) != (self._screen.columns, self._screen.lines):
                 self._screen.resize(rows, cols)
                 self._set_winsize()
+                self._scroll_to(self._scroll)  # (fewer lines may be left above)
             self.refresh()
 
         def _spawn(self, cols: int, rows: int) -> None:
@@ -5955,8 +6157,9 @@ if _TEXTUAL_AVAILABLE:
             os.set_blocking(fd, False)
             self._screen = _ScrollbackScreen(cols, rows, history=5000)
             self._screen.write_process_input = lambda data: self._send(data.encode())  # answers DSR queries
-            self._stream = pyte.ByteStream(self._screen)
-            self._status, self._scroll = "", 0
+            self._stream = _ShellStream(self._screen)
+            self._status = ""
+            self._scroll_to(0)
             asyncio.get_running_loop().add_reader(fd, self._on_readable)
 
         def _set_winsize(self) -> None:
@@ -5975,10 +6178,12 @@ if _TEXTUAL_AVAILABLE:
             if not data:
                 self._exited()
                 return
-            history = len(self._screen.history.top)
+            pushed = self._screen.pushed
             self._stream.feed(data)
-            self._scroll = 0
-            if self.text_selection is not None and len(self._screen.history.top) != history:
+            pushed = self._screen.pushed - pushed
+            if self._scroll:  # reading back: the same lines stay in view
+                self._scroll_to(self._scroll + pushed)
+            if self.text_selection is not None and pushed:
                 self.screen.selections = {w: s for w, s in self.screen.selections.items() if w is not self}
             self.refresh()
 
@@ -6041,7 +6246,7 @@ if _TEXTUAL_AVAILABLE:
                 self._send(b"\x1b[200~" + text.encode() + b"\x1b[201~")
             else:
                 self._send(text.replace("\r\n", "\r").replace("\n", "\r").encode())
-            self._scroll = 0
+            self._scroll_to(0)
 
         def on_paste(self, event: events.Paste) -> None:
             event.stop()
@@ -6077,13 +6282,21 @@ if _TEXTUAL_AVAILABLE:
                 return
             data = self._key_bytes(event)
             if data:
-                self._scroll = 0
+                self._scroll_to(0)
                 self._send(data)
 
-        def _scroll_by(self, rows: int) -> None:
+        def _scroll_to(self, rows: int) -> None:
+            """Show the lines *rows* above the latest ones."""
             if self._screen is not None:
-                self._scroll = max(0, min(len(self._screen.history.top), self._scroll + rows))
+                self._scroll = max(0, min(len(self._screen.history.top), rows))
+                self.border_subtitle = f"{self._scroll} lines back · any key returns" if self._scroll else ""
                 self.refresh()
+
+        def _scroll_by(self, rows: int) -> None:
+            if self._screen is not None and self._screen.main is not None:  # (less, vim: the wheel moves in them)
+                self._send(self._key_bytes(events.Key("up" if rows > 0 else "down", None)) * min(3, abs(rows)))
+            else:
+                self._scroll_to(self._scroll + rows)
 
         def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
             event.stop()
@@ -6108,8 +6321,7 @@ if _TEXTUAL_AVAILABLE:
 
         def _style(self, char, cursor: bool, selected: bool) -> Style:
             if cursor and self.app.TEMPLEOS:  # the prompt's cursor: black and yellow by turns
-                return Style(bold=char.bold or None, **({"color": "#0000aa", "bgcolor": "#ffff55"} if self.app._yellow
-                                                        else {"color": "#ffffff", "bgcolor": "#140000"}))
+                return Style(bold=char.bold or None, color="#ffffff", bgcolor="#140014")
             key = (char.fg, char.bg, char.bold, char.italics, char.underscore, char.reverse,
                    char.strikethrough, cursor, selected)
             style = self._styles.get(key)
@@ -6210,20 +6422,22 @@ if _TEXTUAL_AVAILABLE:
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self._lines, self._label_rows = "", []
+            self._lines, self._label_rows, self._drawn = "", [], None
 
         def sync(self, left: Widget | None, right: Widget | None, label: str = "") -> None:
             """Draw the line beside *left* and *right* (the panes, joined to their borders)."""
-            def side(pane, y):
-                if pane is None or not pane.display or not pane.region.height:
+            def side(box, y):
+                if box is None or not box.height:
                     return None
-                top, bottom = pane.region.y, pane.region.bottom - 1
-                return "top" if y == top else "bottom" if y == bottom else "in" if top < y < bottom else None
+                return "top" if y == box.y else "bottom" if y == box.bottom - 1 else "in" if box.y < y < box.bottom else None
 
             focused = self.app.focused
             double = [pane is not None and focused is not None and pane in focused.ancestors_with_self
                       for pane in (left, right)]
-            top = right.region.y if right is not None else 0
+            left, right = (pane.region if pane is not None and pane.display else None for pane in (left, right))
+            if self._drawn == (drawn := (left, right, self.region, double, label)):
+                return
+            self._drawn, top = drawn, right.y if right else 0
             rows, label_rows = [], []
             for y in range(self.region.y, self.region.bottom):
                 ends = side(left, y), side(right, y)
@@ -6334,6 +6548,16 @@ if _TEXTUAL_AVAILABLE:
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.spans: list[tuple] = []
+            self._text = Text()
+
+        def update(self, content: Text, *, layout: bool = True) -> None:
+            """Nothing for the text it shows; a layout pass (it repaints the whole pane) only for another height."""
+            def height(text: Text) -> int:  # 0: a line may wrap
+                lines = text.plain.split("\n")
+                return len(lines) * all(cell_len(line) <= self.size.width for line in lines)
+            old, self._text = self._text, content
+            if content != old:
+                super().update(content, layout=not height(content) or height(content) != height(old))
 
         def on_click(self, event: events.Click) -> None:
             for row, x0, x1, callback in self.spans:
@@ -6362,6 +6586,18 @@ if _TEXTUAL_AVAILABLE:
             line.truncate(width, overflow="ellipsis")
         return Text("\n").join(lines)
 
+    def _flow(items: list[Text], width: int) -> Text:
+        """*items*, each with a blank in front, in as few rows of *width* cells as they take."""
+        rows = [Text()]
+        for item in items:
+            if rows[-1].plain and rows[-1].cell_len + item.cell_len > width:
+                rows.append(Text())
+            rows[-1].append_text(item)
+        return Text("\n").join(rows)
+
+    def _hint(text: str, width: int) -> Text:
+        return _flow([Text(f" {word}", _C_DIM) for word in text.split()], width)
+
     def _prompt_messages(agent: TempleAgent) -> list[dict]:
         """The messages the model gets with the next call (as if a message followed a final reply)."""
         hist = list(agent.conversation_history)
@@ -6384,7 +6620,6 @@ if _TEXTUAL_AVAILABLE:
             self._leaf: str | None = None  # the file the diff leaf sits under (also while it rolls up)
             self._leaf_stat: Any = False  # the file's stat when the leaf was filled (False: not yet)
             self._measured: dict[str, tuple] = {}  # path -> (stat, (added, removed, label) or None)
-            self._job_ends: dict[int, float] = {}
             self._ctx_cache: tuple = (None, None)
             self._next = 0.0
 
@@ -6399,17 +6634,19 @@ if _TEXTUAL_AVAILABLE:
             yield _Rows(classes="head head-context")
             yield _Rows(classes="context")
 
+        def on_resize(self) -> None:  # (its lines are broken to fit)
+            self.update(force=True)
+
         def toggle(self, section: str) -> None:
             self.folded ^= {section}
             self.update(force=True)
 
         def update(self, force: bool = False) -> None:
             """Redraw (at most twice a second unless forced) while the pane is on screen."""
-            now = time.monotonic()
-            if not self.is_mounted or (not force and now < self._next):
+            now, width = time.monotonic(), self.size.width
+            if not self.is_mounted or not width or (not force and now < self._next):
                 return
             self._next = now + 0.5
-            width = max(20, self.size.width)
             self._update_changes(width)
             self._update_jobs(width)
             self._update_context(width)
@@ -6494,7 +6731,7 @@ if _TEXTUAL_AVAILABLE:
 
         def _update_changes(self, width: int) -> None:
             files, log = self.changed_files(), self.query_one(".diff", OutputLog)
-            self._head("changes", "Changes", f"{len(files)} file{'s' * (len(files) != 1)}" if files else "none yet")
+            self._head("changes", "Changes", _count(len(files), "file") if files else "none yet")
             self.query_one(".changes").display = "changes" not in self.folded
             rows = self._tree(files)
             leaf = next((r for r in rows if r[1] is None and r[3][0] == self._leaf), None)
@@ -6515,14 +6752,15 @@ if _TEXTUAL_AVAILABLE:
             for body in bodies:
                 body.spans = []
             if not files:
-                texts[0].append(" The files the agent changes appear here; a click on one shows its diff.", _C_DIM)
+                texts[0].append_text(_hint("The files the agent changes appear here; a click on one shows its diff.",
+                                           width))
             for row in rows:
                 depth, key, name, item = row
                 line = Text(" " + "  " * depth)
                 if key is not None:
                     shut = key in self.collapsed
                     line.append("▸ " if shut else "▾ ", "#87d7ff").append(name, "bold #87d7ff")
-                    line.append(f" · {item} file{'s' * (item != 1)}" if shut else "", _C_DIM)
+                    line.append(f" · {_count(item, 'file')}" if shut else "", _C_DIM)
                     callback = lambda k=key: self.toggle_folder(k)
                 else:
                     path, change, (added, removed, label) = item
@@ -6614,7 +6852,7 @@ if _TEXTUAL_AVAILABLE:
                 lines += [[("     " + ln, _C_DIM)] for ln in self._tail(tab.cmd_tail, 3)]
             jobs = sorted(list(tab.agent.job_history.items()), key=lambda j: (j[1][0].poll() is not None, -j[0]))
             running, finished = 0, 0
-            for n, (proc, log, command, started) in jobs:
+            for n, (proc, log, command, started, ended) in jobs:
                 code = proc.poll()
                 if code is None:
                     running += 1
@@ -6630,9 +6868,9 @@ if _TEXTUAL_AVAILABLE:
                         pass
                 elif finished < 3:
                     finished += 1
-                    ended, code = self._job_ends.setdefault(n, now), _shell_code(code)
+                    code = _shell_code(code)
                     lines.append([(" ✓ " if code == 0 else " ✗ ", _C_OK if code == 0 else _C_FAIL),
-                                  (f"job {n} · exit {code} · ran {_fmt_secs(ended - started)} · ", _C_DIM),
+                                  (f"job {n} · exit {code} · ran {_fmt_secs((ended or now) - started)} · ", _C_DIM),
                                   (command, "#c8d0e0")])
             for i, parts in enumerate(lines):
                 line, button = Text(), None
@@ -6647,7 +6885,7 @@ if _TEXTUAL_AVAILABLE:
                     line.append_text(button)
                 text.append("\n" if i else "").append_text(line)
             if not lines:
-                text.append(" Nothing running. The current command and background jobs show here.", _C_DIM)
+                text.append_text(_hint("Nothing running. The current command and background jobs show here.", width))
             busy = (tab.phase == "running" and tab.busy()) + running
             self._head("jobs", "Jobs", f"{busy} running" if busy else "idle")
             body.display = "jobs" not in self.folded
@@ -6685,22 +6923,22 @@ if _TEXTUAL_AVAILABLE:
                 text.append("█" * cells, color)
                 filled += cells
             text.append("░" * (bar - filled), "#4f74b3")
-            text.append("\n")
-            for name, color in _CTX_PARTS:
-                text.append(" ■ ", color).append(f"{name} {_fmt_tokens(parts[name])}", "#c8d0e0")
+            text.append("\n").append_text(_flow([Text(" ■ ", color).append(f"{name} {_fmt_tokens(parts[name])}", "#c8d0e0")
+                                                 for name, color in _CTX_PARTS], width))
             reply, warn = agent.last_reply, ""
-            text.append("\n last reply: ", _C_DIM)
             if not reply:
-                text.append("none yet", _C_DIM)
+                text.append("\n last reply: none yet", _C_DIM)
             else:
                 prompt = reply.get("prompt_tokens") or 0
                 bits = [f"{reply.get('completion_tokens', '?')} tok out",
                         *([f"{self.tab.tok_rate:.0f} tok/s"] if self.tab.tok_rate else []),
                         f"finish {reply.get('finish_reason') or '?'}",
-                        f"{reply['tool_calls']} tool call{'s' * (reply['tool_calls'] != 1)}"]
+                        _count(reply["tool_calls"], "tool call")]
                 if prompt:
                     bits.insert(1, f"cache {(reply.get('cached_tokens') or 0) * 100 // prompt}%")
-                text.append(" · ".join(bits), "#c8d0e0")
+                bits = [f"{bit} ·" for bit in bits[:-1]] + bits[-1:]
+                text.append("\n").append_text(_flow([Text(" last reply:", _C_DIM)]
+                                                    + [Text(f" {bit}", "#c8d0e0") for bit in bits], width))
                 if reply.get("truncated"):
                     warn = "cut off at the output limit"
                 elif reply.get("finish_reason") == "tool_calls" and not reply["tool_calls"]:
@@ -6709,7 +6947,7 @@ if _TEXTUAL_AVAILABLE:
                 text.append(f"\n ⚠ {warn}", "bold #ff8787")
             text.append("\n click for every message the model gets", _C_DIM)
             body.spans = [(row, 0, None, lambda: self.app.push_screen(ContextScreen(self.tab.agent)))
-                          for row in range(5)]
+                          for row in range(text.plain.count("\n") + 1)]
             body.display = "context" not in self.folded
             body.update(_crop(text, width))
 
@@ -6807,19 +7045,23 @@ if _TEXTUAL_AVAILABLE:
             text = self._begin()
             tab = self.app.tab
             active = tab.pane if tab else "status"
-            for pane in tab.panes() if tab else _PANES[:4]:
-                label = f" {pane.title()} "
-                if tab and pane != active and pane == "status" and tab.unseen_changes():
-                    label = f" Status ({tab.unseen_changes()}) "
-                elif tab and pane != active and pane == "tools" and tab.tools_unseen:
-                    label = " Tools ● "
-                elif tab and pane == "subagents" and (running := tab.subagents_running()[0]):
-                    label = f" Subagents {_SPINNER[int(time.monotonic() * 10) % len(_SPINNER)]}{running} "
+            labels = {pane: pane.title() for pane in (tab.panes() if tab else _PANES[:4])}
+            if tab and active != "status" and tab.unseen_changes():
+                labels["status"] += f" ({tab.unseen_changes()})"
+            if tab and active != "tools" and tab.tools_unseen:
+                labels["tools"] += " ●"
+            if tab and "subagents" in labels and (running := tab.subagents_running()[0]):
+                labels["subagents"] += f" {_SPINNER[int(time.monotonic() * 10) % len(_SPINNER)]}{running}"
+            cells = sum(map(cell_len, labels.values())) + len(labels) - 1
+            pad = " " if cells + 2 * len(labels) <= width else ""
+            room = width if cells <= width else max(1, (width + 1) // len(labels) - 1)
+            for pane, label in labels.items():  # narrow: without the blanks, then shorter names, but every tab
                 style = (("bold #0000aa on #ffff55" if pane == active else "#0000aa on #ffffff") if self.app.TEMPLEOS
                          else "bold #000000 on #06989a" if pane == active else "#e5e5e5 on #0b2f5e")
-                self._add(text, label, style, f"show_pane('{pane}')")
+                self._add(text, f"{pad}{label[:room]}{pad}", style, f"show_pane('{pane}')")
                 text.append(" ")
-            text.append("F3 switches", "#6f8fc0")
+            if width - text.cell_len >= 11:
+                text.append("F3 switches", "#6f8fc0")
             return text
 
     def _marquee(text: str, width: int, speed: float = 8) -> str:
@@ -6829,34 +7071,55 @@ if _TEXTUAL_AVAILABLE:
         return (loop[shift:] + loop[:shift])[:width]
 
     class AgentTabs(_ClickBar):
-        """The agent tab strip of the left panel: one tab per agent, + opens one."""
+        """The agent tab strip of the left panel: one tab per agent, + opens one. The active one
+        is always in view: ‹ and › stand for the tabs that do not fit (a click lists them all)."""
 
         def build(self, width: int) -> Text:
             text = self._begin()
-            tabs, active = self.app.tabs, self.app.tab
+            tabs, active, labels = self.app.tabs, self.app.tab, []
             slot = max(8, (width - 4) // max(1, len(tabs)) - 1)
             for pos, tab in enumerate(tabs, 1):
                 mark, close = tab.mark(), " ×" if tab is active and len(tabs) > 1 else ""
                 title = " ".join(tab.agent.task_summary.split()) or "Agent"
                 room = max(1, slot - len(str(pos)) - len(mark) - len(close) - 3)
-                if self.app.TEMPLEOS:  # the title scrolls right to left, as TempleOS's do
+                if self.app.TEMPLEOS and self.app.app_focus:  # the title scrolls right to left, as TempleOS's do
                     title = _marquee(title, min(room, len(title) + 10))
+                elif self.app.TEMPLEOS and cell_len(title) <= room:  # (still while another window has the focus)
+                    title = title.ljust(min(room, len(title) + 10))
                 elif cell_len(title) > room:
                     title = title[:max(1, room - 1)] + "…"
+                labels.append((f" {pos} {mark}{title}", close))
+            here, first, last = tabs.index(active) if active in tabs else 0, 0, len(tabs)
+            while last - first > 1 and sum(cell_len(a + b) + 2 for a, b in labels[first:last]) + 5 > width:
+                first, last = (first + 1, last) if here - first >= last - 1 - here else (first, last - 1)
+            asks = f"bold #000000 on {_pulse('#ffd75f', '#8a6d1f')}"
+            if first:
+                self._add(text, "‹", asks if any(tab.waiting for tab in tabs[:first]) else "#6f8fc0", "tab_switcher")
+            for pos, tab in enumerate(tabs[first:last], first + 1):
+                label, close = labels[pos - 1]
                 style = (("bold #ffffff on #0000aa" if self.app.TEMPLEOS else "bold #000000 on #06989a")
-                         if tab is active else
-                         f"bold #000000 on {_pulse('#ffd75f', '#8a6d1f')}" if tab.waiting
+                         if tab is active else asks if tab.waiting
                          else "#0000aa on #ffffff" if self.app.TEMPLEOS else "#e5e5e5 on #0b2f5e")
-                self._add(text, f" {pos} {mark}{title}", style, f"select_tab({pos})")
+                self._add(text, label, style, f"select_tab({pos})")
                 if close:
                     self._add(text, close, style, f"close_tab({pos})")
                 text.append(" ", style)
                 text.append(" ")
+            if last < len(tabs):
+                self._add(text, "›", asks if any(tab.waiting for tab in tabs[last:]) else "#6f8fc0", "tab_switcher")
             self._add(text, " + ", "bold #0000aa on #ffffff" if self.app.TEMPLEOS else "bold #ffff5f on #0b2f5e",
                       "new_tab")
             if width - text.cell_len > 17:
                 text.append(" ^T new ^G go to", "#6f8fc0")
             return text
+
+    def _fit(screen: ModalScreen, part: str, rest: int, most: int = 20) -> None:
+        """A dialog's *part* that grows takes the rows that its *rest* leaves: all of the dialog stays in view.
+        (Rows, not vh: Textual makes the box around a part capped in vh as high as if it had no cap.)"""
+        grows = screen.query_one(part)
+        grows.styles.max_height = max(3, min(most, screen.size.height * 9 // 10 - rest))
+        if isinstance(grows, OptionList):  # (its size has changed: the highlighted option again)
+            screen.call_after_refresh(grows.scroll_to_highlight)
 
     class TabSwitcher(ModalScreen):
         """Ctrl+G: the agent tabs as a list. 1-9 (or ↑↓ Enter, or a click) select,
@@ -6866,7 +7129,7 @@ if _TEXTUAL_AVAILABLE:
         TabSwitcher { align: left top; background: transparent; }
         #switcher-box { width: 72; max-width: 96%; height: auto; margin: 1 0 0 1; border: round #06989a;
                         background: #0b2f5e; padding: 0 1; }
-        #switcher-box OptionList { height: auto; max-height: 20; border: none; background: #0b2f5e;
+        #switcher-box OptionList { height: auto; border: none; background: #0b2f5e;
                                    padding: 0; }
         """
         BINDINGS = [*(Binding(str(n), f"pick({n})", show=False) for n in range(1, 10)),
@@ -6899,6 +7162,9 @@ if _TEXTUAL_AVAILABLE:
             options.highlighted = self.tabs.index(self.current) if self.current in self.tabs else 0
             options.focus()
 
+        def on_resize(self) -> None:
+            _fit(self, "#switcher-box OptionList", 4)
+
         def action_pick(self, pos: int) -> None:
             if pos <= len(self.tabs):
                 self.dismiss(("select", pos))
@@ -6922,7 +7188,7 @@ if _TEXTUAL_AVAILABLE:
         ModelScreen { align: center middle; background: #000000 50%; }
         #models { width: 72; max-width: 96%; height: auto; max-height: 90%; border: double #5fd7ff;
                   background: #0b2f5e; padding: 0 1; }
-        #models OptionList { height: auto; max-height: 20; border: none; background: #0b2f5e; padding: 0; }
+        #models OptionList { height: auto; border: none; background: #0b2f5e; padding: 0; }
         #models Input { margin: 1 0 0 0; }
         """
         BINDINGS = [Binding("up", "move(-1)", show=False), Binding("down", "move(1)", show=False),
@@ -6943,6 +7209,9 @@ if _TEXTUAL_AVAILABLE:
             self.query_one("#models").border_title = "Choose a model"
             self._fill("")
             self.query_one(Input).focus()
+
+        def on_resize(self) -> None:
+            _fit(self, "#models OptionList", 7)
 
         def _fill(self, query: str) -> None:
             options = self.query_one(OptionList)
@@ -6981,15 +7250,16 @@ if _TEXTUAL_AVAILABLE:
         #approval { width: 96; max-width: 96%; height: auto; max-height: 90%; border: double #ffd75f;
                     background: #0b2f5e; padding: 0 1; }
         #approval-said { margin: 1 0 0 0; max-height: 2; }
-        #approval-cmd { height: auto; max-height: 16; margin: 1 0; background: #000000; }
-        #approval-cmd.-plan { max-height: 30; }
+        #approval-cmd { height: auto; margin: 1 0; background: #000000; }
         #approval-buttons { height: auto; align: center middle; }
         #approval-buttons Button { margin: 0 1; min-width: 16; }
         #approval-suggest { margin: 1 0 0 0; }
         """
         BINDINGS = [Binding("y", "decide('yes')", show=False), Binding("n", "decide('no')", show=False),
                     Binding("a", "decide('always')", show=False),
-                    Binding("escape,ctrl+c", "decide('no')", show=False)]
+                    Binding("escape,ctrl+c", "decide('no')", show=False),
+                    *(Binding(key, f"scroll_command({rows})", show=False)
+                      for key, rows in (("up", -1), ("down", 1), ("pageup", -10), ("pagedown", 10)))]
 
         def __init__(self, command: str, said: str = "", agent: str = ""):
             super().__init__()
@@ -7019,7 +7289,7 @@ if _TEXTUAL_AVAILABLE:
                                   + ("use a file tool:" if file_tool else "run this command:")), style="bold #ffd75f"))
                 if self.said and not plan:
                     yield Static(Text(self.said, style="italic #c8d0e0"), id="approval-said")
-                with VerticalScroll(id="approval-cmd", classes="-plan" if plan else ""):
+                with VerticalScroll(id="approval-cmd"):
                     yield Static(Syntax(self.command.partition("\n\n")[2] if plan else self.command,
                                         "markdown" if plan else "diff" if file_tool else "bash", theme="ansi_dark",
                                         word_wrap=True, background_color="#000000"))
@@ -7039,6 +7309,16 @@ if _TEXTUAL_AVAILABLE:
                                                         TempleAgent.PLAN_TOOL: "Approve the plan"}.get(
                 self.tool, "Approve command")
             self.query_one("#yes").focus()
+
+        def on_resize(self) -> None:
+            _fit(self, "#approval-cmd", 12 + 3 * any(said.display for said in self.query("#approval-said")),
+                 30 if self.tool == TempleAgent.PLAN_TOOL else 16)
+            box, command = self.query_one("#approval"), self.query_one("#approval-cmd")
+            self.call_after_refresh(lambda: setattr(box, "border_subtitle",
+                                                    "↑↓ PgUp PgDn scroll" if command.max_scroll_y else ""))
+
+        def action_scroll_command(self, rows: int) -> None:
+            self.query_one("#approval-cmd").scroll_relative(y=rows, animate=False)
 
         def action_decide(self, verdict: str) -> None:
             if verdict != "no" and time.monotonic() - self._opened < 0.4:
@@ -7076,7 +7356,7 @@ if _TEXTUAL_AVAILABLE:
             with Vertical(id="quit"):
                 text = Text().append("Quit Temple Agent?\n", "bold #ffd75f")
                 if self.running:
-                    text.append(f"{self.running} agent{'s' * (self.running != 1)} still running will be stopped. ",
+                    text.append(f"{_count(self.running, 'agent')} still running will be stopped. ",
                                 "#ff8787")
                 text.append("The sessions are saved: the tabs reopen on the next start.", "#c8d0e0")
                 yield Static(text)
@@ -7124,6 +7404,9 @@ if _TEXTUAL_AVAILABLE:
             self.query_one("#search-input").focus()
             self._update()
 
+        def on_resize(self) -> None:
+            _fit(self, "#search-status", 9)
+
         def on_input_changed(self, event: Input.Changed) -> None:
             query = event.value.lower()
             seen, self._matches = set(), []
@@ -7135,12 +7418,12 @@ if _TEXTUAL_AVAILABLE:
             self._update()
 
         def _update(self) -> None:
-            status = self.query_one("#search-status", Static)
-            if self._matches:
-                status.update(f"{self._matches[self._pos]}\n\n[{self._pos + 1}/{len(self._matches)}] "
-                              "Ctrl+R older · Enter accept · Esc cancel")
-            else:
-                status.update("Type to search. Esc cancels.")
+            found = self._matches
+            self.query_one("#search-status", Static).update(
+                found[self._pos] if found else "No match." if self.query_one("#search-input", Input).value
+                else "Type to search.")
+            self.query_one("#search").border_subtitle = (
+                f"{self._pos + 1}/{len(found)} · Ctrl+R older · Enter accept · " if found else "") + "Esc cancel"
 
         def action_next_match(self) -> None:
             if self._matches:
@@ -7196,10 +7479,10 @@ if _TEXTUAL_AVAILABLE:
         ("Images", "read_file shows the agent images (PNG, JPEG, GIF, WebP); image paths in a prompt (typed, or a "
                    "file dropped on the terminal) are attached to it · for vision models: without one they are dropped"),
         ("Subagents", "the agent may hand side tasks (a search, a research) to subagents with a fresh context; "
-                      "they work in the background, several in parallel, while the agent goes on or waits for their "
-                      "reports (your messages reach it meanwhile) · the Subagents tab (it opens when they start) "
-                      "shows them as a tree by the turn that started them, with their state, step and current "
-                      "command; a click on one "
+                      f"they work in the background, several in parallel, for at most {_SUBAGENT_MAX_STEPS} steps "
+                      "each, while the agent goes on or waits for their reports (your messages reach it meanwhile) "
+                      "· the Subagents tab (it opens when they start) shows them as a tree by the turn that started "
+                      "them, with their state, step and current command; a click on one "
                       "(or ↑ ↓) shows its work below: its task, replies, commands with their output, and report "
                       "· /subagents off (or --subagents off) turns them off"),
         ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
@@ -7256,10 +7539,10 @@ if _TEXTUAL_AVAILABLE:
                         yield Input(_setting_text(self.values.get(key)), id=f"set-{key}", placeholder=hint,
                                     password=key == "api_key")
                 yield Static(id="settings-error")
-                yield Static(Text("Tab ↑↓ move · Enter saves for every tab · Esc cancels", _C_DIM))
 
         def on_mount(self) -> None:
-            self.query_one("#settings").border_title = "Settings"
+            box = self.query_one("#settings")
+            box.border_title, box.border_subtitle = "Settings", "Tab ↑↓ move · Enter saves for every tab · Esc cancels"
             self.query_one(Input).focus()
 
         def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -7355,10 +7638,10 @@ if _TEXTUAL_AVAILABLE:
                     yield Static(Text(heading, style=f"bold {_C_ANSWER}"))
                     yield Static(_help_table(rows))
                     yield Static("")
-                yield Static(Text("Esc closes this help.", style=_C_DIM))
 
         def on_mount(self) -> None:
-            self.query_one("#help").border_title = f"Temple Agent {__version__}"
+            box = self.query_one("#help")
+            box.border_title, box.border_subtitle = f"Temple Agent {__version__}", "↑↓ PgUp PgDn scroll · Esc closes"
 
     _REPO_URL = "https://github.com/ortegaalfredo/temple-agent"
     _TUTORIAL = (
@@ -7380,6 +7663,8 @@ if _TEXTUAL_AVAILABLE:
     class HelpPane(VerticalScroll):
         """The right panel's Help tab: version, home page, a short tutorial,
         the keys and commands, and the command-line options."""
+
+        ALLOW_MAXIMIZE = True  # (F7)
 
         def compose(self) -> ComposeResult:
             head = _C_ANSWER
@@ -7405,13 +7690,15 @@ if _TEXTUAL_AVAILABLE:
 
         @staticmethod
         def _options() -> list[tuple[str, str]]:
-            return [(", ".join(action.option_strings), action.help or "")
+            return [(", ".join(action.option_strings), (action.help or "").replace("%%", "%"))
                     for action in build_parser()._actions
                     if action.option_strings and action.help != argparse.SUPPRESS]
 
     class SwarmPane(VerticalScroll):
         """The right panel's Swarm tab, once its agent tab ran a swarm: the team (each agent's state, step and
         latest action) and the team's chat."""
+
+        ALLOW_MAXIMIZE = True
 
         def __init__(self, tab: AgentTab, **kwargs):
             super().__init__(**kwargs)
@@ -7503,7 +7790,7 @@ if _TEXTUAL_AVAILABLE:
                 return ("◆" if asking else spin, "#ffd75f", f"step {s['steps']} · {took} · "
                         + ("waiting for your approval" if asking else s["doing"]))
             return ("✓" if s["state"] == "complete" else "✗", _RUN_ENDS.get(s["state"], ("", _C_FAIL))[1],
-                    f"{s['state']} · {s['steps']} step{'s' * (s['steps'] != 1)} · {took}")
+                    f"{s['state']} · {_count(s['steps'], 'step')} · {took}")
 
         def update(self, force: bool = False) -> None:
             """Redraw the head and the tree (at most twice a second unless forced) while the pane is on screen."""
@@ -7532,7 +7819,7 @@ if _TEXTUAL_AVAILABLE:
                 failed = sum(s["state"] not in ("running", "complete") for s in group)
                 shut = self._shut(batch)
                 line = Text(f" {'▸' if shut else '▾'} ", "#87d7ff").append(
-                    f"{group[0]['clock']} · {len(group)} subagent{'s' * (len(group) != 1)}", "bold #87d7ff")
+                    f"{group[0]['clock']} · {_count(len(group), 'subagent')}", "bold #87d7ff")
                 rows.append((line.append(f" · {live} running" if live else f" · {failed} not complete" if failed
                                          else " · all complete", _C_DIM), lambda b=batch: self.toggle(b)))
                 for i, s in enumerate([] if shut else group):
@@ -7608,12 +7895,12 @@ if _TEXTUAL_AVAILABLE:
                     log.end_fold()
                     self._fold = False
                 log.write_line(f"  {'✓' if code == 0 else '✗'} exit {code} · {_fmt_secs(p.get('duration') or 0.0)}"
-                               f" · {lines} line{'s' * (lines != 1)}", _C_OK if code == 0 else _C_FAIL)
+                               f" · {_count(lines, 'line')}", _C_OK if code == 0 else _C_FAIL)
             elif event in ("LOG", "ERROR") and text and not p.get("markdown"):
                 log.write_line(text, "bold #ff5f5f" if event == "ERROR" else _LOG_STYLES.get(p.get("style"), "#c8d0e0"))
             elif event == "END":
                 outcome, style = _RUN_ENDS.get(p.get("status"), ("ended", _C_DIM))
-                log.write_rule(f"{outcome} · {p.get('steps')} step(s) · {_fmt_secs(p.get('duration') or 0.0)}", style)
+                log.write_rule(f"{outcome} · {_count(p.get('steps'), 'step')} · {_fmt_secs(p.get('duration') or 0.0)}", style)
             said = text.replace(TempleAgent.COMPLETION_MARKER, "").strip()
             if said and (event == "LLM_MESSAGE" or p.get("markdown")  # a reply, its summary; the report if not yet
                          or event == "END" and said != self._said):
@@ -7757,13 +8044,18 @@ if _TEXTUAL_AVAILABLE:
                 self.pane = self.agent.pane if self.agent.pane in _PANES[:4] else self.pane
                 self.render_history()
             log.write_line("Commands run automatically (auto-approve is ON; F2 toggles)." if self.auto_approve
-                           else "Every command asks for approval (F2 or /aa turns on auto-approve).",
+                           else f"{self.asks} (F2 or /aa turns on auto-approve).",
                            "#ffd75f" if self.auto_approve else _C_DIM)
             log.write_line("Type a task below and press Enter · F1 shows keys, mouse and commands.", _C_DIM)
 
         @property
         def args(self):
             return self.app.args
+
+        @property
+        def asks(self) -> str:
+            return ("Every command asks for approval" if self.args.confirm_reads
+                    else "Commands ask for approval, except those that only read")
 
         def render_history(self) -> None:
             """Replay a restored conversation into both panes, with its counters and title."""
@@ -7806,8 +8098,8 @@ if _TEXTUAL_AVAILABLE:
                                 self._end_command()
                                 if match:
                                     lines = len(output.splitlines())
-                                    log.write_line(f"  {'✓' if ok else '✗'} exit {match.group(1)} · {lines} line"
-                                                   f"{'s' * (lines != 1)}", _C_OK if ok else _C_FAIL)
+                                    log.write_line(f"  {'✓' if ok else '✗'} exit {match.group(1)} · "
+                                                   f"{_count(lines, 'line')}", _C_OK if ok else _C_FAIL)
                             if result is not None:
                                 _fold_command(console, label)
                                 console.write_line(output[:4000] + ("\n… (truncated)" if len(output) > 4000 else ""),
@@ -8115,14 +8407,14 @@ if _TEXTUAL_AVAILABLE:
                 ok = code == 0
                 lines = output.count("\n") + bool(output and not output.endswith("\n"))
                 summary = (f"{'✓' if ok else '✗'} exit {code} · {_fmt_secs(p.get('duration') or 0.0)}"
-                           f" · {lines} line{'s' * (lines != 1)} · {_clock()}")
+                           f" · {_count(lines, 'line')} · {_clock()}")
                 console.end_fold()
                 console.write_line(summary, f"bold {_C_OK if ok else _C_FAIL}")
                 log.write_line(f"  {summary}", _C_OK if ok else _C_FAIL)
                 self.set_phase("thinking")
             elif kind == "SHUTDOWN":
                 outcome, style = _RUN_ENDS.get(p.get("status"), ("ended", _C_DIM))
-                log.write_rule(f"{outcome} · {p.get('steps', self.step)} step(s) · "
+                log.write_rule(f"{outcome} · {_count(p.get('steps', self.step), 'step')} · "
                                f"{_fmt_secs(time.monotonic() - self._run_started)} · {_clock()}", style)
                 self.unseen = self is not self.app.tab
 
@@ -8172,7 +8464,7 @@ if _TEXTUAL_AVAILABLE:
             if self._cmd_fold:
                 self._cmd_fold, more = False, self._cmd_lines - _CMD_FOLD_LINES
                 if more > 0:
-                    self.agent_log.write_line(f"… {more} more line{'s' * (more != 1)} in the Tools pane", _C_DIM)
+                    self.agent_log.write_line(f"… {_count(more, 'more line')} in the Tools pane", _C_DIM)
                 self.agent_log.end_fold()
 
         def _agent_write(self, text: str, kind: str) -> None:
@@ -8559,15 +8851,14 @@ if _TEXTUAL_AVAILABLE:
                 self._show_approval(tab)
             else:
                 pos = self.tabs.index(tab) + 1
-                self.notify(f"Tab {pos} is waiting for your approval" + (f" (Alt+{pos})." if pos < 10 else "."),
-                            timeout=4)
+                self.notify(f"Tab {pos} is waiting for your approval (Ctrl+G {pos}).", timeout=4)
 
         def _question_asked(self, tab: AgentTab) -> None:
             if tab is self.tab:
                 self.prompt.focus()
             else:
                 pos = self.tabs.index(tab) + 1
-                self.notify(f"Tab {pos} has a question for you" + (f" (Alt+{pos})." if pos < 10 else "."), timeout=4)
+                self.notify(f"Tab {pos} has a question for you (Ctrl+G {pos}).", timeout=4)
 
         def _show_approval(self, tab: AgentTab) -> None:
             if tab is not self.tab or tab.pending_approval is None or self._approval_screen is not None:
@@ -8660,20 +8951,20 @@ if _TEXTUAL_AVAILABLE:
             else:
                 rate = tab.tok_rate
             ctx, budget = self._context_tokens(), max(1, tab.agent._prompt_budget())
+            cwd = (tab.agent.cwd if tab.agent else _safe_cwd()).replace(os.path.expanduser("~"), "~", 1)
             parts = [
                 (f"{phase[0]} {phase[1]}", "bold #000000 on #5fd7ff" if busy else "bold #000000 on #5fd787"),
                 (f"step {tab.step}/{tab.max_steps}", ""),
                 (f"ctx {_fmt_tokens(ctx)}/{_fmt_tokens(budget)} {min(999, ctx * 100 // budget)}%",
                  ("bold #ff5f5f" if self.TEMPLEOS else "bold #800000") if ctx > budget * 0.9 else ""),
-                (f"Σ {_fmt_tokens(tab.total_tokens)} tok", ""),
-                (f"{rate:.0f} tok/s", ""),
                 ("AUTO-APPROVE" if tab.auto_approve else "approve: ask",
                  "bold #ffffff on #af0000" if tab.auto_approve else ""),
                 *([("questions on", "")] if tab.agent.ask_user else []),
                 *([("PLAN MODE", "bold #000000 on #ffd75f")] if tab.agent.plan_mode else []),
                 ("sandbox ✓" if self.args.sandbox_enabled else "sandbox ✗", ""),
-                (f"{self.args.model} · "
-                 f"{(tab.agent.cwd if tab.agent else _safe_cwd()).replace(os.path.expanduser('~'), '~', 1)} · "
+                (f"Σ {_fmt_tokens(tab.total_tokens)} tok", ""),
+                *([(f"{rate:.0f} tok/s", "")] if rate >= 0.5 else []),
+                (f"{self.args.model} · {cwd if len(cwd) <= 40 else '…' + cwd[-39:]} · "
                  f"{os.path.basename(tab.session_file) if tab.session_file else 'no session'}", ""),
             ]
             status = Text(no_wrap=True, overflow="ellipsis")
@@ -8683,6 +8974,7 @@ if _TEXTUAL_AVAILABLE:
                 if i > 1:
                     status.append("│", "#0b2f5e")
                 status.append(f" {chunk} ", style)
+            status.truncate(self._status_bar.size.width or 80, overflow="ellipsis")
             if status.plain != self._last_status:
                 self._last_status = status.plain
                 # One row whatever the text: no layout pass (it would repaint every widget).
@@ -8697,7 +8989,7 @@ if _TEXTUAL_AVAILABLE:
             text = text.strip()
             if not text:
                 return
-            if text.startswith("/"):
+            if text.startswith("/") and not self._is_path(text.split()[0]):
                 self._slash_command(text)
                 return
             self.history.add(text)
@@ -8723,6 +9015,12 @@ if _TEXTUAL_AVAILABLE:
             else:
                 self.history.add(f"/swarm {arg}")
                 self.tab.start(task, swarm=size)
+
+        @staticmethod
+        def _is_path(word: str) -> bool:
+            """Whether a prompt's first word, a / in front, is a path (a file dropped on the terminal), not a command."""
+            return "/" in word[1:] or (len(word) > 1 and os.path.exists(word)
+                                       and word.lower() not in map(str.strip, _SLASH_COMMANDS))
 
         def _slash_command(self, text: str) -> None:
             command, _, arg = text.partition(" ")
@@ -8752,8 +9050,12 @@ if _TEXTUAL_AVAILABLE:
                 self._submit(f"Use the {command[1:]} skill: read {skill[1]} first and follow it."
                              + (f" {arg}" if arg else ""))
             else:
-                self.agent_log.write_line(f"Unknown command {command}. Available: "
-                                          + " ".join(c.strip() for c in _SLASH_COMMANDS) + " /<skill>", _C_FAIL)
+                near = difflib.get_close_matches(command, [*actions, *(f"/{name}" for name in find_skills(os.getcwd()))], 1)
+                self.agent_log.write_line(f"Unknown command {command}" + (f" (did you mean {near[0]}?)" if near else "")
+                                          + ". Available: " + " ".join(c.strip() for c in _SLASH_COMMANDS)
+                                          + " /<skill>", _C_FAIL)
+                if not self.prompt.text:
+                    self.prompt.set_text(text)  # to correct it
 
         def _set_plan(self, arg: str) -> None:
             """/plan [on|off|TASK]: plan mode for this tab's agent; with a task, it starts planning it."""
@@ -8805,7 +9107,7 @@ if _TEXTUAL_AVAILABLE:
             agent = self.tab.agent
             self.push_screen(SettingsScreen({
                 **agent.sampling, "api_base": agent.base_url, "api_key": agent.api_key, "model": agent.model,
-                "max_prompt_len": agent.max_prompt_len, "max_steps": agent.max_steps,
+                "max_prompt_len": agent.asked_prompt_len or agent.max_prompt_len, "max_steps": agent.max_steps,
                 "max_tokens": agent.max_tokens, "reasoning_effort": agent.reasoning_effort}), self._apply_settings)
 
         def _apply_settings(self, values: dict[str, Any] | None) -> None:
@@ -8823,7 +9125,7 @@ if _TEXTUAL_AVAILABLE:
                 if (agent.base_url, agent.model) != (values["api_base"], values["model"]):
                     # Forget what the old server or model refused or measured.
                     agent._send_reasoning, agent._token_param, agent._token_ratio = True, "", None
-                    agent._sampling_rejected, agent._effort_rejected = set(), False
+                    agent._sampling_rejected, agent._effort_rejected, agent._images_rejected = set(), False, False
                 agent._sampling_rejected -= {k for k in _SAMPLING if agent.sampling[k] != sampling[k]}  # retry
                 agent._effort_rejected &= agent.reasoning_effort == values["reasoning_effort"]
                 agent.sampling = dict(sampling)  # one assignment: the agent thread may be reading it
@@ -8831,6 +9133,7 @@ if _TEXTUAL_AVAILABLE:
                 if new_client:
                     agent.client = None  # made again on first use, for the new endpoint or key
                 agent.max_prompt_len, agent.max_steps = values["max_prompt_len"], values["max_steps"]
+                agent.asked_prompt_len = 0  # (the next request fits it to the model's window)
                 agent.max_tokens, agent.reasoning_effort = values["max_tokens"], values["reasoning_effort"]
                 tab.max_steps = agent.max_steps
             parser = build_parser()  # (the key stays off the log: it belongs in $AIC_API_KEY)
@@ -8894,14 +9197,14 @@ if _TEXTUAL_AVAILABLE:
                 return
             data, err = read_session_file(tab.session_file)
             log.write_line(f"[SESSION] {tab.session_file} (instance {tab.instance_number}) · id "
-                           f"{tab.agent.session_id} · {len(tab.agent.conversation_history)} message(s) in memory",
+                           f"{tab.agent.session_id} · {_count(len(tab.agent.conversation_history), 'message')} in memory",
                            "#87d7ff")
             if err:
                 log.write_line(f"  The saved file is unreadable: {err}", _C_FAIL)
             elif data:
                 saved = data.get("messages") if isinstance(data.get("messages"), list) else []
                 log.write_line(f"  Last saved {data.get('updated_at', '?')} (reason: {data.get('reason', '?')}, "
-                               f"step {data.get('step_count', '?')}, {len(saved)} message(s))", "#87d7ff")
+                               f"step {data.get('step_count', '?')}, {_count(len(saved), 'message')})", "#87d7ff")
             log.write_line('  Edit its "messages" array and run /reload to reshape the session.', _C_DIM)
 
         # Clipboard -------------------------------------------------------------------
@@ -8911,7 +9214,7 @@ if _TEXTUAL_AVAILABLE:
             super().copy_to_clipboard(text)
             if text:
                 threading.Thread(target=clipboard_write_native, args=(text,), daemon=True).start()
-                self.notify(f"Copied {len(text)} character{'s' * (len(text) != 1)}.", timeout=2)
+                self.notify(f"Copied {_count(len(text), 'character')}.", timeout=2)
 
         def copy_selection(self) -> bool:
             """Copy the mouse selection (if any); remembered so it is copied once."""
@@ -8985,7 +9288,7 @@ if _TEXTUAL_AVAILABLE:
             tab.auto_approve = value
             tab.agent_log.write_line(
                 "Auto-approve is ON: commands run without asking. F9 stops the agent." if value
-                else "Auto-approve is OFF: every command asks for approval.", "#ffd75f" if value else _C_OK)
+                else f"Auto-approve is OFF. {tab.asks}.", "#ffd75f" if value else _C_OK)
 
         def action_toggle_auto(self) -> None:
             self._set_auto_approve(not self.tab.auto_approve)
@@ -9046,8 +9349,10 @@ if _TEXTUAL_AVAILABLE:
             argv = None
             if not _URL_RE.match(link):
                 path, line = re.match(r"(.*?)(?::(\d+))?(?::\d+)?$", link).groups()
-                link = os.path.abspath(os.path.expanduser(path)) if path else ""
-                if not link or not os.path.exists(link):
+                tried = [os.path.abspath(os.path.join(base, os.path.expanduser(path)))
+                         for base in (self.agent.cwd if self.agent else "", os.getcwd()) if path]
+                link = next(filter(os.path.exists, tried), "")
+                if not link:
                     return
                 if os.path.isfile(link) and os.environ.get("TERM_PROGRAM") == "vscode" and shutil.which("code"):
                     argv = ["code", "-g", f"{link}:{line or 1}"]
@@ -9066,8 +9371,9 @@ if _TEXTUAL_AVAILABLE:
             if self.screen.maximized is not None:
                 self.screen.minimize()
                 return
-            widget = self.focused if isinstance(self.focused, (OutputLog, ShellWidget, StatusPane)) else self.agent_log
-            self.screen.maximize(widget, container=False)
+            panes = (OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, SubagentPane)
+            chain = self.focused.ancestors_with_self if self.focused else ()
+            self.screen.maximize(next((w for w in chain if isinstance(w, panes)), self.agent_log), container=False)
 
         def action_todos(self) -> None:
             """Slide the full task list open under the agent log, or shut again."""
@@ -9170,8 +9476,8 @@ if _TEXTUAL_AVAILABLE:
     _TOS_DARK = {0, 1, 2, 3, 4, 5, 6, 8, 9}  # backgrounds that take the light variant of a text color
     # Temple Agent's own colors as backgrounds, and as text color families (dark, light variant).
     # Markers (matched loosely: a pop-up dims the screen under it a little): #140000 is a true black, as
-    # Temple Agent's #000000 turns white, #000014 border lines are blue on white and #001400 is the
-    # blinking Prompt title (blue on white, then white on blue).
+    # Temple Agent's #000000 turns white, #000014 border lines are blue on white, #001400 is the
+    # blinking Prompt title (blue on white, then white on blue) and #140014 the text cursor (black, then yellow).
     _TOS_BG = {"12488b": 15, "0b2f5e": 15, "123f78": 15, "1d5a9e": 15, "000000": 15, "06989a": 15,
                "5fd7ff": 3, "5fd787": 2, "af0000": 4, "87d7ff": 14, "ffd75f": 14, "1f5fa8": 7, "8a6d1f": 6}
     _TOS_FAMILY = {"text": (1, 15), "gray": (8, 7), "blue": (1, 15), "cyan": (3, 11), "green": (2, 10),
@@ -9183,12 +9489,9 @@ if _TEXTUAL_AVAILABLE:
     _TOS_BLINK = {"ff8787", "ff5f5f", "af0000"}  # Temple Agent's warning reds: they blink, as in TempleOS
 
     class _TosBlink:
-        """The blink phase, the widget being painted and the widgets painted with blinking text."""
-        on, widget, seen = False, None, set()
-
-    def _tos_line_filters(widget) -> list:
-        _TosBlink.widget = widget  # (its lines go through the filter right after this)
-        return widget.app.get_line_filters()
+        """The blink phase, the ids of the styles that blink (others are equal to them: the Prompt title is
+        plain blue half of the time) and the rows of each widget last painted with one."""
+        on, styles, rows = False, set(), {}
 
     _TOS_COLORS = [Color.parse("#" + h) for h in sorted(_TOS_OUT, key=_TOS_OUT.get)]
     _tos_cache: dict = {}
@@ -9201,6 +9504,8 @@ if _TEXTUAL_AVAILABLE:
             return "black" if r > b else "border"
         if r < 5 and b < 5 and abs(g - 20) < 6:
             return "blinktitle"
+        if g < 5 and abs(r - 20) < 6 and abs(b - 20) < 6:
+            return "cursor"
         return "%02x%02x%02x" % (r, g, b)
 
     def _tos_family(rgb: str) -> str:
@@ -9242,24 +9547,27 @@ if _TEXTUAL_AVAILABLE:
         dark, light = _TOS_FAMILY[family]
         return light if bg in _TOS_DARK else dark
 
-    def _tos_style(style: Style | None, base: str | None) -> tuple[Style, bool]:
-        """The style repainted, and whether it blinks."""
+    def _tos_style(style: Style | None, base: str | None) -> Style:
+        """The style repainted (one that blinks is added to _TosBlink.styles)."""
         key = (style, base, _TosBlink.on)
         out = _tos_cache.get(key)
         if out is None:
             style = style or Style()
             text, back = _tos_hex(style.color), _tos_hex(style.bgcolor) or base
-            blink = text in _TOS_BLINK or back in _TOS_BLINK or text == "blinktitle"
+            blink = text in _TOS_BLINK or back in _TOS_BLINK or text == "blinktitle" or back == "cursor"
             if style.reverse:  # map what shows (the text color is the cell's background), then un-reverse
                 text, back = back, text or "0000aa"
-            bg = 0 if back == "black" else 15 if text == "border" else _tos_bg(back)
+            bg = 0 if back in ("black", "cursor") else 15 if text == "border" else _tos_bg(back)
             fg = 0 if text == "black" else 1 if text in ("border", "blinktitle") else _tos_fg(text, bg, bool(style.underline))
             if blink and _TosBlink.on:  # TempleOS blinks by swapping the text and background colors
-                fg, bg = (15, 1) if text == "blinktitle" else (bg, fg)  # (the Prompt title: white on blue)
-            out = (style + Style(color=_TOS_COLORS[fg], bgcolor=_TOS_COLORS[bg], reverse=False), blink)
+                fg, bg = (15, 1) if text == "blinktitle" else (1, 14) if back == "cursor" else (bg, fg)
+            out = style + Style(color=_TOS_COLORS[fg], bgcolor=_TOS_COLORS[bg], reverse=False)
             if len(_tos_cache) > 8192:
                 _tos_cache.clear()
+                _TosBlink.styles.clear()
             _tos_cache[key] = out
+            if blink:
+                _TosBlink.styles.add(id(out))
         return out
 
     from textual.filter import LineFilter
@@ -9269,14 +9577,7 @@ if _TEXTUAL_AVAILABLE:
 
         def apply(self, segments: list[Segment], background) -> list[Segment]:
             base = "%02x%02x%02x" % background.rgb if background is not None and background.a else None
-            out, blinks = [], False
-            for text, style, control in segments:
-                style, blink = _tos_style(style, base)
-                out.append(Segment(text, style, control))
-                blinks |= blink
-            if blinks and _TosBlink.widget is not None:
-                _TosBlink.seen.add(_TosBlink.widget)
-            return out
+            return [Segment(text, _tos_style(style, base), control) for text, style, control in segments]
 
     # A pane (by widget id) -> its name on its left border.
     _TOS_LABELS = {"agent-log": "agent", "console-log": "tools", "shell-widget": "term", "status-pane": "status",
@@ -9284,8 +9585,13 @@ if _TEXTUAL_AVAILABLE:
     _widget_render_lines = Widget.render_lines
 
     def _tos_render_lines(widget, crop) -> list:
-        """Widget.render_lines, plus the pane's name down its left border, a letter a row (TempleOS)."""
+        """Widget.render_lines, plus the pane's name down its left border, a letter a row (TempleOS), noting
+        the rows that blink."""
         strips = _widget_render_lines(widget, crop)
+        if not isinstance(widget, ModalScreen):  # (it paints the screen under it, whose widgets are noted already)
+            blinking = {crop.y + i for i, strip in enumerate(strips) if any(id(seg.style) in _TosBlink.styles for seg in strip)}
+            if blinking or widget in _TosBlink.rows:
+                _TosBlink.rows[widget] = _TosBlink.rows.get(widget, set()) - {*crop.line_range} | blinking
         label = _TOS_LABELS.get((widget.id or "").rpartition("-")[0])
         if label and crop.x == 0 and widget.styles.border_left[0] not in ("", "none", "hidden"):
             style = Style(bold=True, color=_TOS_COLORS[0], bgcolor=_TOS_COLORS[15])
@@ -9325,13 +9631,13 @@ if _TEXTUAL_AVAILABLE:
         scrollbar-background-active: {_L} !important; }}
     ModalScreen {{ background: transparent !important; }}
     #status-bar {{ dock: top; background: {_B} !important; color: {_W} !important; }}
-    #fkeys, StatusPane .head {{ background: {_W} !important; }}
+    #fkeys, StatusPane .head, SubagentPane .head {{ background: {_W} !important; }}
     #agent-tabs, #tabs {{ background: {_L} !important; color: {_B} !important; }}
     Splitter {{ background: {_L} !important; color: {_K} !important; }}
     Splitter:hover, Splitter.-drag {{ color: {_B} !important; background: {_Y} !important; }}
     #panels.-joined #agent-stack > OutputLog {{ border-right: none !important; }}
     #panels.-joined #switcher > * {{ border-left: none !important; }}
-    OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, PromptArea, FindBar {{
+    OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, SubagentPane, PromptArea, FindBar {{
         background: {_W} !important; color: {_B} !important; border: double {_K} !important; }}
     OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, PromptArea, FindBar, TodoPanel, #switcher-box, #models,
     #approval, #quit, #search, #settings, #help {{ border-title-color: {_B} !important;
@@ -9339,13 +9645,13 @@ if _TEXTUAL_AVAILABLE:
         border-subtitle-color: {_B} !important; border-subtitle-background: {_L} !important; }}
     PromptArea {{ border-title-color: #001400 !important; }}
     OutputLog:focus, ShellWidget:focus, StatusPane:focus-within, HelpPane:focus, SwarmPane:focus, PromptArea:focus,
-    ContextScreen OutputLog {{ border: double {_K} !important; }}
+    SubagentPane:focus-within, ContextScreen OutputLog {{ border: double {_K} !important; }}
     StatusPane OutputLog, StatusPane OutputLog:focus {{ border: none !important; }}
+    SubagentPane OutputLog, SubagentPane OutputLog:focus {{ border: none !important;
+        border-top: double {_K} !important; }}
     PromptArea .text-area--cursor-line {{ background: {_W} !important; }}
-    PromptArea .text-area--cursor, Input > .input--cursor {{ background: #140000 !important;
+    PromptArea .text-area--cursor, Input > .input--cursor {{ background: #140014 !important;
         color: {_W} !important; }}
-    PromptArea.-yellow .text-area--cursor, Input.-yellow > .input--cursor {{ background: {_Y} !important;
-        color: {_B} !important; }}
     PromptArea .text-area--placeholder {{ color: {_G} !important; }}
     HelpPane .url:hover {{ background: {_Y} !important; }}
     TodoPanel, #switcher-box, #models, #approval, #quit, #search, #settings, #help {{
@@ -9374,28 +9680,29 @@ if _TEXTUAL_AVAILABLE:
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self._filters.append(TempleFilter())
+            self._phases = TempleFilter(), TempleFilter()  # (lines keep what each filter made of them)
+            self._filters.append(self._phases[0])
             ScrollBar.renderer = TempleScrollBar
-            Widget.get_line_filters = _tos_line_filters
             Widget.render_lines = _tos_render_lines
             self.theme = "textual-light"
-            self._yellow = False
 
         def on_mount(self) -> None:  # (Textual runs CommanderApp.on_mount as well)
             self.set_interval(0.25, self._blink)  # TempleOS blinks at 2.5 Hz: a little slower here (2 Hz)
 
         def _blink(self) -> None:
-            """The text cursor alternates black and yellow instead of hiding; red warnings blink."""
-            self._yellow = _TosBlink.on = not self._yellow
-            seen, _TosBlink.seen = _TosBlink.seen, set()
-            for widget in seen:
-                if widget.is_attached:
-                    widget.refresh()  # painting it again records it again while it shows a warning
-            if isinstance(widget := self.focused, (TextArea, Input)):
-                widget.cursor_blink = False
-                widget.set_class(self._yellow, "-yellow")
-            elif widget is not None and widget.id and widget.id.startswith("shell-widget-"):
-                widget.refresh()  # its cursor follows _yellow
+            """The text cursor alternates black and yellow instead of hiding; red warnings and the Prompt title
+            blink. Not while another window has the focus."""
+            if isinstance(self.focused, (TextArea, Input)):
+                self.focused.cursor_blink = False
+            if not (self.app_focus or _TosBlink.on):
+                return
+            _TosBlink.on = not _TosBlink.on
+            self._filters[-1] = self._phases[_TosBlink.on]
+            painted, _TosBlink.rows = _TosBlink.rows, {}  # (painting a row notes it again while it blinks)
+            for widget, rows in painted.items():
+                if widget.is_attached and rows:
+                    widget.refresh(*(Region(0, y, widget.outer_size.width, 1).translate(-widget.content_offset)
+                                     for y in rows))
 
 
 # --- Startup ----------------------------------------------------------------------
@@ -9717,17 +10024,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Let the agent hand side tasks to subagents with a fresh context of their own, run in "
                              "parallel (default: on; the TUI toggles it with /subagents)")
     parser.add_argument("--no-thinking", action="store_true", help="Hide thinking tokens from output")
-    parser.add_argument("--timeout", type=int, default=120, help="Command timeout in seconds (default: 120)")
-    parser.add_argument("--max-prompt-len", type=int, default=DEFAULT_MAX_PROMPT_LEN,
+    parser.add_argument("--timeout", type=_at_least(1), default=120, help="Command timeout in seconds (default: 120)")
+    parser.add_argument("--max-prompt-len", type=_at_least(1), default=DEFAULT_MAX_PROMPT_LEN,
                         help=f"Maximum prompt length in tokens (default: {DEFAULT_MAX_PROMPT_LEN})")
-    parser.add_argument("--max-tokens", type=int, default=20000,
+    parser.add_argument("--max-tokens", type=_at_least(1), default=20000,
                         help="Maximum tokens per model reply, thinking included (default: 20000; at most half "
                              "of --max-prompt-len); also reserved out of --max-prompt-len. Raise it if big "
                              "edits get cut off")
-    parser.add_argument("--max-output-bytes", type=int, default=10240,
+    parser.add_argument("--max-output-bytes", type=_at_least(1), default=10240,
                         help="Maximum output bytes returned from a command (default: 10240); the command "
-                             "is killed after printing 5x as much")
-    parser.add_argument("--max-steps", type=int, default=1000,
+                             "is killed after printing 5x as much (and at least 1 MB)")
+    parser.add_argument("--max-steps", type=_at_least(1), default=1000,
                         help="Maximum agent loop steps per request (default: 1000); near the end the model is "
                              "told to finish, and at the limit it answers in one last call without tools")
     parser.add_argument("--time-limit", type=_seconds, default=0, metavar="SECONDS",
@@ -9774,7 +10081,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Context compression: 'context-compressor-llm' (default; LLM anchored summaries, "
                              "falls back to truncate when no summary can be made) or 'truncate' (condense tool outputs, "
                              "drop the oldest messages)")
-    parser.add_argument("--compress-target", type=float, default=0.4,
+    parser.add_argument("--compress-target", type=_fraction, default=0.4,
                         help="Fraction of the prompt budget kept after compressing (default: 0.4)")
     parser.add_argument("--fast", action="store_true",
                         help="Fast mode: 'truncate' compression and a smaller system prompt")
@@ -9799,14 +10106,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--loop", metavar="FILE", default="",
                         help="Ralph loop: run the prompt in FILE (e.g. PROMPT.md) repeatedly, each iteration with a "
                              "fresh context and the file re-read, until the model signals LOOPCOMPLETE")
-    parser.add_argument("--max-iterations", type=int, default=10,
+    parser.add_argument("--max-iterations", type=_at_least(0), default=10,
                         help="Maximum --loop iterations (default: 10; 0 = unlimited)")
     parser.add_argument("--verify", metavar="CMD", default="",
                         help="Command that must exit 0 before a completion signal is accepted (e.g. 'pytest -q'); "
                              "on failure its output goes back to the model")
     parser.add_argument("--json", action="store_true",
                         help="Emit every event as a JSON line on stdout (implies --nogui)")
-    parser.add_argument("--swarm", type=int, default=0, metavar="N",
+    parser.add_argument("--swarm", type=_at_least(0), default=0, metavar="N",
                         help="Experimental: the first request goes to a swarm: an orchestrator agent designs a team "
                              "of up to N specialized agents that work on it in parallel, talking over a chat file, "
                              "and its answer joins the conversation. They write only in their private workspace, "
