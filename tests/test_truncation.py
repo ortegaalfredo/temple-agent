@@ -4401,7 +4401,8 @@ class TestRunner:
                 await pilot.press("y")
                 await until(pilot, lambda: not app.tab.busy())
                 r["the change says where it comes from"] = [c["via"] for c in app.tab.agent.changes.values()] == ["mcp"]
-                r["approved, it runs"] = os.path.exists(path) and 'mcp__fake__echo {"text": "hi"}' in log() and "$ mcp" not in log()
+                r["approved, it runs"] = await until(  # (the log is drawn a moment after the run ends)
+                    pilot, lambda: 'mcp__fake__echo {"text": "hi"}' in log()) and os.path.exists(path) and "$ mcp" not in log()
                 app.tab.redraw()
                 r["a restored call shows the same"] = 'mcp__fake__echo {"text": "hi"}' in log() and "$ mcp" not in log()
                 await pilot.press("f1")
