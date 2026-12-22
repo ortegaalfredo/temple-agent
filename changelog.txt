@@ -1,6 +1,34 @@
 Temple Agent changelog
 ======================
 
+3.4.0
+-----
+
+- /undo (or undo... in the Status pane) puts the files back as they were
+  before one of your requests, and takes the conversation back too, with the
+  request in the prompt again; F puts back only the files. The dialog shows
+  first what happens to each file, and an undo can be undone. Binary files,
+  symbolic links and commits stay. Before, Status showed what had changed,
+  but going back was up to you.
+- /sessions lists the directory's conversations, to resume one, to go on with
+  a copy of it (F; /fork does it with the current one) or to delete it.
+  /clear, closing a tab and /undo put their conversation in .aicsessions/,
+  which keeps the 50 latest; before, /clear and closing a tab deleted it.
+- MCP: the agent can use the tools of Model Context Protocol servers, programs
+  or URLs, named in ~/.aic/mcp.json, in a project's .mcp.json (which asks
+  before it starts anything) or with --mcp-config FILE, in the form other
+  agents use. A tool that its server marks as read-only runs without asking;
+  the others go through the approval dialog, which shows all their arguments.
+  When a server has very many tools they go behind one, mcp_call, so that
+  they do not fill the context. /mcp lists the servers and their tools.
+  --no-mcp starts none.
+- Status lists the files that commands change outside git repositories too,
+  and changes of a file's permissions.
+- F9 stops the agent at once also while the model's server is silent: before,
+  it waited for the next piece of the reply, for minutes with some servers.
+- Ctrl+T opens an empty tab: it could take over the session file of another
+  Temple Agent that had ended, and show its conversation.
+
 3.3.6
 -----
 

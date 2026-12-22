@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.3.6"
+__version__ = "3.4.0"
 
 import argparse
 import asyncio
@@ -21,6 +21,8 @@ import contextlib
 import copy
 import difflib
 import glob
+import hashlib
+import itertools
 import json
 import os
 import queue
@@ -28,6 +30,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -38,7 +41,7 @@ import traceback
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 
 
 _IS_WINDOWS = os.name == "nt"
@@ -1040,6 +1043,12 @@ _SESSION_BASENAME = ".aicsession"
 _SESSION_LOCK_SUFFIX = ".lock"
 _SESSION_VERSION = 1
 _SESSION_LOCK_FDS: dict[str, int] = {}  # session path -> locked fd, kept open while the agent lives
+# Conversations put away (/clear, a closed tab, /undo) stay next to the session file, for /sessions.
+_ARCHIVE_DIR, _ARCHIVE_KEEP = ".aicsessions", 50
+
+
+def _new_session_id() -> str:
+    return f"{datetime.now():%Y%m%d_%H%M%S}_{os.urandom(2).hex()}"  # (tabs opened in the same second differ)
 
 
 def _acquire_instance_lock(session_path: str) -> int | None:
@@ -1080,17 +1089,20 @@ def _session_base(session_path: str | None) -> str:
             if session_path else os.path.join(os.getcwd(), _SESSION_BASENAME))
 
 
-def acquire_session_file(session_path: str | None = None) -> tuple[str, int]:
+def acquire_session_file(session_path: str | None = None, empty: bool = False) -> tuple[str, int]:
     """Reserve a session file for one agent; returns ``(path, instance_number)``.
 
     ``<path>2``, ``<path>3`` ... are tried while the preferred file is locked by
-    another live agent. ``("", 0)`` means persistence could not be set up.
+    another live agent (or, with *empty*, holds a conversation). ``("", 0)`` means
+    persistence could not be set up.
     """
     base = _session_base(session_path)
     for instance in range(1, 1000):
         candidate = base if instance == 1 else f"{base}{instance}"
         if _acquire_instance_lock(candidate) is not None:
-            return candidate, instance
+            if not empty or not (read_session_file(candidate)[0] or {}).get("messages"):
+                return candidate, instance
+            release_session_lock(candidate)
     return "", 0
 
 
@@ -1138,6 +1150,58 @@ def read_session_file(path: str) -> tuple[dict | None, str | None]:
     if not isinstance(data, dict):
         return None, "session file is neither a JSON object nor an array"
     return data, None
+
+
+def write_session_file(path: str, data: dict) -> None:
+    """Replace a session file in one go: a temp file, fsync, rename."""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def archive_path(session_file: str, session_id: str) -> str:
+    """A free file for a conversation put away: .aicsessions/<id>.json next to *session_file*. Makes the folder
+    (git does not see it), which keeps the _ARCHIVE_KEEP latest."""
+    folder = os.path.join(os.path.dirname(session_file), _ARCHIVE_DIR)
+    os.makedirs(folder, exist_ok=True)
+    if not os.path.exists(os.path.join(folder, ".gitignore")):
+        with open(os.path.join(folder, ".gitignore"), "w", encoding="utf-8") as f:
+            f.write("*\n")
+    with contextlib.suppress(OSError):  # (another agent may do the same now)
+        kept = sorted(glob.glob(os.path.join(glob.escape(folder), "*.json")), key=os.path.getmtime)
+        for old in kept[:1 - _ARCHIVE_KEEP]:
+            os.unlink(old)
+    base = os.path.join(folder, re.sub(r"[^\w.-]+", "_", session_id))
+    names = (f"{base}{n}.json" for n in ("", *(f"-{i}" for i in range(2, 9999))))
+    return next(path for path in names if not os.path.exists(path))
+
+
+def saved_conversations(session_path: str | None = None) -> list[dict[str, Any]]:
+    """The conversations saved in a directory: its session files (*session_path*, as for saved_session_files) and
+    those put away, the latest request first. Each: path, archived, title, when, messages (their number)."""
+    folder = os.path.join(os.path.dirname(_session_base(session_path)), _ARCHIVE_DIR)
+    rows = []
+    for path, archived in ([(path, False) for path, _ in saved_session_files(session_path)]
+                           + [(path, True) for path in glob.glob(os.path.join(glob.escape(folder), "*.json"))]):
+        data = read_session_file(path)[0] or {}
+        messages = data["messages"] if isinstance(data.get("messages"), list) else []
+        asked = [_content_text(m.get("content")) for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+        if asked:
+            log = data["checkpoints"] if isinstance(data.get("checkpoints"), list) else []
+            times = [cp["time"] for cp in log if isinstance(cp, dict) and isinstance(cp.get("time"), (int, float))]
+            with contextlib.suppress(OSError):
+                rows.append({"path": path, "archived": archived, "messages": len(messages),
+                             "title": _one_line(data.get("task_summary") or data.get("initial_prompt") or asked[0]),
+                             "when": max(times) if times else os.path.getmtime(path)})
+    return sorted(rows, key=lambda row: -row["when"])
 
 
 # --- Event sinks -------------------------------------------------------------
@@ -1276,6 +1340,12 @@ def _fmt_secs(s: float) -> str:
 
 def _count(n, noun: str) -> str:
     return f"{n} {noun}{'s' * (n != 1)}"
+
+
+def _one_line(text: Any, most: int = 200) -> str:
+    """*text* on one line, cut to *most* characters."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= most else text[:most - 1] + "…"
 
 
 def _swarm_line(p: dict) -> tuple[str, str] | None:
@@ -1501,6 +1571,482 @@ class CommandTimeoutError(Exception):
         self.output = output
 
 
+# --- MCP servers --------------------------------------------------------------
+
+# The protocol's revisions spoken: the last that begins with a handshake, which nearly every server knows, and the
+# stateless one that followed. (Its text asks for that one first; but some older servers end, or stay silent, at a
+# question they do not know, while the newest ones refuse the handshake at once.)
+_MCP_HANDSHAKE, _MCP_STATELESS = "2025-11-25", "2026-07-28"
+
+
+class McpError(Exception):
+    """An MCP server gave no result: its error (code: JSON-RPC's, status: HTTP's), or why no answer came."""
+
+    def __init__(self, text: str, code: int = 0, status: int = 0):
+        super().__init__(text)
+        self.code, self.status = code, status
+
+
+def _hang_up(reply) -> None:
+    """End an HTTP reply another thread is reading: closing it alone does not wake a read that waits for a silent
+    server."""
+    with contextlib.suppress(Exception):
+        reply.extensions["network_stream"].get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(Exception):
+        reply.close()
+
+
+def _header_value(value: Any) -> str:
+    """A name or an argument as MCP puts it in an HTTP header: base64, unless it is plain text."""
+    text = str(value).lower() if isinstance(value, bool) else str(value)
+    if re.fullmatch(r"[!-~]([ -~]*[!-~])?", text) and not text.startswith("=?base64?"):
+        return text
+    return f"=?base64?{base64.b64encode(text.encode('utf-8', 'replace')).decode()}?="
+
+
+def _param_headers(schema: Any, args: Any) -> dict[str, str]:
+    """The arguments that a tool's schema wants to see as headers too ("x-mcp-header")."""
+    found = {}
+    properties = schema.get("properties") if isinstance(schema, dict) and isinstance(args, dict) else None
+    for key, prop in properties.items() if isinstance(properties, dict) else ():
+        if isinstance(prop, dict) and args.get(key) is not None:
+            if re.fullmatch(r"[\w!#$%&'*+.^`|~-]+", str(prop.get("x-mcp-header") or ""), re.A):
+                found[f"Mcp-Param-{prop['x-mcp-header']}"] = _header_value(args[key])
+            found.update(_param_headers(prop, args[key]))
+    return found
+
+
+def _end_programs(procs: list, patience: float = 0) -> None:
+    """End these programs: *patience* seconds for those that go by themselves, then they are told to, then killed."""
+    kill = lambda proc: proc.kill() if _IS_WINDOWS else os.killpg(proc.pid, signal.SIGKILL)  # noqa: E731
+    for end, seconds in ((None, patience), (TempleAgent._kill_proc, 2), (kill, 2)):
+        limit = time.monotonic() + seconds
+        for proc in procs:
+            if end and proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    end(proc)
+        for proc in procs:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(max(0.0, limit - time.monotonic()))
+
+
+class McpServer:
+    """An MCP server of a configuration file: a program (its messages are lines on its stdin and stdout) or a URL (a
+    message is a POST, answered with JSON or a stream of events). Any thread may call request() and call(): the
+    threads that read what the server sends hand them the answer."""
+
+    START, IDLE = 300, 300  # seconds: for a program to start (npx may download it), for a sign of life in a call
+    CLIENT = {"name": "temple-agent", "version": __version__}
+
+    def __init__(self, name: str, config: dict, environ: dict[str, str]):
+        self.name = name
+        self.unset: set[str] = set()  # variables its definition names that have no value
+
+        def value(m: re.Match) -> str:  # ${NAME} or ${NAME:-default}
+            found = environ.get(m[1])
+            if found is None and m[2] is None:
+                self.unset.add(m[1])
+                return m[0]
+            return found or m[2] or ""
+
+        def expand(item: Any) -> Any:
+            if isinstance(item, dict):
+                return {key: expand(inner) for key, inner in item.items()}
+            if isinstance(item, list):
+                return [expand(inner) for inner in item]
+            return re.sub(r"\$\{(\w+)(?::-([^}]*))?\}", value, item) if isinstance(item, str) else item
+        self.config: dict[str, Any] = expand(config)
+        self.url = str(self.config.get("url") or "")
+        args = config.get("args") if isinstance(config.get("args"), list) else []
+        self.where = str(config.get("url") or " ".join(map(str, [config.get("command") or "", *args])))
+        self.state, self.error = "starting", ""  # starting, ready or failed, and why
+        self.tools: list[dict] = []
+        self.starts = self.revision = 0  # how often it was started, and how many lists of tools it gave
+        self.stale = False  # it said that the last list is old
+        self.notes = self.protocol = self.session = ""  # its instructions, the revision spoken, the HTTP session
+        self.proc: subprocess.Popen | None = None
+        self.http: Any = None
+        self.log: collections.deque = collections.deque(maxlen=50)  # what its program printed besides messages
+        self.up, self._again = threading.Event(), threading.Event()  # up: it is ready or has failed
+        self._ids, self._writing, self._reviving = itertools.count(1), threading.Lock(), threading.Lock()
+        self._waiting: dict[int, queue.SimpleQueue] = {}  # the requests under way: id -> where the answer goes
+        self._replies: dict[int, Any] = {}  # their HTTP replies
+
+    def __str__(self) -> str:
+        now = {"failed": f"failed: {self.error}", "ready": _count(len(self.tools), "tool")}.get(self.state, self.state)
+        return f"{self.name}: {now}" + (f" (not set: {', '.join(sorted(self.unset))})" if self.unset else "")
+
+    # Its thread ---------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Start its program, if it is one (and end the one before)."""
+        proc, self.proc = self.proc, None
+        self.starts += 1
+        _end_programs([proc] if proc else [])
+        self.state, self.error = "starting", ""
+        try:
+            if self.config.get("type") == "sse":
+                raise ValueError("the old HTTP+SSE transport is not supported: use its streamable HTTP URL (often "
+                                 "/mcp), or a bridge such as npx mcp-remote")
+            if self.url:
+                return
+            command, args = self.config.get("command"), self.config.get("args") or []
+            if not command or not isinstance(command, str):
+                raise ValueError('its definition has neither a "command" nor a "url"')
+            if not isinstance(args, list):
+                raise ValueError('the "args" of its definition are not a list')
+            env = {**os.environ, **{key: str(value) for key, value in (self.config.get("env") or {}).items()}}
+            self.proc = subprocess.Popen(
+                [shutil.which(command, path=env.get("PATH")) or command, *map(str, args)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                cwd=self.config.get("cwd") or None, start_new_session=not _IS_WINDOWS,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self._fail(f"it did not start: {exc}")
+
+    def keep(self, report) -> None:
+        """Its thread: connects to it, now and after each restart, and hands *report* the outcome. (Programs start only
+        here or before the sandbox: one started by a swarm's agent would have that agent's limits.)"""
+        while True:
+            if self.state != "failed":
+                self._connect()
+            if not self._again.is_set():  # (else that was the end of a start that restart() cut short)
+                report(self)
+                self.up.set()
+            self._again.wait()
+            self._again.clear()
+            self.up.clear()
+            self.start()
+
+    def restart(self) -> None:
+        """Have its thread start it again. Its calls under way fail."""
+        self.up.clear()
+        self._again.set()
+
+    def _connect(self) -> None:
+        """Agree on a protocol revision and get the list of tools; state and error say how it went."""
+        for read in (self._read, self._read_log) if self.proc and not self.url else ():
+            threading.Thread(target=read, args=(self.proc,), daemon=True, name=f"mcp-{self.name}").start()
+        self.protocol = self.session = ""
+        try:
+            try:
+                hello = self.request("initialize", {"protocolVersion": _MCP_HANDSHAKE, "capabilities": {},
+                                                    "clientInfo": self.CLIENT}, self.START)
+                self.protocol = str(hello.get("protocolVersion") or _MCP_HANDSHAKE)
+                (self._post if self.url else self._write)({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            except McpError as exc:
+                self.protocol = _MCP_STATELESS
+                try:
+                    hello = self.request("server/discover", limit=30)
+                except McpError:
+                    raise exc from None
+            self.notes = str(hello.get("instructions") or "").strip()
+            self.list_tools()
+            self.state = "ready"
+        except Exception as exc:
+            self._fail(str(exc) or repr(exc))
+
+    def list_tools(self) -> None:
+        self.stale, tools, more = False, [], {}
+        try:
+            for _ in range(100):  # (pages)
+                page = self.request("tools/list", more, 60)
+                listed = page.get("tools")
+                tools += [tool for tool in (listed if isinstance(listed, list) else ())
+                          if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
+                if not isinstance(page.get("nextCursor"), str):
+                    break
+                more = {"cursor": page["nextCursor"]}
+        except McpError as exc:
+            if exc.code != -32601:  # (a server without tools: it has something else)
+                raise
+        self.tools, self.revision = tools, self.revision + 1
+
+    def _fail(self, why: str) -> None:
+        self.state, self.error = "failed", why
+        for n in list(self._waiting):
+            self._answer(n, {"error": {"message": why}})
+
+    # Requests -----------------------------------------------------------------------
+
+    def call(self, tool: dict, args: dict, stop: threading.Event, progress) -> dict:
+        """A tool's result. A program that ended is started again first; a session the server forgot, begun again."""
+        with self._reviving:
+            if self.state == "failed" and self.up.is_set():
+                self.restart()
+        while not self.up.wait(0.2):
+            if stop.is_set():
+                raise McpError("stopped by the user")
+        if self.state == "failed":
+            raise McpError(self.error)
+        limit = self.config.get("timeout")  # (in milliseconds, of the whole call)
+        limit = limit / 1000 if isinstance(limit, (int, float)) else 0
+        params, forgotten = {"name": tool["name"], "arguments": args}, False
+        for _ in range(10):
+            try:
+                result = self.request("tools/call", params, self.IDLE, limit, stop, progress,
+                                      _param_headers(tool.get("inputSchema"), args))
+            except McpError as exc:
+                if exc.status != 404 or not self.session or forgotten:
+                    raise
+                forgotten = True
+                self._connect()
+                continue
+            if result.get("resultType") != "input_required":
+                return result
+            if result.get("inputRequests") or "requestState" not in result:
+                break
+            params = {**params, "requestState": result["requestState"]}  # (it only wants to be asked again)
+        raise McpError("it asks for something that this agent does not offer (a question to the user, a model's reply)")
+
+    def request(self, method: str, params: dict | None = None, limit: float = IDLE, total: float = 0,
+                stop: threading.Event | None = None, progress=None, headers: dict | None = None) -> dict:
+        """The result of a request. McpError without one: the server's error, *limit* seconds without a sign of life
+        (an answer, or a report for *progress*), *total* in all (0: no limit), or *stop* is set."""
+        params, answers, meta, n = dict(params or {}), queue.SimpleQueue(), {}, next(self._ids)
+        self._waiting[n], starts = answers, self.starts
+        if progress:
+            meta["progressToken"] = n
+        if self.protocol == _MCP_STATELESS:
+            meta.update({f"io.modelcontextprotocol/{key}": value for key, value in (
+                ("protocolVersion", _MCP_STATELESS), ("clientInfo", self.CLIENT), ("clientCapabilities", {}))})
+            named = {"Mcp-Name": _header_value(params["name"])} if "name" in params else {}
+            headers = {"Mcp-Method": method, **named, **(headers or {})}
+        params.update({"_meta": meta} if meta else {})
+        begun = alive = time.monotonic()
+        try:
+            self._send({"jsonrpc": "2.0", "id": n, "method": method, "params": params},
+                       headers if self.protocol == _MCP_STATELESS else None)
+            while True:
+                if self._again.is_set() or self.starts != starts:
+                    raise McpError("it was started again")
+                now = time.monotonic()
+                why = ("stopped by the user" if stop and stop.is_set() else
+                       f"no answer in {limit:g} seconds" if now - alive > limit else
+                       f"not done in {total:g} seconds, the limit in its definition" if 0 < total < now - begun else "")
+                if why:
+                    self._cancel(n, method, why)
+                    raise McpError(why)
+                with contextlib.suppress(queue.Empty):
+                    answer = answers.get(timeout=0.2)
+                    if "progressToken" in answer:
+                        alive = time.monotonic()
+                        if progress:
+                            progress(answer)
+                    elif answer.get("error") is not None:
+                        error = answer["error"] if isinstance(answer["error"], dict) else {"message": answer["error"]}
+                        code, data = error.get("code"), error.get("data")
+                        raise McpError(str(error.get("message") or "an error without a message") + (
+                            f" ({_one_line(json.dumps(data, ensure_ascii=False), 500)})" if data else ""),
+                            code if isinstance(code, int) else 0, answer.get("status", 0))
+                    else:
+                        return answer["result"] if isinstance(answer.get("result"), dict) else {}
+        finally:
+            self._waiting.pop(n, None)
+            self._replies.pop(n, None)
+
+    def _cancel(self, n: int, method: str, why: str) -> None:
+        """Nobody waits for request *n* any more."""
+        if method != "initialize" and not (self.url and self.protocol == _MCP_STATELESS):
+            self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"requestId": n, "reason": why}})
+        if n in self._replies:
+            _hang_up(self._replies[n])
+
+    def _answer(self, n: Any, message: dict) -> None:
+        answers = self._waiting.get(n) if isinstance(n, int) else None
+        if answers:
+            answers.put(message)
+
+    def _receive(self, raw: bytes) -> None:
+        """What the server sent: a message, or a list of them."""
+        try:
+            messages = json.loads(raw)
+        except ValueError:  # (a program that prints on its stdout)
+            self.log.append(raw.decode("utf-8", "replace").rstrip()[:500])
+            return
+        for message in messages if isinstance(messages, list) else [messages]:
+            if not isinstance(message, dict):
+                continue
+            method, n = message.get("method"), message.get("id")
+            if method is None:
+                self._answer(n, message)
+            elif n is not None:  # a request of its own: only pings are answered, nothing else was offered
+                self._send({"jsonrpc": "2.0", "id": n, **({"result": {}} if method == "ping" else {
+                    "error": {"code": -32601, "message": f"{method} is not supported"}})})
+            elif method == "notifications/tools/list_changed":
+                self.stale = True
+            elif method == "notifications/progress" and isinstance(message.get("params"), dict):
+                self._answer(message["params"].get("progressToken"), {"progressToken": 0, **message["params"]})
+
+    def _send(self, message: dict, headers: dict | None = None) -> None:
+        """Send *message* from a thread of its own: a server that does not listen holds up nobody else."""
+        threading.Thread(target=self._post if self.url else self._write, args=(message, headers), daemon=True,
+                         name=f"mcp-{self.name}").start()
+
+    # A program ----------------------------------------------------------------------
+
+    def _write(self, message: dict, _headers: dict | None = None) -> None:
+        try:
+            with self._writing:
+                self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError) as exc:  # it ended: the thread that reads it soon knows more
+            end = time.monotonic() + 2
+            while not self.error and time.monotonic() < end:
+                time.sleep(0.05)
+            self._answer(message.get("id"), {"error": {"message": self.error or f"its program does not listen: {exc}"}})
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        """Its messages, one a line, until it ends."""
+        with contextlib.suppress(OSError, ValueError):
+            for line in proc.stdout:
+                self._receive(line)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(5)
+        time.sleep(0.1)  # (for its last words, which another thread reads)
+        if proc is self.proc:
+            said, code = " · ".join([line for line in self.log if line.strip()][-4:]), proc.poll()
+            self._fail(("its program closed its output" if code is None else f"its program ended (exit code {code})")
+                       + (f": {said[-600:]}" if said else ""))
+
+    def _read_log(self, proc: subprocess.Popen) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for line in proc.stderr:
+                self.log.append(line.decode("utf-8", "replace").rstrip()[:500])
+
+    # A URL --------------------------------------------------------------------------
+
+    def _post(self, message: dict, headers: dict | None = None) -> None:
+        """Send *message*, and hand over what comes back."""
+        n = message.get("id") if "method" in message else None
+        try:
+            with self._writing:
+                self.http = self.http or _openai().DefaultHttpxClient(timeout=2.0 * self.IDLE)
+            own = self.config.get("headers") if isinstance(self.config.get("headers"), dict) else {}
+            sent = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                    "User-Agent": USER_AGENT, **{key: str(value) for key, value in own.items()}, **(headers or {}),
+                    **({"MCP-Protocol-Version": self.protocol} if self.protocol else {}),
+                    **({"Mcp-Session-Id": self.session} if self.session else {})}
+            for _ in range(5):
+                with self.http.stream("POST", self.url, headers=sent, content=json.dumps(message).encode(),
+                                      follow_redirects=False) as reply:
+                    there = urljoin(self.url, reply.headers.get("location") or "")
+                    if reply.status_code in (301, 302, 307, 308):  # (/mcp to /mcp/, most often)
+                        (old, host, *_), (new, new_host, *_) = urlsplit(self.url), urlsplit(there)
+                        if host != new_host or new not in (old, "https"):  # (the headers may hold a key)
+                            raise McpError(f"it has moved to {there}: put that URL in its definition")
+                        self.url = there
+                        continue
+                    if n is None:
+                        return
+                    self._replies[n] = reply
+                    if message["method"] == "initialize":
+                        self.session = reply.headers.get("mcp-session-id") or ""
+                    self._read_reply(reply, n)
+                    return
+            raise McpError("it redirects in circles")
+        except Exception as exc:
+            self._answer(n, {"error": {"message": str(exc) or type(exc).__name__}, "status": getattr(exc, "status", 0)})
+
+    def _read_reply(self, reply, n: int) -> None:
+        if reply.headers.get("content-type", "").lower().startswith("text/event-stream"):
+            rest, data = b"", []
+            for chunk in reply.iter_bytes():  # (its lines end at \n: text may hold the other line breaks Python knows)
+                *lines, rest = (rest + chunk).split(b"\n")
+                for line in lines:
+                    line = line.rstrip(b"\r")
+                    if line.startswith(b"data:"):
+                        data.append(line[5:])
+                    elif not line and data:
+                        self._receive(b"\n".join(data))
+                        data = []
+            raise McpError("the connection ended before the answer")
+        body, error, status = reply.read(), None, reply.status_code
+        with contextlib.suppress(ValueError, AttributeError):
+            error = json.loads(body).get("error")
+        if status >= 400:
+            error = error if isinstance(error, dict) else {"message": f"HTTP {status} " + _one_line(reply.text)}
+            if status in (401, 403):
+                error["message"] = (f"{error.get('message')} · It wants a login: put a token under \"headers\" in its "
+                                    'definition ("Authorization": "Bearer ${TOKEN}"), or use a bridge that logs in '
+                                    '(npx mcp-remote URL)')
+        if isinstance(error, dict):  # (often without the request's id)
+            self._answer(n, {"error": error, "status": status})
+        elif body.strip():
+            self._receive(body)
+        raise McpError("the reply had no answer")  # (nobody hears it when it had)
+
+
+class McpServers:
+    """The MCP servers of a run, shared by all its agents."""
+
+    def __init__(self, servers: list[McpServer]):
+        self.servers = servers
+        self._named: tuple = (None, {})  # tools(), for a version
+        self._waited = False  # a request has waited for them
+        for server in servers:
+            server.start()  # (before the sandbox closes: npx and uvx fill their caches)
+        atexit.register(self.close)
+
+    def connect(self, report) -> None:
+        """Connect to the servers, each in a thread of its own (started once the sandbox is on: it covers only the
+        threads that come after it); *report* gets each when it is up, or has failed."""
+        for server in self.servers:
+            threading.Thread(target=server.keep, args=(report,), daemon=True, name=f"mcp-{server.name}").start()
+
+    def wait(self, stop: threading.Event, say=lambda text: None, seconds: float = 30) -> None:
+        """The first request waits for the servers still starting; the tools of a slower one come when it is up."""
+        end, first, self._waited = time.monotonic() + seconds, not self._waited, True
+        late = lambda: ", ".join(server.name for server in self.servers if not server.up.is_set())  # noqa: E731
+        if first and late():
+            say(f"[MCP] Waiting for {late()} to start.")
+            while late() and time.monotonic() < end and not stop.wait(0.05):
+                pass
+            if late() and not stop.is_set():
+                say(f"[MCP] Going on without {late()}: the tools come when it is up.")
+
+    def refresh(self) -> None:
+        """Before a step: list the tools again of the servers that said that theirs changed."""
+        for server in self.servers:
+            if server.stale and server.state == "ready":
+                with contextlib.suppress(McpError):
+                    server.list_tools()
+
+    @property
+    def version(self) -> tuple:
+        """Another one after every change of the tools."""
+        return tuple(server.revision for server in self.servers)
+
+    def tools(self) -> dict[str, tuple[McpServer, dict]]:
+        """The name the model calls a tool by -> (its server, the tool)."""
+        version, found = self.version, {}
+        if self._named[0] != version:
+            for server in self.servers:
+                for tool in server.tools:
+                    whole = f"mcp__{server.name}__{tool['name']}"
+                    name = re.sub(r"[^\w-]", "_", whole, flags=re.A)
+                    if len(name) > 64 or name in found:  # (what APIs take)
+                        name = f"{name[:55]}_{hashlib.sha256(whole.encode('utf-8', 'replace')).hexdigest()[:8]}"
+                    found[name] = (server, tool)
+            self._named = version, found
+        return self._named[1]
+
+    def close(self) -> None:
+        """At exit: a program's stdin is closed, which ends most."""
+        for server in self.servers:
+            if server.url and server.session and server.http:
+                with contextlib.suppress(Exception):
+                    server.http.request("DELETE", server.url, timeout=1.0, headers={
+                        **(server.config.get("headers") or {}), "Mcp-Session-Id": server.session})
+            if server.proc and server._writing.acquire(timeout=0.5):  # (else a message is stuck there)
+                with contextlib.suppress(OSError):
+                    server.proc.stdin.close()
+                server._writing.release()
+        servers, self.servers = self.servers, []
+        _end_programs([server.proc for server in servers if server.proc], 2)
+
+
 # --- The agent ----------------------------------------------------------------
 
 _PLAN_SCHEMA = _tool(
@@ -1540,13 +2086,21 @@ class TempleAgent:
     FILE_TOOLS = ("read_file", "edit_file", "write_file")
     PLAN_TOOL, SUBAGENT_TOOL = "present_plan", "spawn_subagent"
     AGENT_TOOLS = ("todo", "task_complete", "ask_user", PLAN_TOOL, SUBAGENT_TOOL)  # handled by the agent itself
+    MCP_TOOL = "mcp_call"  # calls the tools of the MCP servers that have too many of them to offer each
     _TODO_MARKS = {"pending": "[ ]", "in_progress": "[>]", "done": "[x]"}
     TODO_REMINDER_STEPS = 3  # steps of tool calls without a todo update before the model is reminded
 
     @classmethod
     def command_label(cls, name, command: str) -> str:
-        """How a tool call shows: file and agent tools by their summary, commands as `$ command`."""
-        return command if name in cls.FILE_TOOLS + cls.AGENT_TOOLS else f"$ {command}"
+        """How a tool call shows: file, agent and MCP tools by their summary, commands as `$ command`."""
+        return command if name in cls.FILE_TOOLS + cls.AGENT_TOOLS or str(name).startswith("mcp_") else f"$ {command}"
+
+    @classmethod
+    def mcp_label(cls, name: str, args: Any) -> str:
+        """An MCP call on one line: the tool's name and its arguments."""
+        if name == cls.MCP_TOOL and isinstance(args, dict):
+            name, args = str(args.get("tool") or name), args.get("arguments")
+        return f"{name} {json.dumps(args, ensure_ascii=False)}" if args else name
 
     def __init__(self, api_base: str, model: str, api_key: str, auto_approve: bool = False,
                  show_thinking: bool = True, command_timeout: int = 120,
@@ -1622,12 +2176,19 @@ class TempleAgent:
         self.jobs: dict[int, tuple] = {}  # background jobs still to report: n -> (Popen, log path, command)
         self.job_history: dict[int, list] = {}  # every job, for the TUI: n -> [Popen, log path, command, start, end]
         # Files the agent changed: path -> {"before": text before its first change (None: it did
-        # not exist, False: binary or too large), "via": "file" or "bash"}. Bash edits are found
-        # with git status around each command (AIC_TRACK_CHANGES=0 turns that off).
+        # not exist, False: binary or too large), "mode": its permissions then (0: not known), "via":
+        # "file", "bash" or "mcp", "stat": what _stat gave after its last change}. What commands and
+        # MCP tools change is found with git status around each, or by looking at all the files where
+        # there is no repository (AIC_TRACK_CHANGES=0 turns that off).
         self.changes: dict[str, dict] = {}
+        # What /undo goes by: an entry per request (see _checkpoint), each with the files it changed first
+        # changed as they were before that. Nothing is taken out of it: an undo is an entry too.
+        self.checkpoints: list[dict[str, Any]] = []
         self.track_changes = _env_bool("AIC_TRACK_CHANGES", True)
-        self._dirty_text: dict[str, tuple] = {}  # modified files' text before a command: path -> (stat, text)
+        self._dirty_text: dict[str, tuple] = {}  # files' text before a command: path -> (stat, text)
         self._git_excluded: dict[str, tuple] = {}  # repo root -> untracked directories too large to watch
+        self._modes: tuple = (None, {})  # _git_modes of the last commit asked for
+        self._unwatched: set[str] = set()  # directories outside a repository with too many files to look at
         self.last_reply: dict[str, Any] = {}  # the last agent-loop reply: finish reason, tokens, speed
         self.selected_at = 0.0  # when the TUI last showed this session's tab (the latest reopens on screen)
         self.pane = ""  # the TUI's right-panel tab for this session (status, shell or tools)
@@ -1638,7 +2199,7 @@ class TempleAgent:
         self.command_env: dict[str, str] = {}  # added to its commands' environment (a swarm's TMPDIR and tag)
 
         self.conversation_history: list[dict[str, Any]] = []
-        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_id = _new_session_id()
         self.step_count = 0
         self.usage_totals = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "billable_tokens": 0}
         self.initial_prompt = ""
@@ -1666,6 +2227,9 @@ class TempleAgent:
         self._token_ratio: float | None = None  # server tokens per estimated token (see _calibrate)
         self._client = None  # made on first use (see client)
         self.tool_schemas, self.loop_tool_schemas, self.ask_schema = self._tool_schemas()
+        self.mcp: McpServers | None = None  # shared by all the agents of a run
+        self.mcp_reads_only = False  # a swarm's agents: a server could write outside their workspace
+        self._mcp_offer: tuple = (None, [])  # _mcp_schemas() for a version of the tools and a context length
         # Set by a Swarm on its agents: tools of its own (name -> (schema, handler(args))), a call at each
         # step's start (the chat's news), a system-prompt note, and a refusal of task_complete ("" accepts).
         self.extra_tools: dict[str, tuple[dict, Any]] = {}
@@ -1775,8 +2339,7 @@ class TempleAgent:
         for sub in list(self._subagents):
             sub.request_stop()
         for stream in list(self._active_streams):
-            with contextlib.suppress(Exception):
-                stream.close()
+            _hang_up(getattr(stream, "response", stream))
 
     # --- Token accounting ---------------------------------------------------
 
@@ -1842,6 +2405,14 @@ class TempleAgent:
 
     def session_snapshot(self, reason: str = "") -> dict[str, Any]:
         """The session file document; ``messages`` is the live history verbatim."""
+        messages = list(self.conversation_history)
+        at = {id(m): i for i, m in enumerate(messages)}
+
+        def saved(before):  # (a large text would be written again at every step)
+            return False if isinstance(before, str) and len(before) > 256 * 1024 else before
+
+        def known(path: str, before) -> bool:  # True: the text "changes" has for this file
+            return isinstance(before, str) and before is self.changes.get(path, {}).get("before")
         return {
             "aic_session_version": _SESSION_VERSION,
             "session_id": self.session_id,
@@ -1854,40 +2425,44 @@ class TempleAgent:
             "plan_mode": self.plan_mode,
             "selected_at": self.selected_at,
             "pane": self.pane,
-            "changes": {path: {**c, "before": c["before"] if not isinstance(c["before"], str)
-                               or len(c["before"]) <= 256 * 1024 else False}
-                        for path, c in list(self.changes.items())},
+            "changes": {path: {**c, "before": saved(c["before"])} for path, c in list(self.changes.items())},
+            "checkpoints": [{**cp, "request": at.get(id(cp["request"])), "files": {
+                path: known(path, before) or saved(before) for path, before in list(cp["files"].items())}}
+                for cp in list(self.checkpoints)],
             "instance_number": self.instance_number,
             "step_count": self.step_count,
             "usage": dict(self.usage_totals),
             "initial_prompt": self.initial_prompt,
             "task_summary": self.task_summary,
-            "messages": list(self.conversation_history),
+            "messages": messages,
         }
 
     def save_session(self, reason: str = "") -> bool:
-        """Atomically mirror the history to ``self.session_file`` (temp file,
-        fsync, rename). Never raises: persistence must not break the agent."""
+        """Atomically mirror the history to ``self.session_file``. Never raises:
+        persistence must not break the agent."""
         if not self.session_file:
             return False
-        tmp = f"{self.session_file}.tmp.{os.getpid()}"
         try:
             with self._session_write_lock:
-                data = json.dumps(self.session_snapshot(reason), indent=2, ensure_ascii=False)
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(data + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, self.session_file)
+                write_session_file(self.session_file, self.session_snapshot(reason))
             return True
         except Exception as exc:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
             if self.debug or not self._save_warned:  # once: it fails at every step after that
                 self._save_warned = True
                 self._log(f"[SESSION] Could not save {self.session_file}: {exc}"
                           + ("" if self.debug else " (further failures are not shown)"), style="yellow")
             return False
+
+    def archive_session(self, reason: str) -> bool:
+        """Put a copy of the conversation away for /sessions (nothing without one, or without persistence).
+        False when that fails."""
+        if self.session_file and any(m.get("role") == "user" for m in self.conversation_history):
+            try:
+                write_session_file(archive_path(self.session_file, self.session_id), self.session_snapshot(reason))
+            except Exception as exc:
+                self._log(f"[SESSION] The conversation could not be kept for /sessions: {exc}", style="yellow")
+                return False
+        return True
 
     @staticmethod
     def _merge_assistant_runs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2013,7 +2588,11 @@ class TempleAgent:
                 moved = ""
             self._log(f"[SESSION] Ignoring unreadable session file {self.session_file} ({err}){moved}", style="yellow")
             return False
-        messages = (data or {}).get("messages")
+        return self.restore_session(data or {}, notify)
+
+    def restore_session(self, data: dict[str, Any], notify: bool = False) -> bool:
+        """Go on with the conversation of a session document (load_session, or one of /sessions)."""
+        messages = data.get("messages")
         if not isinstance(messages, list) or not messages:
             if data and notify:
                 self._log(f"[SESSION] {self.session_file} has no messages to restore", style="yellow")
@@ -2043,9 +2622,12 @@ class TempleAgent:
         self.selected_at = float(selected) if isinstance(selected, (int, float)) else 0.0
         self.pane = str(data.get("pane") or "")
         changes = data.get("changes")
-        self.changes = {path: {"before": c.get("before"), "via": str(c.get("via") or "file")}
+        self.changes = {path: {"before": c.get("before"), "via": str(c.get("via") or "file"),
+                               "stat": tuple(c["stat"]) if isinstance(c.get("stat"), list) else None,
+                               "mode": c["mode"] if isinstance(c.get("mode"), int) else 0}
                         for path, c in (changes.items() if isinstance(changes, dict) else ())
                         if isinstance(c, dict) and isinstance(c.get("before"), (str, type(None), bool))}
+        self._load_checkpoints(data.get("checkpoints"), messages)
         if notify:
             self._log(f"[SESSION] Restored {_count(len(restored), 'message')} from {os.path.basename(self.session_file)} "
                       f"(session {self.session_id}, step {self.step_count})", style="green")
@@ -2064,7 +2646,7 @@ class TempleAgent:
         """Forget the conversation (/clear, /new) and overwrite the session file,
         so the next startup does not resurrect it."""
         self.conversation_history, self.todos, self.cwd = [], [], self.start_cwd
-        self.changes, self._dirty_text, self.last_reply = {}, {}, {}
+        self.changes, self._dirty_text, self.last_reply, self.checkpoints = {}, {}, {}, []
         # Jobs still running stay on the Status pane (and are stopped at exit), but their
         # exit is not reported into the new conversation, which never started them.
         self.jobs = {}
@@ -2072,7 +2654,7 @@ class TempleAgent:
         self.step_count = 0
         self.initial_prompt = self.task_summary = ""
         self.usage_totals = dict.fromkeys(self.usage_totals, 0)
-        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_id = _new_session_id()
         self.save_session(reason)
 
     def _dump_conversation_history(self):
@@ -2159,6 +2741,8 @@ class TempleAgent:
                       f"Falling back to 'truncate'.", style="yellow")
             algorithm = self._compress_truncate
         algorithm(budget, total_tokens)
+        for cp in self.checkpoints:  # /undo puts back only the files from here on
+            cp["request"] = None
         return True
 
     def _compress_truncate(self, budget: int, total_tokens: int):
@@ -2457,7 +3041,7 @@ Remember to not exceed 5000 characters, its very important that the summary to b
 - Do not ask the user for clarification unless you have exhausted autonomous options.
 - Before calling task_complete, verify your last actions (check file contents, run tests, confirm services).{self._loop_note()}{self._plan_note()}{self.swarm_note}
 
-Think carefully; response quality is the highest priority.{self._project_instructions()}{self._skills_note()}"""
+Think carefully; response quality is the highest priority.{self._project_instructions()}{self._skills_note()}{self._mcp_note()}"""
 
     def get_fast_system_prompt(self) -> str:
         """A smaller, faster system prompt for --fast mode."""
@@ -2478,7 +3062,7 @@ Rules:
 - Commands are killed after {self.command_timeout}s; run servers and long jobs with background=true.{sandbox}{self._approval_note()}{self._limit_note()}
 - Only report conclusions from real tool output; never fabricate results.
 {self._web_note()}
-- Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self._plan_note()}{self.swarm_note}{self._project_instructions()}{self._skills_note()}"""
+- Keep working until the task is genuinely complete; partial completion is not completion.{self._loop_note()}{self._plan_note()}{self.swarm_note}{self._project_instructions()}{self._skills_note()}{self._mcp_note()}"""
 
     def _summary_words(self, short: bool = False) -> str:
         """What the task_complete summary holds (--result-format), for the system prompt."""
@@ -2571,6 +3155,7 @@ Rules:
                   "directory); edit_file and write_file are refused" if self._read_only_layer() is not None else
                   "read_file, read-only commands, web searches and page fetches (`w3m -dump URL`, `curl -sL URL`) "
                   "work; edit_file, write_file and every other command are refused")
+        limits += "; of the MCP servers' tools, those marked read-only run" * bool(self.mcp)
         if self.planning:
             return f"""
 
@@ -3149,7 +3734,8 @@ Rules:
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w", encoding="utf-8", newline="") as f:
                 f.write(after)
-            self._note_change(full, before if exists else None, "file")
+            self._note_change(os.path.realpath(full), before if exists else None, "file",
+                              os.stat(full).st_mode if exists else 0)
             return f"OK: {done} (+{added} -{removed} lines)."
         return f"{summary} (+{added} -{removed})", preview or "(no changes)\n", apply
 
@@ -3313,6 +3899,8 @@ Rules:
         if extra:
             params["extra_body"] = extra
         if use_tools:
+            if self.mcp:
+                self.mcp.refresh()
             params["tools"] = self._tools()
             params["tool_choice"] = tool_choice
         self._emit_token_usage(self._estimate_input_tokens(messages), 0, estimate=True)
@@ -3403,7 +3991,8 @@ Rules:
         """The tool schemas the model is offered."""
         tools = self.loop_tool_schemas if self.loop_iteration else self.tool_schemas
         extra = ([self.ask_schema] * self.ask_user + [_PLAN_SCHEMA] * self.planning
-                 + [_SUBAGENT_SCHEMA] * self.subagents + [schema for schema, _ in self.extra_tools.values()])
+                 + [_SUBAGENT_SCHEMA] * self.subagents + [schema for schema, _ in self.extra_tools.values()]
+                 + (self._mcp_schemas() if self.mcp else []))
         return tools + extra if extra else tools
 
     def _stream_completion(self, params: dict, stream_display: bool, stream_label: str | None,
@@ -3469,6 +4058,8 @@ Rules:
             self._active_streams.discard(stream)
             with contextlib.suppress(Exception):
                 stream.close()
+        if self.stop_event.is_set() and not finish_reason:  # (request_stop hung up: what came is a piece of a reply)
+            return self._assistant_response(None, stopped=True)
 
         for call, parts in zip(calls, arguments):
             call["function"]["arguments"] = "".join(parts)
@@ -3663,23 +4254,42 @@ Rules:
     _SNAPSHOT_LIMIT = 1 << 20  # larger files are listed as changed, without a diff
 
     @classmethod
-    def file_snapshot(cls, path: str):
+    def file_snapshot(cls, path: str, limit: int = _SNAPSHOT_LIMIT):
         """A file's text for a diff: None when it does not exist, False when it is
-        binary, too large or unreadable."""
+        binary, too large, unreadable or a symbolic link."""
         try:
-            if os.path.getsize(path) > cls._SNAPSHOT_LIMIT:
+            if os.path.islink(path) or os.path.getsize(path) > limit:
                 return False
             with open(path, "rb") as f:
                 return f.read().decode("utf-8")
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):  # (the latter: a file is where its folder was)
             return None
         except (OSError, UnicodeDecodeError):
             return False
 
-    def _note_change(self, path: str, before, via: str) -> None:
+    def _note_change(self, path: str, before, via: str, mode: int = 0) -> None:
+        """The agent changed *path*, which had the text *before* and the permissions *mode* (0: not known). The first
+        change counts, of all and of this request."""
         path = os.path.normpath(path)
-        self.changes.setdefault(path, {"before": before, "via": via})  # (atomic: subagents report from their threads)
+        if self._own_file(path):
+            return
+        # (atomic: subagents report from their threads)
+        change = self.changes.setdefault(path, {"before": before, "via": via, "mode": mode})
+        change["stat"] = self._stat(path)  # (another one later: somebody else changed it)
+        if self.checkpoints:
+            self.checkpoints[-1]["files"].setdefault(path, before)
+            self.checkpoints[-1]["modes"].setdefault(path, mode)
         self.sink.emit("CHANGES", {"path": path, "count": len(self.changes)})
+
+    @property
+    def _touched(self) -> dict:
+        """The files changed by this request so far: what they were before it is known."""
+        return self.checkpoints[-1]["files"] if self.checkpoints else self.changes
+
+    def _unseen(self, count: int = 1) -> None:
+        """Commands of this request whose changes could not be followed (/undo says so)."""
+        if self.checkpoints:
+            self.checkpoints[-1]["unseen"] += count
 
     @staticmethod
     def _git(root: str, *args: str, data: bytes = b"") -> subprocess.CompletedProcess | None:
@@ -3692,16 +4302,18 @@ Rules:
     _STATUS_LIMIT = 5000  # git status entries watched around a command
 
     def _git_state(self, cwd: str, snapshot: bool = True, excluded: tuple | None = None) -> tuple | None:
-        """Before a bash command: (repo root, {path: (mtime, size) or None} of every
+        """Before a bash command: (repo root, {path: _stat} of every
         file git reports as modified or untracked, HEAD, the untracked directories
-        left out, the untracked paths); None outside a repository. Untracked files
-        are listed one by one; when there are too many, the largest untracked
-        directories that do not hold the working directory are left out."""
+        left out, the untracked paths, the time). Untracked files are listed one by
+        one; when there are too many, the largest untracked directories that do not
+        hold the working directory are left out. Outside a repository: see _folder_state.
+        None when the changes cannot be followed."""
         if not self.track_changes:
             return None
+        since = time.time_ns()
         top = self._git(cwd, "rev-parse", "--show-toplevel", "HEAD")
         if not top or not top.stdout.strip():  # (no HEAD yet in a new repository: exit 128, root still printed)
-            return None
+            return self._folder_state(os.path.realpath(cwd), snapshot, since)
         root, _, head = top.stdout.decode("utf-8", "replace").strip().partition("\n")
         root, head = os.path.normpath(root), head.strip() if top.returncode == 0 else ""
         if excluded is None:  # (the agent may have moved into one since)
@@ -3730,17 +4342,58 @@ Rules:
             if len(entry) < 4:
                 continue
             origin = entry[0] if entry[0] in "RC" else ""
-            if entry.endswith("/") or "__pycache__/" in entry:
-                continue  # a nested repository; what running Python leaves behind
             path = os.path.normpath(os.path.join(root, entry[3:]))
+            if entry.endswith("/") or "__pycache__/" in entry or self._own_file(path):
+                continue  # a nested repository; what running Python leaves behind; a session file
             state[path] = self._stat(path)
             if entry[:2] == "??":
                 untracked.add(path)
-            elif snapshot and path not in self.changes and state[path]:
-                cached = self._dirty_text.get(path)
-                if not cached or cached[0] != state[path]:  # its text now, in case the command changes it
-                    self._dirty_text[path] = (state[path], self.file_snapshot(path))
-        return root, state, head, excluded, untracked
+        if snapshot:
+            self._keep_texts(state, untracked)
+        return root, state, head, excluded, untracked, since
+
+    def _own_file(self, path: str) -> bool:
+        """Whether *path* is a session file (they are written while commands run: other tabs', a subagent's
+        caller's)."""
+        base = self.session_file.removesuffix(str(self.instance_number) if self.instance_number > 1 else "")
+        return os.path.basename(path).startswith(_SESSION_BASENAME) or bool(
+            base and path.startswith(base) and re.fullmatch(r"\d*(\.lock|\.tmp\.\d+)?", path[len(base):]))
+
+    _FOLDER_LIMIT = 5000  # entries looked at around a command outside a repository
+    _FOLDER_SKIPPED = ("__pycache__", ".git", "node_modules", "venv", ".venv", _ARCHIVE_DIR)
+
+    def _folder_state(self, root: str, snapshot: bool, since: int) -> tuple | None:
+        """_git_state outside a repository: every file under *root*, all as untracked (HEAD is None).
+        None when they are too many to look at around each command."""
+        state, folders, seen, end = {}, [root], 0, time.monotonic() + 1
+        while folders and root not in self._unwatched:
+            with contextlib.suppress(OSError), os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > self._FOLDER_LIMIT or time.monotonic() > end:
+                        self._unwatched.add(root)
+                        break
+                    if entry.is_dir(follow_symlinks=False):
+                        folders += [entry.path] * (entry.name not in self._FOLDER_SKIPPED)
+                    elif entry.is_file() and not self._own_file(entry.path):
+                        state[entry.path] = self._stat(entry.path)
+        if root in self._unwatched:
+            return None
+        if snapshot:
+            self._keep_texts(state, set(state))
+        return root, state, None, (), set(state), since
+
+    def _keep_texts(self, state: dict, untracked: set) -> None:
+        """Before a command: the texts of the files that git does not have as they are now, in case it changes them:
+        the modified ones and, the latest first (the agent's own are among them), the small untracked ones."""
+        texts, left = {}, self._TEXTS_LIMIT
+        for path, stat in sorted(state.items(), key=lambda item: item[1] or (0, 0), reverse=True):
+            if not stat or path in self._touched or (path in untracked and stat[1] > min(left, 256 * 1024)):
+                continue
+            left -= stat[1] * (path in untracked)
+            kept = self._dirty_text.get(path)
+            texts[path] = kept if kept and kept[0] == stat else (stat, self.file_snapshot(path))
+        self._dirty_text = texts
 
     def _holds_cwd(self, root: str, d: str) -> bool:
         """Whether the repository directory *d* ("a/b/") holds the agent's working directory."""
@@ -3773,50 +4426,62 @@ Rules:
 
     @staticmethod
     def _stat(path: str) -> tuple | None:
+        """(time, size, mode) of a file (a symbolic link's own); None without one."""
         try:
-            st = os.stat(path)
-            return st.st_mtime_ns, st.st_size
+            st = os.lstat(path)
+            return st.st_mtime_ns, st.st_size, st.st_mode
         except OSError:
             return None
 
-    def _note_git_changes(self, before: tuple | None) -> None:
-        """After a bash command: record the files it changed, as git status shows them
+    def _note_git_changes(self, before: tuple | None, via: str = "bash") -> None:
+        """After a bash command (or an MCP call): record the files it changed, as git status shows them
         (and the files of any commits it made)."""
         after = self._git_state(before[0], snapshot=False, excluded=before[3]) if before else None
-        if not after:
+        if not after or after[0] != before[0] or (after[2] is None and before[2] is not None):
+            self._unseen(bool(before))  # (the repository is gone, or a new one is around it: nothing compares)
             return
-        (root, old, head, _, _), (_, new, new_head, _, untracked) = before, after
+        (root, old, head, _, _, since), (_, new, new_head, *_) = before, after
         paths = [p for p in new if p not in old] + [p for p in old if new.get(p, self._stat(p)) != old[p]]
         if head and new_head != head:
             names = self._git(root, "diff", "--name-only", "-z", head, new_head or "HEAD")
             paths += [os.path.normpath(os.path.join(root, n)) for n in
                       (names.stdout.decode("utf-8", "replace").split("\0") if names and not names.returncode else ())
                       if n and os.path.normpath(os.path.join(root, n)) not in old]
-        paths = [p for p in dict.fromkeys(paths) if p not in self.changes]
-        texts = self._git_texts(root, head, [p for p in paths if p not in old and p not in untracked])
+        paths, touched = list(dict.fromkeys(paths)), dict(self._touched)
+        texts = self._git_texts(root, head, [p for p in paths if p not in old and p not in touched])
+        modes = self._git_modes(root, head) if any(text is not None for text in texts.values()) else {}
+        # A file that git shows now may have been there, ignored: then its last change is older than the command (by the
+        # clock of its disk, another machine's perhaps: only with a changed .gitignore a few milliseconds count).
+        since -= 20 * 10 ** 6 if any(os.path.basename(p) == ".gitignore" for p in paths) else 600 * 10 ** 9
         for path in paths:
             before_text = texts.get(path)  # (it matched the commit before the command, or did not exist)
             if path in old:  # it already differed from HEAD: its text before the command, if kept
                 cached = self._dirty_text.get(path)
                 before_text = cached[1] if cached and cached[0] == old[path] else None if old[path] is None else False
-            self._note_change(path, before_text, "bash")
+            elif before_text is None and path not in touched:
+                with contextlib.suppress(OSError):
+                    if os.lstat(path).st_ctime_ns < since:
+                        continue  # (not the command's work: /undo must not delete it)
+            self._note_change(path, before_text, via, 0 if before_text is None else
+                              old[path][2] if old.get(path) else modes.get(path, 0o100644))
 
     _TEXTS_LIMIT = 8 << 20  # what one command's changed files may add to the session: the rest have no diff
 
     def _git_texts(self, root: str, commit: str, paths: list[str]) -> dict:
         """The texts *paths* had in *commit*, as file_snapshot gives them (a checkout may change thousands of
         files: two git processes for all of them)."""
-        paths = [p for p in paths if "\n" not in p]
         if not commit or not paths:
             return {}
+        texts, wanted, left = dict.fromkeys(paths, False), [], self._TEXTS_LIMIT  # (False: git did not tell)
+        paths = [p for p in paths if "\n" not in p]
         names = "".join(f"{commit}:{os.path.relpath(p, root).replace(os.sep, '/')}\n" for p in paths)
         found = self._git(root, "cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)", data=names.encode())
-        texts, wanted, left = {}, [], self._TEXTS_LIMIT
         for path, row in zip(paths, found.stdout.decode("utf-8", "replace").splitlines() if found else ()):
             kind, _, rest = row.partition(" ")
-            if kind == "blob":  # (else it is not in that commit)
+            if row.endswith(" missing") or kind == "tree":  # it is not in that commit, or was a folder there
+                texts[path] = None
+            elif kind == "blob":
                 size, oid = rest.split()
-                texts[path] = False
                 if int(size) <= min(left, self._SNAPSHOT_LIMIT):
                     left -= int(size)
                     wanted.append((path, int(size), oid))
@@ -3827,6 +4492,160 @@ Rules:
                 texts[path] = blobs.stdout[at:at + size].decode("utf-8")
             at += size + 2
         return texts
+
+    def _git_modes(self, root: str, commit: str) -> dict[str, int]:
+        """path -> mode of the files in *commit* that are more than plain ones (0o100755: it can be run, 0o120000: a
+        symbolic link)."""
+        if self._modes[0] != (root, commit):
+            listed = self._git(root, "ls-tree", "-r", "-z", commit)
+            rows = listed.stdout.decode("utf-8", "replace").split("\0")[:-1] if listed else ()
+            self._modes = (root, commit), {os.path.normpath(os.path.join(root, row.partition("\t")[2])): int(row[:6], 8)
+                                           for row in rows if row[:6] != "100644"}
+        return self._modes[1]
+
+    # --- /undo ------------------------------------------------------------------------
+
+    def _checkpoint(self, prompt: str, request: dict | None = None, undo: bool = False) -> None:
+        """A new entry of the /undo log: the files changed from here on as they were before (_note_change), and what
+        else belongs to this point: the request's message (None once the conversation cannot go back to it), the
+        task list... The oldest entries go when there are many, or their texts (but the first ones, which
+        self.changes has) get large."""
+        self.checkpoints.append({
+            "prompt": _one_line(prompt), "time": time.time(), "files": {}, "modes": {}, "unseen": 0, "request": request,
+            "undo": undo, "hidden": False, "todos": [dict(t) for t in self.todos], "cwd": self.cwd,
+            "plan": self.planning, "title": self.task_summary, "jobs": self._job_count})
+        sizes = [sum(len(text) for path, text in cp["files"].items() if isinstance(text, str)
+                     and text is not self.changes.get(path, {}).get("before")) for cp in self.checkpoints]
+        while len(sizes) > 200 or (len(sizes) > 2 and sum(sizes) > self._TEXTS_LIMIT):
+            del sizes[0], self.checkpoints[0]
+
+    def _load_checkpoints(self, log: Any, messages: list) -> None:
+        """The /undo log of a session file, as far as it holds together (the file may have been edited by hand)."""
+        self.checkpoints = []
+        for saved in log if isinstance(log, list) else ():
+            if not isinstance(saved, dict) or not isinstance(saved.get("files"), dict):
+                continue
+            self._checkpoint(str(saved.get("prompt") or ""))
+            cp, at = self.checkpoints[-1], saved.pop("request", None)
+            cp.update({key: saved[key] for key in cp if key != "files" and type(saved.get(key)) is type(cp[key])
+                       and key in saved}, jobs=0, todos=self.normalize_todos(saved.get("todos")) or [])
+            cp["files"].update({
+                path: self.changes.get(path, {}).get("before", False) if before is True else before
+                for path, before in saved["files"].items() if isinstance(before, (str, type(None), bool))})
+            cp["modes"] = {path: mode for path, mode in cp["modes"].items() if isinstance(mode, int)}
+            if type(at) is int and 0 <= at < len(messages) and isinstance(messages[at], dict):
+                asked = _one_line(_content_text(messages[at].get("content")))
+                cp["request"] = messages[at] if asked.startswith(cp["prompt"].rstrip("…")) else None
+
+    def rewind_index(self, cp: dict) -> int:
+        """Where in the conversation the request of an /undo log entry is; -1: the conversation cannot go back to it."""
+        return next((i for i, m in enumerate(self.conversation_history) if m is cp["request"]), -1)
+
+    def undo_files(self, index: int) -> list[tuple[str, Any, Any, str, int]]:
+        """The files that are not as they were before log entry *index*: (path, its text then, its text now (None: no
+        file), why it has to stay as it is ("" when it can go back), its permissions then)."""
+        then: dict[str, tuple] = {}
+        for cp in reversed(self.checkpoints[index:]):  # (a file's earliest text and permissions count)
+            then.update({path: (text, cp["modes"].get(path, 0)) for path, text in cp["files"].items()})
+        rows = []
+        for path, (before, mode) in sorted(then.items()):
+            folder, stat = os.path.isdir(path), self._stat(path)  # (a folder took its place)
+            now = None if folder else self.file_snapshot(path, 8 << 20)
+            if now != before or before is False or (stat and self._mode_back(stat[2], mode) != stat[2]):
+                rows.append((path, before, now, "a symbolic link" if os.path.islink(path) else
+                             "it was a symbolic link" if mode >> 12 == 0o12 and now is not None else
+                             "not a regular file" if (before is None if folder else now is not None
+                                                      and not os.path.isfile(path)) else
+                             "what it was is not known: binary, or large" if before is False else
+                             "binary, or too large to bring back" if now is False else "", mode))
+        return rows
+
+    @staticmethod
+    def _mode_back(now: int, then: int) -> int:
+        """A file's mode *now* with the permissions it had *then* (0: not known); of the usual ones, all that git
+        knows, only whether it can be run counts."""
+        if _IS_WINDOWS or not then or then >> 12 == 0o12:
+            return now
+        if then & 0o777 not in (0o644, 0o755):
+            return now & ~0o777 | then & 0o777
+        return now | (now & 0o444) >> 2 if then & 0o100 else now & ~0o111
+
+    def undo(self, index: int, conversation: bool) -> tuple[str, str]:
+        """Put the files back as they were before the request of log entry *index* and, with *conversation*, take the
+        conversation back to there too (all of it stays in /sessions). Only what can be brought back is touched: the
+        undo is an entry of the log as well, and undoing that one restores the files. Returns a line for the user
+        and, when it left the conversation, the request's text."""
+        cp, done, left = self.checkpoints[index], collections.defaultdict(list), []
+        at = self.rewind_index(cp) if conversation else -1
+        rows = sorted(self.undo_files(index), key=lambda row: row[1] is not None)  # (what goes first makes room)
+        name = re.sub("^undo: ", "", cp["prompt"]) if cp["undo"] else cp["prompt"]
+        self._checkpoint(("redo: " if name != cp["prompt"] else "undo: ") + name, undo=True)
+        for path, before, now, why, mode in rows:
+            shown = os.path.relpath(path, self.start_cwd) if path.startswith(os.path.join(self.start_cwd, "")) else path
+            try:
+                if why:
+                    raise OSError(0, why)
+                # (first, as this may fail halfway)
+                self._note_change(path, now, "file", (self._stat(path) or (0, 0, 0))[2])
+                done[self._put_back(path, before, mode)].append(shown)
+                self.changes[path]["stat"] = self._stat(path)
+            except OSError as exc:
+                left.append(f"{shown} ({exc.strerror or exc})")
+
+        def names(paths: list[str]) -> str:
+            return ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
+        what = "; ".join(f"{how}: {names(paths)}" for how, paths in done.items())
+        stays = f"not put back: {names(left)}" if left else ""
+        if (done or left) and self.conversation_history:
+            self.conversation_history.append({"role": "user", "content": (
+                f"[UNDO] The user put files back as they were before this{'' if cp['undo'] else ' request'}: "
+                f"\"{cp['prompt']}\". {'; '.join(filter(None, (what, stays)))}. "
+                f"Read a file again before you edit it.")})
+        text = ""
+        if at >= 0:
+            self.archive_session("undo")
+            content, kept = self.conversation_history[at].get("content"), self.conversation_history[:at]
+            text = content if isinstance(content, str) else _content_text(content[:1])  # (without its images' notes)
+            self.conversation_history = kept if any(m.get("role") == "user" for m in kept) else []
+            if left and self.conversation_history:
+                self.conversation_history.append({"role": "user", "content": (
+                    f"[UNDO] The user took back a request made after this. Its changes to some files are still there: "
+                    f"{names(left)}.")})
+            self.todos, self.cwd = cp["todos"], cp["cwd"] if os.path.isdir(cp["cwd"]) else self.start_cwd
+            self.plan_mode, self._plan_told = self.plan_mode or cp["plan"], cp["plan"]
+            self.task_summary, self._summary_generation = cp["title"], self._summary_generation + 1
+            self.initial_prompt = next((c["prompt"] for c in reversed(self.checkpoints[:index])
+                                        if c["request"] is not None), "")
+            self.jobs = {n: job for n, job in self.jobs.items() if n <= cp["jobs"]}  # (the later ones are nobody's)
+            self.session_id = _new_session_id()
+            for gone in self.checkpoints[index:-1]:
+                gone.update(hidden=True, request=None)
+        self.save_session("undo")
+        return "; ".join(filter(None, (what, stays))) or "no file had changed", text
+
+    def _put_back(self, path: str, before: str | None, mode: int) -> str:
+        """Give *path* the text and the permissions it had (None: it did not exist); returns what that did."""
+        if before is None:
+            os.unlink(path)
+            return "deleted"
+        if os.path.isdir(path):  # (a folder took its place: only when no file is left in it)
+            for folder, *_ in os.walk(path, topdown=False):
+                os.rmdir(folder)
+        exists = os.path.exists(path)
+        if not exists:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if mode >> 12 == 0o12:
+                os.symlink(before, path)
+                return "recreated"
+            mode = mode or 0o644
+            os.close(os.open(path, os.O_CREAT | os.O_WRONLY,  # (a private file is private from the start)
+                             {0o644: 0o666, 0o755: 0o777}.get(mode & 0o777, mode & 0o777)))
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(before)
+        now = os.stat(path).st_mode
+        if self._mode_back(now, mode) != now:
+            os.chmod(path, self._mode_back(now, mode) & 0o777)
+        return "restored" if exists else "recreated"
 
     def _start_job(self, command: str) -> str:
         """Start *command* in the background, logging to a file; its exit is reported by _report_jobs."""
@@ -3933,6 +4752,10 @@ Rules:
                 result = self._ask(args)
             elif name in self.extra_tools:
                 result = self.extra_tools[name][1](args)
+            elif self.mcp and name == self.MCP_TOOL:
+                result = self._mcp_through(args, suggestions)
+            elif self.mcp and name in (tools := self.mcp.tools()):
+                result = self._mcp_call(name, *tools[name], args, suggestions)
             elif name in ("edit_file", "write_file") and self.no_writes:
                 result = self._plan_refusal(f"{name} {args.get('path') or ''}")
             elif name in self.FILE_TOOLS:
@@ -4016,9 +4839,12 @@ Rules:
         if not approved:
             return self._not_approved("command", suggestion, suggestions)
         if background:
+            self._unseen()
             return self._start_job(command)
-        cwd = self.cwd  # (a command that only reads changes no file; a job running meanwhile may)
-        git = self._git_state(cwd) if self.jobs or not (reads or self.no_writes) else None
+        # (a command that only reads changes no file, but a background job may meanwhile)
+        cwd, writes = self.cwd, not (reads or self.no_writes)
+        git = self._git_state(cwd) if self.jobs or writes else None
+        self._unseen(writes and git is None)
         try:
             output, code = self.execute_bash_command(command)
             result = f"Command executed with exit code {code}.\nOutput:\n{output}"
@@ -4029,6 +4855,148 @@ Rules:
             self._log_error(result)
         self._note_git_changes(git)
         return result + (f"\n[working directory is now {self.cwd}]" if self.cwd != cwd else "")
+
+    # --- MCP tools --------------------------------------------------------------------
+
+    @staticmethod
+    def _mcp_about(tool: dict, most: int = 2000) -> str:
+        text = str(tool.get("description") or tool.get("title") or "").strip()
+        return text if len(text) <= most else text[:most - 1] + "…"
+
+    def _mcp_schemas(self) -> list[dict]:
+        """The MCP tools as the model is offered them, each a function. When they would take more than a tenth of the
+        prompt, the ones of the largest servers go behind one tool, mcp_call, which names them, describes them when
+        asked and calls them."""
+        room = self.max_prompt_len - self._reply_cap()
+        if self._mcp_offer[0] != (self.mcp.version, room):
+            version, offered, rows = self.mcp.version, collections.defaultdict(list), collections.defaultdict(list)
+            for name, (server, tool) in self.mcp.tools().items():
+                schema = dict(tool["inputSchema"]) if isinstance(tool.get("inputSchema"), dict) else {}
+                schema.pop("$schema", None)
+                offered[server.name].append({"type": "function", "function": {
+                    "name": name, "description": self._mcp_about(tool),
+                    "parameters": {"properties": {}, **schema, "type": "object"}}})
+                rows[server.name].append((name, _one_line(re.split(r"(?<=\.)\s|\n", self._mcp_about(tool))[0], 100)))
+            sizes = {server: self._schema_tokens(schemas) for server, schemas in offered.items()}
+            behind: list[str] = []
+            for server in sorted(sizes, key=lambda name: -sizes[name]):
+                if sum(size for name, size in sizes.items() if name not in behind) > room // 10:
+                    behind.append(server)
+            schemas = [schema for server in offered if server not in behind for schema in offered[server]]
+            if behind:
+                named = [row for server in offered if server in behind for row in rows[server]]
+                lines = [f"{name}: {what}" if what else name for name, what in named]
+                if sum(map(len, lines)) > room // 20 * 3:  # (3 characters are about a token)
+                    lines = [name for name, _ in named]
+                while len(lines) > 1 and sum(map(len, lines)) > room // 20 * 3:
+                    lines = lines[:len(lines) * 3 // 4]
+                more = f"\n(and {len(named) - len(lines)} more: search them)" if len(lines) < len(named) else ""
+                schemas.append(_tool(
+                    self.MCP_TOOL,
+                    f"Call a tool of the MCP servers ({', '.join(behind)}). First call it with 'tool' only: it returns "
+                    f"that tool's description and parameters. Then call it with 'arguments' too ({{}} when there are "
+                    f"none). Words instead of a name search the tools.\nThe tools:\n" + "\n".join(lines) + more, ["tool"],
+                    tool={"type": "string", "description": "The tool's name, as listed"},
+                    arguments={"type": "object", "description": "The tool's arguments", "additionalProperties": True}))
+            self._mcp_offer = (version, room), schemas
+        return self._mcp_offer[1]
+
+    def _mcp_note(self) -> str:
+        """What the MCP servers say about their use, for the system prompt."""
+        ready = [server for server in (self.mcp.servers if self.mcp else ()) if server.state == "ready"]
+        notes = "".join(f"\n- {server.name}: {_one_line(server.notes, 1500)}" for server in ready if server.notes)
+        return f"\n\n**MCP servers** (their tools are named mcp__SERVER__TOOL):{notes}" if notes else ""
+
+    def _mcp_definition(self, name: str, tool: dict) -> str:
+        return json.dumps({"name": name, "description": self._mcp_about(tool, 8000),
+                           "parameters": tool.get("inputSchema") or {}}, ensure_ascii=False)
+
+    def _mcp_through(self, args: dict, suggestions: list) -> str:
+        """mcp_call: calls the tool it names, describes it when there are no arguments, or searches the tools."""
+        name, inner, tools = str(args.get("tool") or "").strip(), args.get("arguments"), self.mcp.tools()
+        if isinstance(inner, str):  # (as some models send it)
+            with contextlib.suppress(ValueError):
+                inner = json.loads(inner or "{}")
+        if name not in tools:
+            words = [word for word in re.findall(r"[a-z0-9]+", name.lower()) if word != "mcp"]
+            found = {known: sum(word in f"{known} {self._mcp_about(tool)}".lower() for word in words)
+                     for known, (_, tool) in tools.items()}
+            best = sorted((known for known in found if found[known]), key=lambda known: -found[known])[:20]
+            return f"No tool is named {name!r}. " + ("The closest:\n" + "\n".join(
+                f"{known}: {_one_line(self._mcp_about(tools[known][1]))}" for known in best) if best else
+                "See the names in this tool's description.")
+        if not isinstance(inner, dict):
+            return (f"{self._mcp_definition(name, tools[name][1])}\n"
+                    f"Now call {self.MCP_TOOL} with this 'tool' and its 'arguments'.")
+        return self._mcp_call(name, *tools[name], inner, suggestions, through=True)
+
+    def _mcp_call(self, name: str, server: McpServer, tool: dict, args: dict, suggestions: list,
+                  through: bool = False) -> str:
+        """A call of an MCP server's tool through the approval gate; returns the tool result."""
+        hints = tool.get("annotations") if isinstance(tool.get("annotations"), dict) else {}
+        reads, label = hints.get("readOnlyHint") is True, self.mcp_label(name, args)
+        if self.no_writes and not reads:
+            return self._plan_refusal(f"{name} (it is not marked read-only)")
+        if self.mcp_reads_only and not reads:
+            return ("Not run: a swarm's agents may write only in their workspace, so of the MCP tools only those "
+                    "marked read-only run. Go on without it.")
+        self.sink.emit("CMD_EXEC", {"command": label, "function_name": name})
+        shown = "".join(f"\n{json.dumps(key)}:" + (  # (all of it, and no value can look like another argument)
+            "".join(f"\n  | {line}" for line in value.splitlines()) if isinstance(value, str) and "\n" in value else
+            f" {json.dumps(value, ensure_ascii=False)}") for key, value in args.items())
+        # Unasked like a command that only reads; not one said to reach the internet, where arguments may leak
+        unasked = self.auto_approve_reads and reads and hints.get("openWorldHint") is not True
+        approved, suggestion = (True, None) if unasked else self.get_user_confirmation(name + ("\n" + shown) * bool(shown))
+        if not approved:
+            return self._not_approved(name, suggestion, suggestions)
+        begun = self._command_started = told = time.monotonic()
+
+        def progress(news: dict) -> None:
+            nonlocal told
+            if time.monotonic() - told >= 1:
+                told, of = time.monotonic(), f"/{news['total']}" if news.get("total") else ""
+                self.sink.emit("CMD_OUTPUT", {"command": label, "text":
+                                              f"[{news.get('progress')}{of}] {_one_line(news.get('message') or '')}\n"})
+        git = None if reads else self._git_state(self.cwd)
+        self._unseen(not reads and git is None)
+        try:
+            found = server.call(tool, args, self.stop_event, progress)
+            result, code = self._mcp_text(found), int(found.get("isError") is True)
+        except McpError as exc:
+            result, code = f"ERROR: {server.name}: {exc}", 1
+        if code and through:  # (the model may not have asked for them)
+            result += f"\nThe tool's parameters: {self._mcp_definition(name, tool)}"
+        self._note_git_changes(git, "mcp")
+        result = self._finalize_command_output(bytearray(result.encode("utf-8", "replace")))
+        return self._show_result(label, result, code, time.monotonic() - begun)
+
+    def _mcp_text(self, result: dict) -> str:
+        """An MCP tool's result as text. Its images reach the model as those of read_file do; other data goes to a
+        file."""
+        parts = []
+        for block in result["content"] if isinstance(result.get("content"), list) else ():
+            if not isinstance(block, dict):
+                continue
+            inner = block["resource"] if isinstance(block.get("resource"), dict) else block
+            data, mime = inner.get("data") or inner.get("blob"), str(inner.get("mimeType") or "data")
+            if isinstance(data, str) and self._scratch_dir():
+                self._output_count += 1
+                path = os.path.join(self._scratch_dir(), f"mcp-{self._output_count}." + (
+                    re.sub(r"\W.*", "", mime.rpartition("/")[2]) or "bin"))
+                try:
+                    with open(path, "wb") as f:
+                        f.write(base64.b64decode(data))
+                    image = _image_mime(path)
+                    parts.append(self._read_image(path, image) if image else f"[{mime}, saved in {path}]")
+                except (OSError, ValueError) as exc:
+                    parts.append(f"[{mime} that could not be saved: {exc}]")
+            elif block.get("type") == "resource_link":
+                parts.append(f"[{block.get('title') or block.get('name') or 'link'}: {block.get('uri')}]")
+            elif inner.get("text") is not None:
+                parts.append(str(inner["text"]))
+        if not parts and result.get("structuredContent") is not None:
+            parts.append(json.dumps(result["structuredContent"], indent=1, ensure_ascii=False))
+        return "\n".join(parts) or "(no output)"
 
     def _ask(self, args: dict) -> str:
         """The ask_user tool: the question goes to the user and the run waits for the answer."""
@@ -4194,6 +5162,7 @@ Rules:
             status = "stopped" if ended else sub.run(task)
         finally:
             self._subagents.discard(sub)
+            self._unseen(sum(cp["unseen"] for cp in sub.checkpoints))
             sub._cleanup()  # (its background jobs end with it)
         self._emit_token_usage(sink.usage["input_tokens"], sink.usage["output_tokens"], cached=sink.usage["cached_tokens"])
         report = sub.final_summary or next((_content_text(m.get("content")).strip() for m in reversed(
@@ -4349,6 +5318,7 @@ Rules:
         for attr in self._ENDPOINT_LEARNED:
             setattr(child, attr, getattr(self, attr))
         child._sampling_rejected = set(self._sampling_rejected)
+        child.mcp, child.mcp_reads_only = self.mcp, self.mcp_reads_only
 
     def _begin(self, user_request: str) -> int:
         """A request's start: the banner, the request in the history (a fresh one unless it persists),
@@ -4361,9 +5331,12 @@ Rules:
                                       "max_prompt_len": self.max_prompt_len,
                                       "compress_algorithm": self.compress_algorithm, "fast": self.fast})
         self.sink.emit("USER_REQUEST", {"text": user_request})
+        if self.mcp:
+            self.mcp.wait(self.stop_event, lambda text: self._log(text, style="dim"))
         self.initial_prompt, self.plan_pending = user_request, ""
         self._summary_generation += 1
         request = {"role": "user", "content": self._with_images(user_request)}
+        self._checkpoint(user_request, request)
         if self.persist_history and self.conversation_history:
             self._refresh_system_prompt()
             for msg in self.conversation_history:  # earlier runs' reasoning is no longer needed
@@ -4680,7 +5653,7 @@ class SubagentSink(EventSink):
                 self.usage[key] += payload.get(key) or 0
         elif kind == "CHANGES" and self.agent and payload.get("path") in self.agent.changes:
             change = self.agent.changes[payload["path"]]
-            self.parent._note_change(payload["path"], change["before"], change["via"])
+            self.parent._note_change(payload["path"], change["before"], change["via"], change["mode"])
         elif kind in SwarmSink._SHOWN or kind in ("START", "END"):
             self.parent.sink.emit("SWARM", {**payload, "agent": self.name, "event": kind, "subagent": self.number})
 
@@ -4799,7 +5772,7 @@ class Swarm:
         agent.task_summary_enabled, agent.start_cwd = False, self.dir  # (commands start there)
         agent.command_env = {"TMPDIR": self.tmp, "TMUX_TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
         agent.resume_event = p.resume_event  # (/pause holds the whole team)
-        agent.swarm_note, agent.on_step = note, lambda: self._deliver(name)
+        agent.swarm_note, agent.on_step, agent.mcp_reads_only = note, lambda: self._deliver(name), True
         agent.extra_tools = {"post_message": (_SWARM_TOOLS["post_message"], lambda args: self._post(name, args))}
         self.members[name] = {"name": name, "role": role, "agent": agent, "state": "running", "action": "",
                               "read": 0, "thread": None, "fresh": fresh}
@@ -5029,8 +6002,9 @@ if _TEXTUAL_AVAILABLE:
     _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+")
     _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     _SLASH_COMMANDS = ("/help", "/autoapprove", "/aa", "/approve", "/reject", "/suggest ", "/clear", "/new",
-                       "/session", "/reload", "/copy", "/todo", "/loop ", "/stop", "/pause", "/resume", "/unpause", "/newtab", "/closetab", "/tab ", "/swarm ",
-                       "/ask", "/plan", "/subagents", "/skills", "/settings", "/config", "/quit", "/exit")
+                       "/undo", "/sessions", "/fork", "/session", "/reload", "/copy", "/todo", "/loop ", "/stop",
+                       "/pause", "/resume", "/unpause", "/newtab", "/closetab", "/tab ", "/swarm ", "/ask", "/plan",
+                       "/subagents", "/skills", "/mcp", "/settings", "/config", "/quit", "/exit")
     # Palette (Norton Commander blues).
     _C_USER, _C_ANSWER, _C_THINK = "bold #ffff5f", "#87d7ff", "italic #b2b28a"
     _C_SUGGEST = "#d7af5f"  # the rule over a suggestion sent while the agent works
@@ -5052,6 +6026,12 @@ if _TEXTUAL_AVAILABLE:
     def _clock() -> str:
         """The time of day, for the user only (it never reaches the model)."""
         return datetime.now().strftime("%H:%M:%S")
+
+    def _when(t: float) -> str:
+        """A time as short as today allows: 14:32, 21 Dec 14:32, 21 Dec 2025."""
+        then, now = datetime.fromtimestamp(t), datetime.now()
+        return then.strftime("%H:%M" if then.date() == now.date() else
+                             "%d %b %H:%M" if then.year == now.year else "%d %b %Y")
 
     _RUN_ENDS = {"complete": ("✓ task complete", _C_OK), "loop_complete": ("✓ loop complete", _C_OK),
                  "max_steps": ("step limit reached", "#ffd75f"), "time_limit": ("time limit reached", "#ffd75f"),
@@ -5098,6 +6078,8 @@ if _TEXTUAL_AVAILABLE:
         name = (tool_call.get("function") or {}).get("name")
         if name in TempleAgent.AGENT_TOOLS:
             return name
+        if str(name).startswith("mcp_"):
+            return TempleAgent.mcp_label(name, args)
         if isinstance(args.get("path"), str):
             return f"{name} {args['path']}"
         if not isinstance(args.get("command"), str):
@@ -6688,8 +7670,8 @@ if _TEXTUAL_AVAILABLE:
         @staticmethod
         def _measure(before, path: str) -> tuple | None:
             """(added, removed, label) of a change; None when the file is as it was."""
-            after = TempleAgent.file_snapshot(path)
-            if after == before:
+            after = TempleAgent.file_snapshot(path) if before is False or not os.path.isdir(path) else None
+            if after == before:  # (a folder in its place: no file)
                 return None
             label = "new" if before is None else "deleted" if after is None else ""
             if before is False or after is False:
@@ -6731,7 +7713,8 @@ if _TEXTUAL_AVAILABLE:
 
         def _update_changes(self, width: int) -> None:
             files, log = self.changed_files(), self.query_one(".diff", OutputLog)
-            self._head("changes", "Changes", _count(len(files), "file") if files else "none yet")
+            self._head("changes", "Changes", _count(len(files), "file") if files else "none yet",
+                       (" undo… ", self.app.action_undo) if files else None)
             self.query_one(".changes").display = "changes" not in self.folded
             rows = self._tree(files)
             leaf = next((r for r in rows if r[1] is None and r[3][0] == self._leaf), None)
@@ -6767,7 +7750,7 @@ if _TEXTUAL_AVAILABLE:
                     tail = Text()
                     if added is not None:
                         tail.append(f" +{added}", "#5fd787").append(f" −{removed}", _C_DEL)
-                    for note in (label, "bash" if change["via"] == "bash" else ""):
+                    for note in (label, change["via"] if change["via"] != "file" else ""):
                         if note:
                             tail.append(f" · {note}", _C_DIM)
                     room = max(8, width - tail.cell_len - 4 - 2 * depth)
@@ -7240,6 +8223,193 @@ if _TEXTUAL_AVAILABLE:
             event.stop()
             self.dismiss(self.shown[event.option_index])
 
+    class UndoScreen(ModalScreen):
+        """/undo: the requests, the latest first, and what going back to before the highlighted one does to the files.
+        Enter (or a click) puts them back and takes the conversation back too, F only the files, Esc leaves it.
+        Enter is ignored for a moment after it opens (it may be the one that sent /undo, held down)."""
+
+        CSS = """
+        UndoScreen { align: center middle; background: #000000 50%; }
+        #undo { width: 96; max-width: 96%; height: auto; border: double #ffd75f; background: #0b2f5e; padding: 0 1; }
+        #undo OptionList { height: auto; border: none; background: #0b2f5e; padding: 0;
+                           text-wrap: nowrap; text-overflow: ellipsis; }
+        #undo-files { height: 8; margin: 1 0 0 0; }
+        """
+        BINDINGS = [Binding("f", "finish(False)", show=False), Binding("escape,q", "dismiss(None)", show=False)]
+
+        def __init__(self, agent: TempleAgent):
+            super().__init__()
+            self.agent, self._opened = agent, 0.0
+            self.rows = [i for i, cp in reversed(list(enumerate(agent.checkpoints))) if not cp["hidden"]]
+            self._files: dict[int, list] = {}  # log entry -> agent.undo_files()
+
+        def compose(self) -> ComposeResult:
+            options = []
+            for i in self.rows:
+                cp = self.agent.checkpoints[i]
+                options.append(Text(f"{_when(cp['time']):>12}  ", _C_DIM).append(
+                    f"{_count(len(cp['files']), 'file') if cp['files'] else '-':>8}  ", "#87d7ff").append(
+                    cp["prompt"], "#c8d0e0" if cp["undo"] else "bold #e5e5e5"))
+            with Vertical(id="undo"):
+                yield Static(Text("Go back to before:", style="bold #ffd75f"))
+                yield OptionList(*options)
+                yield Static(id="undo-files")
+
+        def on_mount(self) -> None:
+            self._opened = time.monotonic()
+            self.query_one("#undo").border_title = "Undo"
+            self.query_one(OptionList).focus()
+
+        def on_resize(self) -> None:
+            files = max(5, min(12, self.size.height // 3))
+            self.query_one("#undo-files").styles.height = files
+            _fit(self, "#undo OptionList", files + 4, 12)
+            self.call_after_refresh(self._show)
+
+        def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+            event.stop()
+            self._show()
+
+        def _choice(self) -> tuple[int, list, bool]:
+            """(log entry, the files to put back, whether the conversation can go back) of the highlighted row."""
+            index = self.rows[self.query_one(OptionList).highlighted or 0]
+            if index not in self._files:
+                self._files[index] = self.agent.undo_files(index)
+            return index, self._files[index], self.agent.rewind_index(self.agent.checkpoints[index]) >= 0
+
+        def _show(self) -> None:
+            index, files, talk = self._choice()
+            agent, body, lines = self.agent, self.query_one("#undo-files", Static), []
+            for path, before, now, why, _ in sorted(files, key=lambda row: bool(row[3])):
+                shown = os.path.relpath(path, agent.start_cwd) if path.startswith(agent.start_cwd + os.sep) else path
+                how, color = (("stays", _C_DIM) if why else ("delete", _C_DEL) if before is None else
+                              ("recreate", "#5fd787") if now is None else ("restore", "#ffd75f"))
+                line = Text(f"{how:>12}  ", color).append(shown, "#e5e5e5")
+                changed = not why and agent._stat(path) != agent.changes.get(path, {}).get("stat")
+                lines.append(line.append(f"  {why}" if why else "  changed since, not by the agent" if changed else "",
+                                         "#ffd75f" if changed else _C_DIM))
+            since = agent.checkpoints[index:]
+            unseen, jobs = sum(cp["unseen"] for cp in since), sum(
+                n > since[0]["jobs"] and job[0].poll() is None for n, job in agent.job_history.items())
+            note = " ".join(filter(None, (
+                jobs and f"{_count(jobs, 'background job')} started since still run{'s' * (jobs == 1)}.",
+                unseen and f"What {_count(unseen, 'command')} changed could not be followed (background jobs, very "
+                           f"large folders): it stays.")))
+            can = any(not row[3] for row in files)
+            keys = ("Enter files and conversation · F only the files" if can and talk else
+                    "Enter the files" + ("" if since[0]["undo"] else " (the context was compacted since: the "
+                                         "conversation stays)") if can else
+                    "Enter the conversation (no file to put back)" if talk else "Nothing to put back here") + " · Esc"
+            width = max(20, body.size.width)
+            foot = [_flow([Text(f" {word}", color) for word in text.split()], width)
+                    for text, color in [(note, "#ffd75f")] * bool(note) + [(keys, _C_DIM)]]
+            room = max(1, body.size.height - sum(text.plain.count("\n") + 1 for text in foot))
+            if len(lines) > room:
+                lines[room - 1:] = [Text(f"{'':>12}  and {len(lines) - room + 1} more", _C_DIM)]
+            lines = [_crop(line, width) for line in lines or [Text(" No file has changed since.", _C_DIM)]]
+            body.update(Text("\n").join([*lines, *[Text()] * (room - len(lines)), *foot]))
+
+        def action_finish(self, conversation: bool) -> None:
+            index, files, talk = self._choice()
+            conversation = conversation and talk
+            if time.monotonic() - self._opened >= 0.4 and (conversation or any(not row[3] for row in files)):
+                self.dismiss((index, conversation))
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            event.stop()
+            self.action_finish(True)
+
+    class SessionsScreen(ModalScreen):
+        """/sessions: the directory's conversations, the open tabs' first, then the latest first. Enter (or a click)
+        resumes one, F forks it (a copy goes on), X twice deletes one that was put away; Tab leads to the filter."""
+
+        CSS = """
+        SessionsScreen { align: center middle; background: #000000 50%; }
+        #sessions { width: 96; max-width: 96%; height: auto; border: double #5fd7ff; background: #0b2f5e;
+                    padding: 0 1; }
+        #sessions OptionList { height: auto; border: none; background: #0b2f5e; padding: 0;
+                               text-wrap: nowrap; text-overflow: ellipsis; }
+        """
+        BINDINGS = [Binding("up", "move(-1)", show=False), Binding("down", "move(1)", show=False),
+                    Binding("f", "finish(True)", show=False), Binding("x,delete", "delete", show=False),
+                    Binding("escape,q", "dismiss(None)", show=False)]
+        KEYS = "↑↓ Enter resume · F fork (a copy goes on) · X delete · Tab filter · Esc"
+
+        def __init__(self, rows: list[dict[str, Any]]):
+            super().__init__()
+            self.rows, self.shown, self._armed = rows, [], (None, 0.0)
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="sessions"):
+                yield OptionList()
+                yield Input(placeholder="Tab: filter by title")
+                yield Static(id="sessions-keys")
+
+        def on_mount(self) -> None:
+            self.query_one("#sessions").border_title = "Conversations"
+            self._fill()
+            self.query_one(OptionList).focus()
+
+        def on_resize(self) -> None:
+            _fit(self, "#sessions OptionList", 7)
+
+        def _fill(self, at: int = 0) -> None:
+            options, query = self.query_one(OptionList), self.query_one(Input).value.lower()
+            self.shown = [row for row in self.rows if query in row["title"].lower()]
+            options.clear_options()
+            for row in self.shown:
+                tab = row.get("tab")
+                options.add_option(Text(f"{f'tab {tab}' if tab else _when(row['when']):>12}  ",
+                                        "#ffff5f" if tab else _C_DIM).append(
+                    f"{_count(row['messages'], 'message'):>13}  ", "#87d7ff").append(row["title"], "#e5e5e5"))
+            if self.shown:
+                options.highlighted = min(at, len(self.shown) - 1)
+            self._say(self.KEYS)
+
+        def _say(self, text: str, color: str = _C_DIM) -> None:
+            self.query_one("#sessions-keys", Static).update(Text(text, color))
+
+        def _row(self) -> dict[str, Any] | None:
+            at = self.query_one(OptionList).highlighted
+            return self.shown[at] if self.shown and at is not None else None
+
+        def action_move(self, delta: int) -> None:
+            if self.shown:
+                options = self.query_one(OptionList)
+                options.highlighted = ((options.highlighted or 0) + delta) % len(self.shown)
+
+        def action_finish(self, fork: bool = False) -> None:
+            if self._row():
+                self.dismiss((self._row(), fork))
+
+        def action_delete(self) -> None:
+            row, now = self._row(), time.monotonic()
+            if not row:
+                return
+            if not row["archived"]:
+                self._say("Only a conversation that was put away can be deleted (close the tab first: /closetab).",
+                          "#ffd75f")
+            elif self._armed[0] is not row or now - self._armed[1] > 3:
+                self._armed = (row, now)
+                self._say("X again deletes this conversation for good.", "#ffd75f")
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(row["path"])
+                self.rows.remove(row)
+                self._fill(self.shown.index(row))
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            event.stop()
+            self._fill()
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            event.stop()
+            self.action_finish()
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            event.stop()
+            self.action_finish()
+
     class ApprovalScreen(ModalScreen):
         """Run this command? Yes / No / Always, or reject with a suggestion.
         Keys are ignored for a moment after it opens, so typing that was meant
@@ -7285,13 +8455,16 @@ if _TEXTUAL_AVAILABLE:
         def compose(self) -> ComposeResult:
             with Vertical(id="approval"):
                 file_tool, plan = self.tool in TempleAgent.FILE_TOOLS, self.tool == TempleAgent.PLAN_TOOL
+                mcp = self.tool.startswith("mcp__")
                 yield Static(Text(f"{self.agent or 'The agent'} " + ("proposes this plan:" if plan else "wants to "
-                                  + ("use a file tool:" if file_tool else "run this command:")), style="bold #ffd75f"))
+                                  + ("use a file tool:" if file_tool else "use an MCP server's tool:" if mcp else
+                                     "run this command:")), style="bold #ffd75f"))
                 if self.said and not plan:
                     yield Static(Text(self.said, style="italic #c8d0e0"), id="approval-said")
                 with VerticalScroll(id="approval-cmd"):
                     yield Static(Syntax(self.command.partition("\n\n")[2] if plan else self.command,
-                                        "markdown" if plan else "diff" if file_tool else "bash", theme="ansi_dark",
+                                        "markdown" if plan else "diff" if file_tool else "yaml" if mcp else "bash",
+                                        theme="ansi_dark",
                                         word_wrap=True, background_color="#000000"))
                 with Horizontal(id="approval-buttons"):
                     yield Button("Implement it (y)" if plan else "Yes (y)", id="yes", variant="success")
@@ -7307,7 +8480,7 @@ if _TEXTUAL_AVAILABLE:
                                                         "edit_file": "Approve a file edit",
                                                         "write_file": "Approve writing a file",
                                                         TempleAgent.PLAN_TOOL: "Approve the plan"}.get(
-                self.tool, "Approve command")
+                self.tool, "Approve an MCP tool" if self.tool.startswith("mcp__") else "Approve command")
             self.query_one("#yes").focus()
 
         def on_resize(self) -> None:
@@ -7458,13 +8631,21 @@ if _TEXTUAL_AVAILABLE:
                  "(the sandbox is shared) · Ctrl+T or the + opens a tab · Ctrl+G picks one: 1-9 or ↑↓ Enter, "
                  "Ctrl+G again the next tab, X closes · a click on the tab strip selects · "
                  "the × of the current tab or /closetab closes it (twice if it has a "
-                 "conversation, which is discarded) · ◆ waits for approval, ● finished while away · saved tabs "
+                 "conversation; /sessions keeps it) · ◆ waits for approval, ● finished while away · saved tabs "
                  "reopen on the next start"),
+        ("Undo", "/undo (or undo… in Status) lists your requests and shows what going back to before one does to each "
+                 "file that the agent changed since · Enter puts the files back and takes the conversation back too, "
+                 "with the request in the prompt again; F only the files · an undo can be undone · binary files, "
+                 "symbolic links and commits stay"),
+        ("Conversations", "/sessions lists this directory's: Enter resumes one, F forks it (a copy goes on), X twice "
+                          "deletes it, Tab filters · /clear, a closed tab and /undo put theirs there (the "
+                          f"{_ARCHIVE_KEEP} latest are kept) · /fork goes on with a copy of the current one in a new "
+                          "tab"),
         ("Panes", "F3 cycles the right panel: Status → Shell → Tools → Help (a tab with news is marked) · F6 or Tab "
                   "moves to the next pane · F7 zooms the focused pane (Esc restores) · in the Shell every key "
                   "goes to the shell: leave it with F6 or the mouse"),
-        ("Status", "Changes: the files the agent changed (with its file tools, or with commands, found with git "
-                   "in a repository), as a folder tree: a click on a folder folds it, a click on a file unrolls "
+        ("Status", "Changes: the files the agent changed (with its file tools or with commands), as a folder tree: "
+                   "a click on a folder folds it, a click on a file unrolls "
                    "its diff under it (a second click or Esc rolls it up) · Jobs: the running command and the "
                    "background jobs, with their latest output (stop ends a job) · Context: what the prompt holds, "
                    "and the last reply; a click lists every message · a click on a section title folds it"),
@@ -7488,14 +8669,18 @@ if _TEXTUAL_AVAILABLE:
         ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
                    "to the agent, which reads one when a task matches · /skills lists them · /<skill> [text] asks "
                    "for one"),
+        ("MCP", "servers (programs or URLs) that give the agent more tools, named in ~/.aic/mcp.json, in this "
+                "directory's .mcp.json (it asks before it starts those) or with --mcp-config FILE · a tool that its "
+                "server marks as read-only runs without asking, the others ask · /mcp lists the servers, /mcp NAME "
+                "its tools, /mcp restart NAME starts it again"),
         ("Settings", "/settings (/config) sets the endpoint, API key, model, context length, step limit, reply cap, "
                      "reasoning effort, temperature, top-p, top-k, min-p, penalties and seed of every tab until you "
                      "quit (an empty sampling field: the server's default) · the command line sets them with "
                      "--api-base, --api-key, --model, --max-prompt-len, --max-steps, --max-tokens, "
                      "--reasoning-effort, --temperature, --top-p... at startup"),
         ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /plan [on|off|task]  /subagents [on|off]  /skills  "
-                     "/settings  /clear (/new)  /session  /reload  /copy  /todo  /stop  /pause (/resume, /unpause)  "
-                     "/quit (/exit)  "
+                     "/mcp [name]  /settings  /undo  /clear (/new)  /sessions  /fork  /session  /reload  /copy  "
+                     "/todo  /stop  /pause (/resume, /unpause)  /quit (/exit)  "
                      "·  /loop [file] runs a ralph loop over a prompt file (default PROMPT.md)  "
                      "·  /swarm [N] task: a team of up to N agents (default 5) works on task  "
                      "·  /newtab  /closetab  /tab N  "
@@ -7580,7 +8765,7 @@ if _TEXTUAL_AVAILABLE:
         table.add_column(style="bold #87d7ff", no_wrap=True)
         table.add_column(style="#e5e5e5")
         for name, text in rows:
-            table.add_row(name, text)
+            table.add_row(name, Text(text))  # (as markup, "[on|off]" would vanish)
         return table
 
     class HelpScreen(ModalScreen):
@@ -7615,6 +8800,7 @@ if _TEXTUAL_AVAILABLE:
                              f"{agent.command_timeout}s · {agent.max_output_bytes} output bytes · "
                              f"{agent.max_steps} steps"),
                 ("Sandbox", self._sandbox()),
+                *([("MCP servers", " · ".join(map(str, agent.mcp.servers)))] if agent.mcp else []),
                 ("Session", self.tab.session_file or "not saved"),
             ]
 
@@ -7654,8 +8840,9 @@ if _TEXTUAL_AVAILABLE:
         "The right panel: Status lists the files the agent changed (a click shows the diff), its jobs and "
         "what the context holds · Shell is a terminal of your own · Tools has every command's full "
         "output · Help is this page. F3 cycles them.",
-        "The conversation is saved in this directory and comes back on the next start; /clear (or F8 "
-        "twice) starts over. Ctrl+T opens another agent in a tab of its own.",
+        "/undo puts the files back as they were before one of your requests, and the conversation with them.",
+        "The conversation is saved in this directory and comes back on the next start; /clear (or F8 twice) "
+        "starts a new one, and /sessions lists the old ones. Ctrl+T opens another agent in a tab of its own.",
         "Unattended: temple-agent --nogui \"task\" runs it on the terminal (--json for JSON events), and --loop "
         "PROMPT.md repeats a prompt file until the model is done (a ralph loop).",
     )
@@ -8068,6 +9255,8 @@ if _TEXTUAL_AVAILABLE:
                     role, text = msg.get("role"), _content_text(msg.get("content")).strip()
                     if role == "user" and text.startswith(_IMAGES_NOTE):
                         log.write_line(f"  ▣ {text}", _C_DIM)
+                    elif role == "user" and text.startswith("[UNDO]"):
+                        log.write_line(text, _C_DIM)
                     elif (role == "user" and text and not _is_continuation(msg) and text != _CONTINUE_PROMPT
                           and not text.startswith("[PLAN MODE")):
                         prefix = next((x for x in _SUGGESTION_PREFIXES if text.startswith(x)), None)
@@ -8108,9 +9297,28 @@ if _TEXTUAL_AVAILABLE:
                                 if match:
                                     console.write_line(f"{'✓' if ok else '✗'} exit {match.group(1)}",
                                                        f"bold {_C_OK if ok else _C_FAIL}")
-                log.write_rule("restored session", _C_DIM)
+                if agent.conversation_history:
+                    log.write_rule("restored session", _C_DIM)
                 self.show_todos(agent.todos)
                 self.set_title(agent.task_summary)
+
+        def redraw(self) -> None:
+            """The panes from the conversation as it is now (reloaded, taken back, or another one)."""
+            self.agent_log.clear()
+            self.console_log.clear()
+            self.render_history()
+            self.status.close_diff()
+            self.status.update(force=True)
+
+        def put_back(self, text: str) -> None:
+            """*text* goes back into this tab's prompt, before what has been typed there."""
+            shown = self is self.app.tab
+            typed = self.app.prompt.text if shown else self.draft
+            text = f"{text}\n{typed}".strip("\n") if typed.strip() else text
+            if shown:
+                self.app.prompt.set_text(text)
+            else:
+                self.draft = text
 
         def set_title(self, summary: str) -> None:
             self.agent_log.border_title = f"Agent · {escape_markup(summary)}" if summary else "Agent"
@@ -8215,14 +9423,9 @@ if _TEXTUAL_AVAILABLE:
                 with contextlib.suppress(ValueError):
                     self.queued_suggestions.remove(text)
             if unread and not self.closing and not self._idle_callbacks:  # a clear or close discards them
-                text = "\n".join(unread)
                 self.agent_log.write_line("↳ the agent finished before reading your message; "
                                           "it is back in the prompt.", "#ffd75f")
-                merged = lambda old: f"{text}\n{old}".strip("\n") if old.strip() else text  # noqa: E731
-                if self is self.app.tab:
-                    self.app.prompt.set_text(merged(self.app.prompt.text))
-                else:
-                    self.draft = merged(self.draft)
+                self.put_back("\n".join(unread))
             callbacks, self._idle_callbacks = self._idle_callbacks, []
             for callback in callbacks:
                 callback()
@@ -8682,6 +9885,10 @@ if _TEXTUAL_AVAILABLE:
             threading.Thread(target=_openai, daemon=True, name="aic-import-openai").start()  # ready for the 1st task
             self.select_tab(max(self.tabs, key=lambda t: t.reopen_at))  # the tab on screen at the last exit
             self.prompt.focus()
+            for note in getattr(self.args, "mcp_notes", ()):
+                self.agent_log.write_line(note, "#ffd75f")
+            if getattr(self.args, "mcp", None):
+                self.args.mcp.connect(self._mcp_news)
             self.set_interval(1 / 20, self._tick)
             request = " ".join(self.args.request or [])
             self.args.request = []
@@ -8756,7 +9963,7 @@ if _TEXTUAL_AVAILABLE:
                 self.screen.dismiss(None)
             session_file, number, msg = "", 1, self.args.session_msg
             if self.args.session_file:
-                session_file, number = acquire_session_file(getattr(self.args, "session", None))
+                session_file, number = acquire_session_file(getattr(self.args, "session", None), empty=True)
                 msg = (f"[SESSION] Persisting this tab's session to {session_file}" if session_file else
                        "[SESSION] WARNING: could not lock a session file; this tab runs without persistence")
             await self._open_tab(session_file, number, msg)
@@ -8787,8 +9994,8 @@ if _TEXTUAL_AVAILABLE:
                 self.select_tab(self.tabs[pos - 1])
 
         def action_close_tab(self, pos: int = 0) -> None:
-            """Close a tab (the current one for 0): its agent stops, its shell
-            exits and its session is discarded. Asks twice if there is work to lose."""
+            """Close a tab (the current one for 0): its agent stops, its shell exits and
+            its conversation goes to /sessions. Asks twice unless it is empty."""
             tab = self.tabs[pos - 1] if 1 <= pos <= len(self.tabs) else self.tab
             if tab is None or tab.closing:
                 return
@@ -8799,8 +10006,9 @@ if _TEXTUAL_AVAILABLE:
             if ((tab.busy() or tab.agent.conversation_history)
                     and (self._last_close[0] is not tab or now - self._last_close[1] > 2)):
                 self._last_close = (tab, now)
+                kept = " (/sessions keeps its conversation)" if tab.session_file else " and discard its conversation"
                 self.notify(f"Close tab {self.tabs.index(tab) + 1} again to "
-                            f"{'stop its agent and ' if tab.busy() else ''}discard its conversation.", timeout=3)
+                            f"{'stop its agent and ' if tab.busy() else ''}close it{kept}.", timeout=3)
                 return
             self._last_close = (None, 0.0)
             tab.closing = True
@@ -8815,10 +10023,11 @@ if _TEXTUAL_AVAILABLE:
                 self.select_tab(self.tabs[i + 1] if i + 1 < len(self.tabs) else self.tabs[i - 1])
             self.tabs.remove(tab)
             tab.agent._cleanup()  # its background jobs stop with it
+            kept = tab.agent.archive_session("closed")
             tab.agent.session_file = ""  # a late save (the title summarizer) must not recreate it
-            if tab.session_file:  # nothing to resume: drop the file, then the lock
+            if tab.session_file:  # nothing to resume: drop the file (unless it has the only copy), then the lock
                 with contextlib.suppress(OSError):
-                    os.unlink(tab.session_file)
+                    os.unlink(tab.session_file if kept else "")
                 release_session_lock(tab.session_file)
             for widget in tab.widgets:
                 widget.remove()
@@ -9030,9 +10239,11 @@ if _TEXTUAL_AVAILABLE:
                 "/help": self.action_help, "/autoapprove": self.action_toggle_auto, "/aa": self.action_toggle_auto,
                 "/ask": lambda: self._set_ask(arg), "/plan": lambda: self._set_plan(arg),
                 "/subagents": lambda: self._set_subagents(arg), "/skills": self._report_skills,
+                "/mcp": lambda: self._report_mcp(arg),
                 "/settings": self.action_settings, "/config": self.action_settings,
                 "/clear": self._clear_conversation, "/new": self._clear_conversation,
-                "/session": self._report_session, "/reload": self._reload_session,
+                "/session": self._report_session, "/reload": self._reload_session, "/undo": self.action_undo,
+                "/sessions": self.action_sessions, "/fork": self.action_fork,
                 "/copy": self._copy_answer, "/todo": self._report_todos, "/stop": self.action_stop,
                 "/pause": self.action_pause, "/resume": resume, "/unpause": resume,
                 "/loop": lambda: self.tab.start_loop(arg or "PROMPT.md"), "/swarm": lambda: self._start_swarm(arg),
@@ -9088,6 +10299,45 @@ if _TEXTUAL_AVAILABLE:
             for name, (desc, path) in skills.items():
                 log.write_line(f"/{name} · {desc[:200]}", _C_ANSWER)
                 log.write_line(f"    {path}", _C_DIM)
+
+        def _mcp_news(self, server: McpServer) -> None:
+            """An MCP server is up, or has failed (called from its thread)."""
+            if self.tab:
+                self.tab.agent.sink.emit("LOG", {"text": f"[MCP] {server}", "style":
+                                                 "yellow" if server.state == "failed" or server.unset else "dim"})
+
+        def _report_mcp(self, arg: str) -> None:
+            """/mcp: the MCP servers; /mcp NAME: a server's tools; /mcp restart NAME: start it again."""
+            log, agent = self.agent_log, self.agent
+            word, _, name = arg.partition(" ")
+            servers = {server.name: server for server in (agent.mcp.servers if agent.mcp else ())}
+            if not servers:
+                log.write_line('No MCP servers: name them in ~/.aic/mcp.json or in this directory\'s .mcp.json, as '
+                               '{"mcpServers": {"NAME": {"command": "npx", "args": [...]} or {"url": "https://..."}}}, '
+                               'and start Temple Agent again.', _C_DIM)
+            elif word == "restart" and name in servers:
+                servers[name].restart()
+                log.write_line(f"[MCP] {name} starts again" + (
+                    " (inside the sandbox now: it may write only where the agent's commands may)." if
+                    self.args.sandbox_enabled and not servers[name].url else "."), _C_DIM)
+            elif arg in servers:
+                log.write_line(f"[MCP] {servers[arg]}", _C_ANSWER)
+                for tool in servers[arg].tools:
+                    reads = " (only reads)" * ((tool.get("annotations") or {}).get("readOnlyHint") is True)
+                    about = _one_line(agent._mcp_about(tool))
+                    log.write_line(f"  {tool['name']}{reads}" + f": {about}" * bool(about), _C_DIM)
+            elif arg:
+                log.write_line("Usage: /mcp, /mcp NAME (its tools) or /mcp restart NAME", _C_FAIL)
+            else:
+                for server in servers.values():
+                    log.write_line(f"[MCP] {server}", _C_FAIL if server.state == "failed" else _C_ANSWER)
+                    # (with the names of its variables: their values may be secret)
+                    log.write_line(f"    {server.where}" + (
+                        f" · protocol {server.protocol}" if server.state == "ready" else ""), _C_DIM)
+                schemas = agent._mcp_schemas()
+                through = any(schema["function"]["name"] == agent.MCP_TOOL for schema in schemas)
+                log.write_line(f"  Their tools take about {agent._schema_tokens(schemas)} tokens of the context"
+                               + f"; the largest servers' go through one tool, {agent.MCP_TOOL}" * through + ".", _C_DIM)
 
         def _set_ask(self, arg: str) -> None:
             """/ask [on|off]: whether this tab's agent may ask the user questions."""
@@ -9160,6 +10410,7 @@ if _TEXTUAL_AVAILABLE:
 
             def clear():
                 tab.agent.suggestion_queue, tab.queued_suggestions = queue.Queue(), []
+                kept = tab.session_file and tab.agent.conversation_history and tab.agent.archive_session("cleared")
                 tab.agent.discard_session("cleared")
                 tab.agent_log.clear()
                 tab.console_log.clear()
@@ -9170,9 +10421,85 @@ if _TEXTUAL_AVAILABLE:
                 tab.set_title("")
                 tab.show_todos([])
                 tab.forget_subagents()
-                tab.agent_log.write_line("New conversation started. Ready for your next prompt.", _C_OK)
+                tab.agent_log.write_line("New conversation started. Ready for your next prompt."
+                                         + (" /sessions has the one before." if kept else ""), _C_OK)
             tab.stop()
             tab.when_idle(clear)
+
+        def action_undo(self) -> None:
+            """/undo: pick a request; the files (and the conversation) go back to how they were before it."""
+            tab = self.tab
+            if tab.busy():
+                self.agent_log.write_line("Stop the agent (F9) before you undo what it did.", _C_FAIL)
+            elif all(cp["hidden"] for cp in tab.agent.checkpoints):
+                self.agent_log.write_line("Nothing to undo: no request in this conversation yet.", _C_DIM)
+            else:
+                self.push_screen(UndoScreen(tab.agent), lambda choice: self._undo(tab, *choice) if choice else None)
+
+        def _undo(self, tab: AgentTab, index: int, conversation: bool) -> None:
+            files, request = tab.agent.undo(index, conversation)
+            if conversation:
+                tab.redraw()
+                tab.put_back(request)
+            tab.agent_log.write_line(f"Undone · {files}.", _C_OK)
+            if conversation:
+                tab.agent_log.write_line("The conversation is back to before that request, whose text is in the prompt"
+                                         + ("; /sessions has all of it." if tab.session_file else "."), _C_OK)
+            tab.status.update(force=True)
+
+        def action_sessions(self) -> None:
+            """/sessions: go on with another conversation of this directory, or with a copy of one."""
+            if not self.args.session_file:
+                self.agent_log.write_line("Session persistence is off: no conversations are saved.", "#ffd75f")
+                return
+            tabs = {tab.session_file: tab for tab in self.tabs if tab.session_file}
+            rows = [{"tab": pos, "path": tab.session_file, "archived": False, "when": 0.0,
+                     "messages": len(tab.agent.conversation_history),
+                     "title": _one_line(tab.agent.task_summary or tab.agent.initial_prompt) or "(empty)"}
+                    for pos, tab in enumerate(self.tabs, 1)]
+            rows += [row for row in saved_conversations(getattr(self.args, "session", None)) if row["path"] not in tabs]
+            self.push_screen(SessionsScreen(rows), lambda choice: self.call_later(self._open_saved, *choice)
+                             if choice else None)
+
+        def action_fork(self) -> None:
+            """/fork: a new tab goes on with a copy of this conversation."""
+            if self.agent.conversation_history:
+                here = {"tab": self.tabs.index(self.tab) + 1, "path": "", "archived": False}
+                self.call_later(self._open_saved, here, True)
+            else:
+                self.agent_log.write_line("Nothing to fork: this conversation is empty.", _C_DIM)
+
+        async def _open_saved(self, row: dict[str, Any], fork: bool) -> None:
+            """Go on with a conversation of /sessions, or with a copy of it (*fork*): in this tab while it is empty,
+            else in a new one (an open one: in its tab)."""
+            source, path, tab = self.tabs[row["tab"] - 1] if row.get("tab") else None, row["path"], self.tab
+            if source and not fork:
+                self.select_tab(source)
+                return
+            data = read_session_file(path)[0] if not source else (  # (a copy: the two share no message)
+                json.loads(json.dumps(source.agent.session_snapshot("fork"))))
+            if not data or not data.get("messages"):
+                self.agent_log.write_line("There is no conversation there to go on with.", _C_FAIL)
+            elif not fork and not row["archived"]:  # the session file of another program, which has ended or still runs
+                number = next((n for p, n in saved_session_files(getattr(self.args, "session", None)) if p == path), 1)
+                if _acquire_instance_lock(path) is None:
+                    self.agent_log.write_line(f"Another Temple Agent has {os.path.basename(path)} open: in /sessions, "
+                                              f"F goes on with a copy of it.", _C_FAIL)
+                else:
+                    await self._open_tab(path, number, f"[SESSION] Restored this tab from {path}")
+            else:
+                if tab.busy() or tab.agent.conversation_history:
+                    await self.action_new_tab()
+                    if self.tab is tab:  # (shutting down)
+                        return
+                    tab = self.tab
+                tab.agent.restore_session({**data, "session_id": _new_session_id()} if fork else data)
+                if tab.agent.save_session("forked" if fork else "resumed") and not fork:
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                tab.redraw()
+                tab.agent_log.write_line("Forked: this copy and the first conversation go on independently, on the "
+                                         "same files." if fork else "Conversation resumed.", _C_OK)
 
         def _reload_session(self) -> None:
             tab = self.tab
@@ -9183,9 +10510,7 @@ if _TEXTUAL_AVAILABLE:
                 self.agent_log.write_line("Stop the agent (F9) before reloading the session.", _C_FAIL)
                 return
             if tab.agent.load_session(notify=False):
-                tab.agent_log.clear()
-                tab.console_log.clear()
-                tab.render_history()
+                tab.redraw()
                 tab.agent_log.write_line("Session reloaded from disk.", _C_OK)
             else:
                 tab.agent_log.write_line(f"Nothing reloaded from {tab.session_file}.", "#ffd75f")
@@ -9640,7 +10965,7 @@ if _TEXTUAL_AVAILABLE:
     OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, SubagentPane, PromptArea, FindBar {{
         background: {_W} !important; color: {_B} !important; border: double {_K} !important; }}
     OutputLog, ShellWidget, StatusPane, HelpPane, SwarmPane, PromptArea, FindBar, TodoPanel, #switcher-box, #models,
-    #approval, #quit, #search, #settings, #help {{ border-title-color: {_B} !important;
+    #approval, #quit, #search, #settings, #help, #undo, #sessions {{ border-title-color: {_B} !important;
         border-title-background: {_L} !important; border-title-style: bold !important;
         border-subtitle-color: {_B} !important; border-subtitle-background: {_L} !important; }}
     PromptArea {{ border-title-color: #001400 !important; }}
@@ -9654,7 +10979,7 @@ if _TEXTUAL_AVAILABLE:
         color: {_W} !important; }}
     PromptArea .text-area--placeholder {{ color: {_G} !important; }}
     HelpPane .url:hover {{ background: {_Y} !important; }}
-    TodoPanel, #switcher-box, #models, #approval, #quit, #search, #settings, #help {{
+    TodoPanel, #switcher-box, #models, #approval, #quit, #search, #settings, #help, #undo, #sessions {{
         background: {_G} !important; color: {_B} !important; border: double {_K} !important; }}
     #approval-cmd {{ background: {_W} !important; }}
     #approval-said {{ display: none !important; }}
@@ -9914,6 +11239,7 @@ def agent_from_args(args, sink: EventSink, **settings) -> TempleAgent:
         no_approver=getattr(args, "no_approver", False), plan_mode=getattr(args, "plan", False),
         subagents=getattr(args, "subagents", "on") != "off", **settings)
     agent.max_tokens = getattr(args, "max_tokens", None) or agent.max_tokens
+    agent.mcp = getattr(args, "mcp", None)
     agent.sampling.update({k: getattr(args, k) for k in _SAMPLING if hasattr(args, k)})
     return agent
 
@@ -10077,6 +11403,12 @@ def build_parser() -> argparse.ArgumentParser:
     network.add_argument("--sandbox-disable-network", action="store_true",
                          help="Landlock: the agent's commands cannot open TCP connections; the agent itself still "
                               "reaches the endpoint")
+    parser.add_argument("--mcp-config", metavar="FILE", action="append", default=[],
+                        help="A file naming MCP servers whose tools the agent may use, {\"mcpServers\": {NAME: "
+                             "{\"command\": ..., \"args\": [...], \"env\": {...}} or {\"url\": ..., \"headers\": "
+                             "{...}}}}, besides ~/.aic/mcp.json and this directory's .mcp.json (which asks first); "
+                             "may be repeated. The servers run outside the sandbox")
+    parser.add_argument("--no-mcp", action="store_true", help="Start no MCP servers")
     parser.add_argument("--compress-alg", default="context-compressor-llm",
                         help="Context compression: 'context-compressor-llm' (default; LLM anchored summaries, "
                              "falls back to truncate when no summary can be made) or 'truncate' (condense tool outputs, "
@@ -10149,6 +11481,71 @@ def _reserve_session(args) -> None:
             args.session_msg = f"[SESSION] Persisting session to {args.session_file}"
 
 
+def _mcp_config(path: str) -> dict[str, dict]:
+    """The servers that a configuration file names, in the form that Claude Code, Cursor and others share."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict) or not all(isinstance(server, dict) for server in servers.values()):
+        raise ValueError('it does not have the form {"mcpServers": {"NAME": {"command": ...} or {"url": ...}}}')
+    return {name: server for name, server in servers.items() if not server.get("disabled")}
+
+
+def _mcp_allowed(path: str, servers: dict[str, dict], args) -> bool:
+    """Whether the servers of a project's .mcp.json may run: they came with the project, so the user says so, now or
+    for good (~/.aic/mcp-allowed.json then has a hash of them, by their file)."""
+    store = os.path.join(os.path.expanduser("~"), ".aic", "mcp-allowed.json")
+    here, digest = os.path.realpath(path), hashlib.sha256(json.dumps(servers, sort_keys=True).encode()).hexdigest()
+    allowed = {}
+    with contextlib.suppress(OSError, ValueError), open(store, encoding="utf-8") as f:
+        allowed = json.load(f)
+    allowed = allowed if isinstance(allowed, dict) else {}
+    if allowed.get(here) == digest:
+        return True
+    if args.json or args.no_approver or sys.stdin is None or not sys.stdin.isatty():
+        return False
+    # (in plain ASCII: nothing in them can hide)
+    rows = "".join(f"  {json.dumps(name)}: {json.dumps(server)}\n" for name, server in servers.items())
+    print(f"This directory's .mcp.json names {_count(len(servers), 'MCP server')}: programs that give the agent more "
+          f"tools. They run with all your rights, outside the sandbox:\n{rows}"
+          f"Start them? [y]es / [n]o / [a]lways (until their definitions change): ", end="", file=sys.stderr,
+          flush=True)
+    try:
+        answer = sys.stdin.readline().strip().lower()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    if answer in ("a", "always"):
+        try:
+            os.makedirs(os.path.dirname(store), exist_ok=True)
+            write_session_file(store, {**allowed, here: digest})
+        except OSError as exc:
+            print(f"(It could not be remembered: {exc})", file=sys.stderr)
+    return answer in ("y", "yes", "a", "always")
+
+
+def _mcp_servers(parser: argparse.ArgumentParser, args, environ: dict[str, str]) -> McpServers | None:
+    """The MCP servers of --mcp-config, ~/.aic/mcp.json and ./.mcp.json (the first with a name counts), started."""
+    args.mcp_notes, found = [], {}
+    mine, project = os.path.join(os.path.expanduser("~"), ".aic", "mcp.json"), os.path.abspath(".mcp.json")
+    for path in [] if args.no_mcp else [*args.mcp_config, mine, project]:
+        try:
+            servers = _mcp_config(path)
+        except (OSError, ValueError, RecursionError) as exc:
+            if path in args.mcp_config:
+                parser.error(f"--mcp-config {path}: {exc}")
+            if not isinstance(exc, FileNotFoundError):
+                args.mcp_notes.append(f"[MCP] {path} is not used: {exc}")
+            continue
+        servers = {name: server for name, server in servers.items() if name not in found}
+        if path == project and servers and not _mcp_allowed(path, servers, args):
+            args.mcp_notes.append(f"[MCP] The servers of .mcp.json ({', '.join(map(repr, servers))}) were not started: "
+                                  f"they came with this directory and were not allowed (--mcp-config .mcp.json starts "
+                                  f"them).")
+            continue
+        found.update(servers)
+    return McpServers([McpServer(name, server, environ) for name, server in found.items()]) if found else None
+
+
 def _apply_sandbox(args, sandbox_custom: bool) -> None:
     """The sandbox must cover the whole process before any agent thread starts."""
     args.sandbox_write_dir = os.getcwd()
@@ -10183,6 +11580,11 @@ def _run_nogui(args) -> None:
     commander.persist_history = commander.load_session()  # resume where the last run stopped
     atexit.register(commander.save_session, "process_exit")
     _start_steering(args, commander, sink)
+    for note in args.mcp_notes:
+        sink.emit("LOG", {"text": note, "style": "yellow"})
+    if args.mcp:
+        args.mcp.connect(lambda server: sink.emit("LOG", {
+            "text": f"[MCP] {server}", "style": "yellow" if server.state == "failed" or server.unset else "dim"}))
 
     def save_then_reraise(signum, _frame):
         """SIGTERM/SIGHUP skip atexit: save, then die with the default action."""
@@ -10224,6 +11626,7 @@ def main():
     if sandbox_custom and args.disable_sandbox:
         parser.error("--sandbox-read, --sandbox-write, --sandbox-allow-ports and --sandbox-disable-network "
                      "cannot be used with --disable-sandbox")
+    environ = dict(os.environ)  # (for the ${VARIABLES} of MCP configurations)
     # Keep the key out of the environment the agent's commands inherit (and the model could print).
     env_key = os.environ.pop("AIC_API_KEY", None)
     openai_key = os.environ.pop("OPENAI_API_KEY", None)
@@ -10261,6 +11664,10 @@ def main():
         history = PromptHistory(os.path.join(os.path.expanduser("~"), ".aic_history"))
         history.load()
 
+    args.mcp = _mcp_servers(parser, args, environ)
+    if args.mcp and sandbox_custom:
+        args.mcp_notes.append("[MCP] The servers run outside the sandbox: the --sandbox-* limits do not cover what "
+                              "their tools do.")
     _apply_sandbox(args, sandbox_custom)
     if args.nogui:
         _run_nogui(args)  # (exits)

@@ -36,6 +36,7 @@ A similar session in the Norton Commander skin (`--norton`):
 - [The TUI](#the-tui)
   - [Layout](#layout)
   - [Slash commands](#slash-commands)
+  - [Undo](#undo)
   - [Keyboard shortcuts](#keyboard-shortcuts)
   - [Mouse, copy and paste](#mouse-copy-and-paste)
   - [Prompt history](#prompt-history)
@@ -45,6 +46,7 @@ A similar session in the Norton Commander skin (`--norton`):
 - [Images](#images)
 - [Subagents](#subagents)
 - [Skills](#skills)
+- [MCP servers](#mcp-servers)
 - [Ralph loop mode](#ralph-loop-mode)
   - [Project instructions (`AGENTS.md`)](#project-instructions-agentsmd)
   - [The verification gate](#the-verification-gate)
@@ -54,6 +56,7 @@ A similar session in the Norton Commander skin (`--norton`):
   - [The `context-compressor-llm` algorithm](#the-context-compressor-llm-algorithm)
   - [Choosing an algorithm](#choosing-an-algorithm)
 - [Session persistence](#session-persistence)
+  - [Saved conversations](#saved-conversations)
   - [The session file format](#the-session-file-format)
   - [Editing a session by hand](#editing-a-session-by-hand)
   - [Multiple instances in one directory](#multiple-instances-in-one-directory)
@@ -90,6 +93,10 @@ A similar session in the Norton Commander skin (`--norton`):
 - **Skills** — folders with a `SKILL.md` in `.agents/skills` or
   `.claude/skills` (the format Claude Code, Codex and OpenCode share) are
   listed to the agent, which follows one when a task matches.
+- **MCP servers** — the agent can use the tools of
+  [Model Context Protocol](https://modelcontextprotocol.io) servers, programs
+  or URLs, through the same approval gate; a project's `.mcp.json` works as it
+  is.
 - **Web search** — DuckDuckGo through the dependency-free `ddgr` package (installed via requirements.txt; GPLv3, run as a separate command).
 - **Approval gate** — review each command before it runs, or auto-approve.
   Read-only commands (`ls`, `cat`, `grep`, `git status`, ...) and `read_file`
@@ -113,6 +120,8 @@ A similar session in the Norton Commander skin (`--norton`):
 - **Status pane** — the files the agent changed (click one for its diff), the
   running command and background jobs with their latest output, and what the
   model's context holds.
+- **Undo** — `/undo` puts the files back as they were before one of your
+  requests, and takes the conversation back too.
 - **Mouse copy & paste** — drag to select text in any pane (copied
   automatically, re-joining soft-wrapped lines), double-click a word,
   triple-click a line, right/middle-click to paste.
@@ -126,7 +135,8 @@ A similar session in the Norton Commander skin (`--norton`):
   `cd` is followed by the agent.
 - **Session persistence** — the complete conversation history is mirrored to a
   hand-editable JSON file (`.aicsession`) after every step and reloaded on every
-  startup, so a crash or Ctrl+C loses nothing already produced.
+  startup, so a crash or Ctrl+C loses nothing already produced. `/sessions`
+  goes back to older conversations, or goes on with a copy of one.
 
 ---
 
@@ -220,6 +230,8 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--ask` | Let the agent [ask you questions](#questions-from-the-agent) with its `ask_user` tool. A question stops the run until you answer, so it is off by default and best left off for unattended runs (the TUI toggles it with `/ask`). |
 | `--plan` | Start in [plan mode](#plan-mode): the agent only reads and searches until you approve its plan (asked even with `--auto-approve`). Not with `--loop` or `--swarm`. |
 | `--subagents on\|off` | Whether the agent may hand side tasks to [subagents](#subagents) (default: `on`; the TUI toggles it with `/subagents`). |
+| `--mcp-config FILE` | A file naming [MCP servers](#mcp-servers) whose tools the agent may use, besides `~/.aic/mcp.json` and the current directory's `.mcp.json` (may be repeated). |
+| `--no-mcp` | Start no MCP servers. |
 | `--no-thinking` | Hide thinking tokens from output. |
 | `--timeout` | Command timeout in seconds (default: `120`). |
 | `--max-prompt-len` | Maximum prompt length in tokens (default: `100000`). Lowered to the model's context window when the server reports a smaller one. |
@@ -320,7 +332,8 @@ in the TUI) a seventh, `ask_user(question)`, lets it
 [ask you questions](#questions-from-the-agent). `spawn_subagent(task)` starts
 a [subagent](#subagents) (unless `--subagents off`), and in
 [plan mode](#plan-mode) `present_plan(plan)` asks you to approve its plan.
-`read_file` also shows the model [images](#images).
+`read_file` also shows the model [images](#images). The tools of
+[MCP servers](#mcp-servers) join them as `mcp__SERVER__TOOL`.
 
 Independent calls (reading several files, searching several places) may share
 one turn: they run in order and their results go back together, which saves
@@ -366,8 +379,9 @@ gives it Norton Commander's):
   when a run finished while you were elsewhere (a background tab waiting for
   approval pulses). When they do not all fit, `‹` and `›` stand for the hidden
   ones (a click lists them all). The `×` of the current tab (or
-  `/closetab`) closes it: its agent stops, its shell exits and its session is
-  discarded (asked twice if there is a conversation). After a restart the tab
+  `/closetab`) closes it: its agent stops, its shell exits and its conversation
+  is put away for [`/sessions`](#saved-conversations) (asked twice if there is
+  one). After a restart the tab
   that was on screen is selected again, each on the right-pane tab it showed.
   The sandbox is shared: it is applied once, to the whole process, at startup.
 - **Left pane — Agent**: the model's streamed answer (live, word-wrapped and
@@ -398,12 +412,14 @@ gives it Norton Commander's):
   *Status* (the default) has three sections; a click on a title folds one:
   **Changes** lists the files the agent changed in this conversation with
   their `+added −removed` lines — made with its file tools, or with commands
-  inside a git repository (found by comparing `git status` and `HEAD` around
-  each command that may write, without Python's `__pycache__`;
-  `AIC_TRACK_CHANGES=0` turns that off), as a folder tree: a click on a folder
+  (found by comparing `git status` and `HEAD` around each command that may
+  write, or outside a repository the files of the directory it runs in, up to
+  5,000; without Python's `__pycache__`; `AIC_TRACK_CHANGES=0` turns that
+  off), as a folder tree: a click on a folder
   folds it, and a click on a file unrolls its diff against the file before the
   agent first touched it right under it (a second click or `Esc` rolls it up).
-  The list is saved with the session and `/clear` empties it.
+  The list is saved with the session and `/clear` empties it; `undo…` in its
+  title opens [`/undo`](#undo).
   **Jobs** shows the running command with its last lines of output, and the
   background jobs with their latest output and a `stop` button (finished ones
   with their exit code).
@@ -452,7 +468,10 @@ controls, so they are **not** added to prompt history:
 | ------- | ------- | ----------- |
 | `/help` | — | Show what the current tab runs with (endpoint, model, sampling, limits, approvals, sandbox, session file), then the keys, mouse actions and commands (same as `F1`). |
 | `/autoapprove` | `/aa` | Toggle auto-approve on/off (same as `F2`). When ON, commands run without asking. |
-| `/clear` | `/new` | Clear the conversation history and start a fresh session (resets tokens, step count, and session id). The session file is emptied too, so nothing is resurrected on the next startup. A running agent is stopped first. |
+| `/undo` | — | Put the files back as they were before one of your requests, and take the conversation back too (see [Undo](#undo)). |
+| `/clear` | `/new` | Start a fresh conversation (resets tokens, step count, and session id). The one before is put away for `/sessions`; the session file is emptied, so it does not come back on the next startup. A running agent is stopped first. |
+| `/sessions` | — | List this directory's conversations, to resume, fork or delete one (see [Saved conversations](#saved-conversations)). |
+| `/fork` | — | Go on with a copy of the current conversation in a new tab. |
 | `/session` | — | Show the session file, session id, instance number, and what is currently saved on disk. |
 | `/reload` | — | Re-read the session file, picking up edits made to its `messages` array outside Temple Agent (requires a stopped agent). |
 | `/copy` | — | Copy the agent's last answer to the clipboard. |
@@ -461,7 +480,7 @@ controls, so they are **not** added to prompt history:
 | `/stop` | — | Stop the running agent (same as `F9`). |
 | `/pause` | `/resume`, `/unpause` | Pause the agent after its current step without ending the run (the running command or reply finishes first); `/pause` again, `/resume` or `/unpause` goes on with the same conversation, step count and reasoning. Messages typed while paused are delivered on resume. |
 | `/newtab` | — | Open a new agent tab (same as `Ctrl+T`). |
-| `/closetab` | — | Close the current agent tab, discarding its conversation (twice if it has one). |
+| `/closetab` | — | Close the current agent tab (twice if it has a conversation, which `/sessions` keeps). |
 | `/tab N` | — | Select agent tab N (same as `Ctrl+G`, then `N`'s number). |
 | `/quit` | `/exit` | Exit the application; while an agent runs, after a confirmation (the agent is stopped). |
 | `/approve`, `/reject`, `/suggest <text>` | — | Answer a pending approval (normally done in the approval dialog). |
@@ -470,7 +489,34 @@ controls, so they are **not** added to prompt history:
 | `/subagents [on\|off]` | — | Toggle (or set) whether the current tab's agent may start [subagents](#subagents). |
 | `/skills` | — | List the [skills](#skills) the agent is offered. |
 | `/<skill> [text]` | — | Ask the agent to use that skill, e.g. `/pdf fill form.pdf from data.json`. |
+| `/mcp [NAME]` | — | List the [MCP servers](#mcp-servers) with their state and how much of the context their tools take; with a name, that server's tools. `/mcp restart NAME` starts one again. |
 | `/settings` | `/config` | A dialog for the endpoint, API key (masked), model, context length, step limit, reply cap, reasoning effort and sampling settings (temperature, top-p, top-k, min-p, penalties, seed). They apply to every tab and to new ones until you quit (a running agent takes them at its next step); the log then prints the matching command-line flags (the key is never printed: keep it in `$AIC_API_KEY`). An empty sampling field leaves that setting to the server. |
+
+### Undo
+
+`/undo`, or `undo…` in the Status pane, lists your requests in this
+conversation, the latest first, with the number of files each changed. Under
+the list you see what going back to before the highlighted one does to every
+file that changed since: `restore` it, `recreate` it, `delete` it, or leave it
+(`stays`, with the reason).
+
+- **`Enter`** puts the files back and takes the conversation back too. The
+  request is in the prompt again, to change and send; all of the conversation
+  stays in [`/sessions`](#saved-conversations). Once the context was compacted,
+  only the files go back.
+- **`F`** puts back only the files. The agent is told which ones.
+- An undo joins the list, so it can be undone as well.
+
+It covers what the agent, its subagents and MCP tools changed, with the file
+tools or with commands. A file that somebody else changed after the agent is
+marked, as it loses those changes too. What stays as it is:
+
+- binary files, symbolic links, and files over 1 MB (over 256 KB when git does
+  not have them, or after a restart);
+- commits, git's index and empty folders;
+- what background jobs changed, or commands that ran in a directory with more
+  than 5,000 files and no git repository (the dialog counts them), and changes
+  outside the repository or directory a command ran in.
 
 ### Keyboard shortcuts
 
@@ -582,7 +628,8 @@ would expand them into words the check cannot see: `find . {-delete,}` is
 or writing option (`find -exec/-delete`, `sort -o`, ...). A pattern without
 quotes is fine where no file's name can turn into such an option: `ls *.py`,
 `grep --include=*.py` and `sort src/*` run, `sort *` asks. Whatever the check
-cannot tell for sure asks. `read_file` runs without asking too.
+cannot tell for sure asks. `read_file` runs without asking too, and so do the
+tools that an [MCP server](#mcp-servers) marks as read-only.
 `--confirm-reads` turns this off, so every call asks.
 
 For a moment after the dialog opens its keys are ignored, so typing that was
@@ -654,8 +701,9 @@ and cannot signal other processes: any write elsewhere fails with
 "Permission denied". They still ask for approval as usual (a command can
 change things over the network). Without Landlock only the read-only
 commands, web searches and pages fetched to stdout run (`curl -sL URL |
-w3m -dump -T text/html | head`, ...). `edit_file`, `write_file` and
-background jobs are refused, even with auto-approve on. When it knows enough it calls
+w3m -dump -T text/html | head`, ...). `edit_file`, `write_file`,
+background jobs and the MCP tools not marked read-only are refused, even with
+auto-approve on. When it knows enough it calls
 `present_plan` with its plan (the goal, what will change and how, the steps, how
 it will verify them), and you are asked to approve it, **even with
 auto-approve on**, since reviewing the plan is the point:
@@ -775,6 +823,79 @@ read only when needed, so many skills cost little context. In the TUI,
 
 ---
 
+## MCP servers
+
+[Model Context Protocol](https://modelcontextprotocol.io) servers give the
+agent more tools: a browser, a database, an issue tracker. Name them in a JSON
+file, in the form that Claude Code, Cursor and others share:
+
+```json
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"]
+    },
+    "tracker": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${TRACKER_TOKEN}" }
+    }
+  }
+}
+```
+
+Temple Agent reads three places; when two define the same name, the first
+counts:
+
+1. `--mcp-config FILE` (may be repeated);
+2. `~/.aic/mcp.json`, yours for every project;
+3. `.mcp.json` in the current directory, which came with the project. Its
+   servers are programs that run with all your rights, so Temple Agent shows
+   them and asks before it starts them: yes, no, or always (until their
+   definitions change). When nobody can be asked (`--json`, or no terminal)
+   they do not start, not even with `--auto-approve`; `--mcp-config .mcp.json`
+   starts them.
+
+| Key | Meaning |
+| --- | ------- |
+| `command`, `args`, `env`, `cwd` | A program that talks over its stdin and stdout. |
+| `url`, `headers` | A server on the network (streamable HTTP). |
+| `timeout` | The longest a call may take, in milliseconds. Without it a call ends after 5 minutes without an answer or a progress report. |
+| `disabled` | `true` leaves the server out. |
+
+`${NAME}` and `${NAME:-default}` stand for environment variables. A server gets
+`AIC_API_KEY` or `OPENAI_API_KEY` only if its definition names them this way.
+
+- **Approvals**: a tool that its server marks as read-only (`readOnlyHint`)
+  runs without asking, like a read-only command, unless the server says that it
+  reaches the outside world (`openWorldHint`) or `--confirm-reads` is given.
+  Every other call asks, and the dialog shows all its arguments. In
+  [plan mode](#plan-mode), in read-only subagents and in swarm agents only the
+  tools marked read-only run. The marks are the server's word: use servers that
+  you trust.
+- **Many tools**: when the definitions would take more than a tenth of the
+  prompt, those of the largest servers are not sent with every request. The
+  agent gets one tool instead, `mcp_call`, which lists their names, describes
+  one when asked, and calls it.
+- **Results**: images reach vision models as those of `read_file` do, other
+  data is saved to a file, and long texts are cut like command output. The
+  files a tool changes in the project join the Status pane's Changes, and
+  [`/undo`](#undo) puts them back.
+- **`/mcp`** lists the servers and why one failed, `/mcp NAME` its tools, and
+  `/mcp restart NAME` starts it again; one whose program ended starts again at
+  the next call. The first request waits up to 30 seconds for servers still
+  starting.
+- **The sandbox does not cover them**: the programs start before it, and the
+  `--sandbox-*` limits do not apply to what their tools do. One that is
+  started again later runs inside it.
+
+Only tools are supported: no resources, prompts, sampling or questions to the
+user. A server that wants a login needs a token in `headers`, or a bridge that
+logs in (`npx mcp-remote URL`), which also serves for the old HTTP+SSE
+transport. Protocol revisions: 2026-07-28, and 2025-11-25 and older.
+
+---
+
 ## Ralph loop mode
 
 `--loop PROMPT.md` (or `/loop` in the TUI) runs the
@@ -858,7 +979,8 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
   workspace, `work/swarm/<id>/`, and a private `$TMPDIR`. With the sandbox
   on, Landlock enforces it on their threads and on every command they run
   (`/tmp` is read-only to them), and they can signal (`kill`, `pkill`) only
-  processes they started. To change the project they work on a copy there
+  processes they started. Of the [MCP](#mcp-servers) tools they get only those
+  marked read-only. To change the project they work on a copy there
   and deliver a patch, which the agent (or you) can then apply.
 - **Cleanup**: when the swarm ends, every process its agents started
   (servers, browsers, even `nohup`'d ones) is stopped and its `$TMPDIR` is
@@ -996,6 +1118,23 @@ The status line at startup reports what happened, e.g.
 `[SESSION] Persisting session to /project/.aicsession` or
 `[SESSION] Restored 14 messages from .aicsession (session 20260828_134851, step 4)`.
 
+### Saved conversations
+
+`/clear`, closing a tab and `/undo` do not lose a conversation: it goes to
+`.aicsessions/`, next to the session file, where the 50 latest are kept (git
+ignores the folder). `/sessions` lists them, together with those of the open
+tabs and of the directory's other session files:
+
+- **`Enter`** resumes the highlighted one, in this tab if it is empty, else in
+  a new one; an open tab's is selected.
+- **`F`** forks it: a copy goes on in a tab of its own, and the two are
+  independent, but work on the same files. `/fork` does that with the current
+  conversation.
+- **`X`** twice deletes one that was put away.
+- **`Tab`** leads to a filter by title.
+
+In `--nogui` mode `--session .aicsessions/ID.json` goes on with one.
+
 ### The session file format
 
 Plain, indented, UTF-8 JSON — deliberately simple enough to read and edit:
@@ -1030,7 +1169,9 @@ Plain, indented, UTF-8 JSON — deliberately simple enough to read and edit:
 ```
 
 `messages` is the raw OpenAI message list, saved **exactly** as the agent holds
-it (same roles, `tool_calls`, and `tool_call_id`s). `reason` records which
+it (same roles, `tool_calls`, and `tool_call_id`s). The file also has the
+original texts of the files the agent changed (`changes` and `checkpoints`), for
+the diffs and [`/undo`](#undo). `reason` records which
 checkpoint produced the file (`user_request`, `before_llm_call`,
 `assistant_message`, `tool_result`, `loop_terminated`, `process_exit`,
 `signal_15`, `interrupted`, `cleared`, …), which makes it easy to tell where a
@@ -1086,7 +1227,8 @@ name. `--session <path>` participates in the same numbering
 TUI agent tabs use the same scheme: every tab is an agent with its own lock,
 so a new tab takes the first free name (`.aicsession2`, …). On startup the TUI
 reopens a tab for every other saved session of the directory that no running
-agent holds, so tabs survive a restart; closing a tab deletes its session file.
+agent holds, so tabs survive a restart; closing a tab moves its conversation to
+[`.aicsessions/`](#saved-conversations).
 
 ### Crash recovery semantics
 
@@ -1122,7 +1264,8 @@ red when unsandboxed).
   required for PTY allocation.
 
 The sandbox is applied **before** the agent thread starts, so the Landlock
-domain covers the whole process — including every command the agent runs.
+domain covers the whole process — including every command the agent runs, but
+not the [MCP servers](#mcp-servers), which start before it.
 
 ### Custom limits
 

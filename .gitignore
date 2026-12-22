@@ -43,6 +43,7 @@ commander-debug.txt
 .aicsession*.lock
 .aicsession*.tmp.*
 .aicsession*.corrupt.*
+.aicsessions/
 
 # ---------------------------------------------------------------------------
 # Editors / OS

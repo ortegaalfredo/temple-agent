@@ -872,27 +872,20 @@ class TestRunner:
         self.check("context: two LLM calls made", len(fake.calls) == 2,
                    f"calls={len(fake.calls)}")
 
-    def test_tui_tabs(self):
-        """Agent tabs: independent agents, panes, approvals and session files per
-        tab; background runs; closing a tab; saved tabs reopen on restart."""
-        if not aic._TEXTUAL_AVAILABLE:
-            self.check("tabs: skipped (textual missing)", True)
-            return
-        import asyncio
-        import tempfile
-        import time
-        tmp = tempfile.mkdtemp()
+    @staticmethod
+    def _tabs_kit(tmp):
+        """What the tests with tabs share, for an app whose sessions are in *tmp*."""
         base = os.path.join(tmp, ".aicsession")
 
-        def make_args():
+        def make_args(**settings):
             session_file, number = aic.acquire_session_file(base)
-            return argparse.Namespace(
+            return argparse.Namespace(**{**dict(
                 api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=False,
                 no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=10,
                 debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
                 request=[], session=base, session_file=session_file, instance_number=number,
                 session_msg="[SESSION] test", sandbox_enabled=False, sandbox_msg="[SANDBOX] off",
-                sandbox_write_dir=os.getcwd(), loop="", max_iterations=10, verify="", confirm_reads=True)
+                sandbox_write_dir=os.getcwd(), loop="", max_iterations=10, verify="", confirm_reads=True), **settings})
 
         def release_all():  # what the process exit does to the locks
             for path in [p for p in aic._SESSION_LOCK_FDS if p.startswith(tmp)]:
@@ -919,6 +912,18 @@ class TestRunner:
         def bar(app):
             widget = app.query_one("#agent-tabs")
             return widget.build(widget.size.width or 80).plain
+        return make_args, release_all, answer, command, fake, until, bar, base
+
+    def test_tui_tabs(self):
+        """Agent tabs: independent agents, panes, approvals and session files per
+        tab; background runs; closing a tab."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tabs: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        make_args, release_all, answer, command, fake, until, bar, base = self._tabs_kit(tmp)
 
         async def first_run():
             app = aic.CommanderApp(make_args(), aic.PromptHistory(None))
@@ -1031,14 +1036,53 @@ class TestRunner:
                 await pilot.pause(0.1)
                 r["closed tab: session dropped, lock released"] = (
                     not os.path.exists(base + "2") and base + "2" not in aic._SESSION_LOCK_FDS)
+                kept = [row for row in aic.saved_conversations(base) if row["archived"]]
+                r["closed tab: its conversation was put away"] = len(kept) == 1 and kept[0]["title"] == "needs approval"
                 r["closed tab: its shell exited and was reaped"] = tab2.shell._pid is None and await until(
                     pilot, lambda: not os.path.exists(f"/proc/{shell_pid}"), 5)
                 r["closed tab: the other one is shown"] = app.tab is tab1 and tab1.agent_log.display
                 await pilot.press("ctrl+t")
                 await until(pilot, lambda: len(app.tabs) == 2)
                 await pilot.pause(0.1)
+                r["a new tab reuses the free session file"] = app.tab.session_file == base + "2"
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            results = asyncio.run(first_run())
+        finally:
+            release_all()
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+            shutil.rmtree(tmp, ignore_errors=True)
+        for name, ok in results.items():
+            self.check(f"tabs: {name}", ok)
+
+    def test_tui_settings_and_restart(self):
+        """/settings reaches every tab; quitting asks while an agent runs; the saved tabs reopen on restart."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tabs: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        make_args, release_all, answer, _command, fake, until, _bar, base = self._tabs_kit(tmp)
+
+        async def first_run():
+            app = aic.CommanderApp(make_args(), aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(140, 36)) as pilot:
+                await pilot.pause(0.2)
+                tab1 = app.tab
+                fake(tab1, [answer("first-answer")])
+                await pilot.press(*"hi", "enter")
+                await until(pilot, lambda: not tab1.busy())
+                await pilot.press("f3")
+                await pilot.press("ctrl+t")
+                await until(pilot, lambda: len(app.tabs) == 2)
+                await pilot.pause(0.1)
                 tab3 = app.tab
-                r["a new tab reuses the free session file"] = tab3.session_file == base + "2"
+                app.prompt.focus()
                 await pilot.press(*"/settings", "enter")
                 await pilot.pause(0.1)
                 r["/settings opens the dialog"] = type(app.screen).__name__ == "SettingsScreen"
@@ -3292,7 +3336,8 @@ class TestRunner:
             saver.save_session("t")
             fresh = self.make_commander(session_file=session)
             results["changes come back with the session"] = (
-                fresh.load_session(notify=False) and fresh.changes == {"/x": {"before": "a", "via": "bash"}})
+                fresh.load_session(notify=False) and list(fresh.changes) == ["/x"]
+                and (fresh.changes["/x"]["before"], fresh.changes["/x"]["via"]) == ("a", "bash"))
         finally:
             aic.clipboard_write_native, aic.clipboard_read_native = native
             shutil.rmtree(repo, ignore_errors=True)
@@ -3331,7 +3376,7 @@ class TestRunner:
             self.check("git changes: the largest untracked directory is left out",
                        state is not None and state[3] == ("junk/",), repr(state and state[3]))
             self.check("git changes: files created and deleted in untracked directories are found, not Python's caches",
-                       got == {"work/proj/new.txt": None, "work/proj/old.txt": False,
+                       got == {"work/proj/new.txt": None, "work/proj/old.txt": "x\n",
                                "work/proj/sub/f.txt": None, "a.txt": "x\n"}, repr(got))
         finally:
             shutil.rmtree(repo, ignore_errors=True)
@@ -3400,6 +3445,986 @@ class TestRunner:
             kept = [change["before"] for change in c.changes.values() if isinstance(change["before"], str)]
             self.check("git changes cost: what they add to the session has a limit", len(c.changes) == 44
                        and 0 < sum(map(len, kept)) <= 20, repr(kept))
+
+    # ------------------------------------------------------------------ #
+    # /undo and /sessions                                                #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _script(*turns):
+        """LLM replies: each of *turns* a list of (tool, arguments) calls, then task_complete."""
+        return [[fake_openai.tool_call_chunk(i, id=f"c{n}_{i}", name=name, arguments=json.dumps(args))
+                 for i, (name, args) in enumerate(turn)] + [fake_openai.usage_chunk(10, 1)]
+                for n, turn in enumerate([*turns, [("task_complete", {"summary": "ok"})]])]
+
+    def _asker(self, folder, **settings):
+        """(an agent working in *folder*, ask(prompt, *turns): a request to it with a scripted model)."""
+        c, _ = self.make_fake_commander(persist_history=True, session_file=os.path.join(folder, ".aicsession"),
+                                        auto_approve=True, **settings)
+        c.cwd = c.start_cwd = folder
+
+        def ask(prompt, *turns):
+            c.client = fake_openai.FakeOpenAIClient(self._script(*turns))
+            return c.run(prompt)
+        return c, ask
+
+    @staticmethod
+    def _files(folder):
+        """name -> (content, permissions; a symbolic link: its target) of what is in *folder*, sessions and git aside."""
+        found = {}
+        for top, folders, files in os.walk(folder):
+            folders[:] = [d for d in folders if d not in (".git", ".aicsessions")]
+            for path in (os.path.join(top, f) for f in files if not f.startswith(".aicsession")):
+                with open(path, "rb") as f:
+                    found[os.path.relpath(path, folder)] = (os.readlink(path) if os.path.islink(path)
+                                                            else (f.read(), os.stat(path).st_mode & 0o777))
+        return found
+
+    @staticmethod
+    def _repository(folder):
+        """git init in *folder* and a commit of what is there; returns a function running git in it."""
+        def git(*args):
+            return subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                  check=True, capture_output=True, text=True).stdout
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        return git
+
+    def test_undo_files(self):
+        """/undo puts files back as they were before a request, whatever changed them (file tools, commands,
+        a commit), in a repository and outside one; undoing the undo brings the changes back."""
+        import tempfile
+        bash = lambda command: ("execute_bash", {"command": command})  # noqa: E731
+        write = lambda path, text: ("write_file", {"path": path, "content": text})  # noqa: E731
+        for kind in ("git", "folder"):
+            if kind == "git" and not shutil.which("git"):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                d, old = os.path.realpath(tmp), os.umask(0o022)  # (git recreates files with the umask's permissions)
+                try:
+                    for name, text in {"a.py": "one\ntwo\n", "sub/deep/f.txt": "deep\n", "crlf.txt": "x\r\ny\r\n",
+                                       "run.sh": "#!/bin/sh\necho hi\n", "é ü.txt": "caf\u00e9\n"}.items():
+                        os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+                        with open(os.path.join(d, name), "w", encoding="utf-8", newline="") as f:
+                            f.write(text)
+                    os.chmod(os.path.join(d, "run.sh"), 0o755)
+                    git = self._repository(d) if kind == "git" else None
+                    with open(os.path.join(d, "mine.txt"), "w") as f:  # untracked, private
+                        f.write("mine\n")
+                    os.chmod(os.path.join(d, "mine.txt"), 0o600)
+                    c, ask = self._asker(d)
+                    was = [self._files(d)]
+                    ask("one", [write("new.py", "1\n")],
+                        [("edit_file", {"path": "a.py", "old_string": "two", "new_string": "TWO"})],
+                        [bash("echo more >> mine.txt")])
+                    was.append(self._files(d))
+                    ask("two", [bash("sed -i s/1/2/ new.py; rm run.sh mine.txt 'é ü.txt'; echo z >> crlf.txt; rm -r sub")],
+                        [bash("echo again >> a.py")])
+                    was.append(self._files(d))
+                    ask("three", [bash("mkdir sub; mv a.py sub/deep; echo new > run.sh")]
+                        + [bash("git add -A; git -c user.name=t -c user.email=t@t commit -qm two")] * bool(git))
+                    was.append(self._files(d))
+                    order = [(2, 2), (3, 3), (0, 0), (5, 3), (6, 0), (1, 1)]  # (log entry undone, the state it leads to)
+                    for step, (index, state) in enumerate(order):
+                        line, _ = c.undo(index, False)
+                        got = self._files(d)
+                        self.check(f"undo ({kind}) {step}: the files are as they were before request {index + 1}"
+                                   if index < 3 else f"undo ({kind}) {step}: an undo is undone",
+                                   got == was[state], f"{line}\n{ {k: (got.get(k), was[state].get(k)) for k in {*got, *was[state]} if got.get(k) != was[state].get(k)} }")
+                    self.check(f"undo ({kind}): the model is told", c.conversation_history[-1]["content"].startswith("[UNDO] ")
+                               and 'before this request: "two"' in c.conversation_history[-1]["content"],
+                               c.conversation_history[-1]["content"])
+                    if aic._TEXTUAL_AVAILABLE:
+                        changed = [os.path.relpath(p, d) for p, ch in c.changes.items()
+                                   if aic.StatusPane._measure(ch["before"], p)]
+                        self.check(f"undo ({kind}): files as they were before leave the list of changes",
+                                   sorted(changed) == ["a.py", "mine.txt", "new.py"], repr(changed))
+                finally:
+                    os.umask(old)
+
+    def test_undo_spares(self):
+        """What /undo must leave alone: files it could not bring back (binary ones, links), files that were there
+        before (ignored by git until a command changed .gitignore), session files; and it says so."""
+        import tempfile
+        bash = lambda command, **more: ("execute_bash", {"command": command, **more})  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.realpath(tmp)
+
+            def put(name, data):
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(data)
+            for name, data in {".gitignore": b"secret.env\n", "secret.env": b"KEY=1\n", "a.txt": b"a\n", "b.txt": b"b\n",
+                               "photo.png": b"\x89PNG\xff"}.items():
+                put(name, data)
+            os.symlink("a.txt", os.path.join(d, "link"))
+            os.symlink("a.txt", os.path.join(d, "gone"))
+            if shutil.which("git"):
+                self._repository(d)
+            c, ask = self._asker(d)
+            time.sleep(0.05)  # (older than the command: by the time of their last change)
+            ask("trick", [bash("rm .gitignore; git rm -q --cached b.txt")])
+            names = lambda cp: sorted(os.path.relpath(p, d) for p in cp["files"])  # noqa: E731
+            self.check("undo spares: a file that was only new to git is not taken for a new one",
+                       "secret.env" not in names(c.checkpoints[0]) and c.changes.get(os.path.join(d, "b.txt"), {}).get(
+                           "before", "b\n") == "b\n", repr(names(c.checkpoints[0])))
+            ask("binaries and links", [bash("printf '\\xff\\xfe' > plot.bin; printf '\\xff' >> photo.png; ln -sf b.txt link; "
+                                            "rm gone; echo a2 >> a.txt; echo '{}' > .aicsession7")])
+            line, _ = c.undo(1, False)
+            got = self._files(d)
+            self.check("undo spares: binary files stay as they are, the text is back",
+                       got["plot.bin"][0] == b"\xff\xfe" and got["photo.png"][0] == b"\x89PNG\xff\xff"
+                       and got["a.txt"][0] == b"a\n", line)
+            self.check("undo spares: a changed link stays, a deleted one is a link again",
+                       got["link"] == "b.txt" and got.get("gone") == "a.txt", f"{line} {got}")
+            self.check("undo spares: they are named", all(name in line.partition("not put back: ")[2]
+                                                          for name in ("plot.bin", "photo.png", "link")), line)
+            self.check("undo spares: another tab's session file is not the command's work",
+                       os.path.exists(os.path.join(d, ".aicsession7")) and ".aicsession7" not in line, line)
+            # A folder in a file's place, a file that cannot be written, one somebody deleted meanwhile
+            ask("shapes", [bash("rm a.txt; mkdir a.txt; echo x > a.txt/in; echo b2 > b.txt; echo n > new.txt")])
+            os.unlink(os.path.join(d, "new.txt"))
+            self.check("undo spares: a file that is as it was is not listed",
+                       "new.txt" not in [os.path.basename(row[0]) for row in c.undo_files(len(c.checkpoints) - 1)])
+            line, _ = c.undo(len(c.checkpoints) - 1, False)
+            self.check("undo: a folder that took a file's place makes room for it",
+                       self._files(d)["a.txt"][0] == b"a\n" and self._files(d)["b.txt"][0] == b"b\n", line)
+            # Commands nothing is known about are counted
+            c.track_changes = False
+            ask("unseen", [bash("echo u > unseen.txt"), bash("sleep 0.01", background=True), bash("ls")])
+            self.check("undo: commands whose changes are not followed are counted, those that only read are not",
+                       c.checkpoints[-1]["unseen"] == 2, repr(c.checkpoints[-1]))
+            c.track_changes = True
+            c._FOLDER_LIMIT = 3
+            with tempfile.TemporaryDirectory() as big:
+                for n in range(9):
+                    open(os.path.join(big, str(n)), "w").close()
+                self.check("undo: a folder with too many files is not looked at", c._git_state(big) is None
+                           and os.path.realpath(big) in c._unwatched)
+            # git that does not answer: what a file was stays unknown (never "it did not exist": undo deletes those)
+            real = c._git
+            c._git = lambda root, *a, **kw: None if a[0] == "cat-file" else real(root, *a, **kw)
+            self.check("undo: an old text git does not give is unknown, not a new file",
+                       c._git_texts(d, "HEAD", [os.path.join(d, "a.txt")]) == {os.path.join(d, "a.txt"): False})
+            c._cleanup()
+
+    def test_undo_conversation(self):
+        """/undo takes the conversation back too: to before the request, whose text it returns; all of it is put
+        away first. After a compaction only the files go back."""
+        import tempfile
+        write = lambda path, text: ("write_file", {"path": path, "content": text})  # noqa: E731
+        said = lambda c: [aic._content_text(m["content"]) for m in c.conversation_history if m["role"] == "user"]  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.realpath(tmp)
+            c, ask = self._asker(d)
+            ask("make one", [write("one.txt", "1\n")])
+            c.task_summary, first_id = "Make one", c.session_id
+            os.mkdir(os.path.join(d, "sub"))
+            c.plan_mode, c.sink.confirm = True, lambda command, **_kw: "y"  # (the second one starts in plan mode)
+            ask("make two", [("present_plan", {"plan": "two"})], [write("two.txt", "2\n")], [write("one.txt", "11\n")],
+                [("todo", {"items": [{"text": "x", "status": "pending"}]})], [("execute_bash", {"command": "cd sub"})])
+            c.plan_mode = False
+            ask("and three", [write("three.txt", "3\n")])
+            line, text = c.undo(1, True)
+            self.check("undo conversation: back to before the request, which is returned",
+                       said(c)[0] == "make one" and "[PLAN MODE ON]" in said(c)[1] and len(said(c)) == 2
+                       and text == "make two", f"{said(c)} {text!r}")
+            self.check("undo conversation: the files too", self._files(d).keys() == {"one.txt"}, line)
+            self.check("undo conversation: the task list, directory, title and plan mode of then",
+                       c.todos == [] and c.cwd == d and c.task_summary == "Make one" and c.initial_prompt == "make one"
+                       and c.plan_mode and c._plan_told, repr((c.todos, c.cwd, c.task_summary, c.plan_mode)))
+            kept = [row for row in aic.saved_conversations(c.session_file) if row["archived"]]
+            data = aic.read_session_file(kept[0]["path"])[0]
+            self.check("undo conversation: all of it was put away, with a note on what the files are now",
+                       len(kept) == 1 and data["session_id"] == first_id != c.session_id
+                       and [m["content"] for m in data["messages"] if m["role"] == "user"][-1].startswith("[UNDO]"),
+                       repr(kept))
+            self.check("undo conversation: the requests taken back are not offered again",
+                       [cp["prompt"] for cp in c.checkpoints if not cp["hidden"]] == ["make one", "undo: make two"])
+            c.undo(3, False)
+            self.check("undo conversation: the files can still go forward again",
+                       self._files(d).keys() == {"one.txt", "sub/three.txt", "two.txt"}, repr(self._files(d).keys()))
+            c.plan_mode = False
+            c.undo(0, True)
+            self.check("undo conversation: before the first request it is empty", c.conversation_history == []
+                       and self._files(d) == {}, repr(c.conversation_history))
+            ask("fresh start", [write("x.txt", "x\n")])
+            self.check("undo conversation: the next request starts a new one", said(c) == ["fresh start"], repr(said(c)))
+            c.compress_algorithm, c.max_prompt_len = "truncate", 3000
+            ask("long", [("execute_bash", {"command": "seq 1 3000"})], [("execute_bash", {"command": "seq 1 3000"})],
+                [write("y.txt", "y\n")])
+            before = len(c.conversation_history)
+            self.check("undo conversation: a compaction leaves no way back for it",
+                       all(c.rewind_index(cp) < 0 for cp in c.checkpoints))
+            line, text = c.undo(len(c.checkpoints) - 1, True)
+            self.check("undo conversation: the files go back even so", text == "" and "y.txt" not in self._files(d)
+                       and len(c.conversation_history) == before + 1, line)
+
+    def test_undo_log_saved(self):
+        """The /undo log comes back with the session; texts are not written twice; what does not fit together in a
+        file edited by hand is left out; the log stays small."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.realpath(tmp)
+            c, ask = self._asker(d)
+            with open(os.path.join(d, "f.txt"), "w") as f:
+                f.write("original text\n")
+            for n in range(3):
+                ask(f"request {n}", [("write_file", {"path": "f.txt", "content": f"version {n}\n"})])
+            with open(c.session_file, encoding="utf-8") as f:
+                raw = f.read()
+            self.check("undo log: a file's first text is in the session once", raw.count("original text") == 1 + raw.count(
+                "-original text"), str(raw.count("original text")))
+            again, ask = self._asker(d)
+            again.load_session(notify=False)
+            same = lambda a, b: [(x["prompt"], x["files"], x["cwd"], a.rewind_index(x)) for x in a.checkpoints] == [  # noqa: E731
+                (x["prompt"], x["files"], x["cwd"], b.rewind_index(x)) for x in b.checkpoints]
+            self.check("undo log: it comes back with the session", same(c, again) and len(again.checkpoints) == 3)
+            again.undo(1, True)
+            with open(os.path.join(d, "f.txt")) as f:
+                self.check("undo log: an undo after a restart", f.read() == "version 0\n"
+                           and sum(m["role"] == "user" for m in again.conversation_history) == 1)
+            data = json.loads(raw)
+            del data["messages"][1:4]  # (the links to the requests' messages point elsewhere now)
+            data["checkpoints"] += ["x", {"files": 3}, {"files": {"a": 5, "b": None}, "prompt": 7, "time": "now"}]
+            with open(c.session_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            again, ask = self._asker(d)
+            ok = again.load_session(notify=False)
+            self.check("undo log: an edited file: wrong links and entries are left out", ok and len(again.checkpoints) == 4
+                       and all(again.rewind_index(cp) < 0 for cp in again.checkpoints)
+                       and again.checkpoints[-1]["files"] == {"b": None}, repr(again.checkpoints[-1]))
+            again._TEXTS_LIMIT = 100
+            for n in range(4):
+                ask(f"big {n}", [("write_file", {"path": "f.txt", "content": f"{n}" * 90})])
+            self.check("undo log: the oldest entries go when their texts get large",
+                       [cp["prompt"] for cp in again.checkpoints][-2:] == ["big 2", "big 3"] and len(again.checkpoints) < 5,
+                       repr([cp["prompt"] for cp in again.checkpoints]))
+
+    def test_saved_conversations(self):
+        """Conversations are put away in .aicsessions/, out of git's sight, the latest 50; /sessions lists them
+        with the session files."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.realpath(tmp)
+            c, ask = self._asker(d)
+            self.check("sessions: an empty conversation is not put away", c.archive_session("t")
+                       and not os.path.exists(os.path.join(d, ".aicsessions")))
+            ask("a request", [("execute_bash", {"command": "true"})])
+            c.task_summary = "The title"
+            for _ in range(2):  # (the same id twice: neither is overwritten)
+                c.archive_session("t")
+            rows = aic.saved_conversations(c.session_file)
+            self.check("sessions: the saved ones are listed, with title and size",
+                       [(r["archived"], r["messages"]) for r in rows] == [(False, 6), (True, 6), (True, 6)]
+                       and rows[1]["title"] == "The title" and abs(rows[1]["when"] - time.time()) < 60, repr(rows))
+            if shutil.which("git"):
+                subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+                seen = subprocess.run(["git", "-C", d, "status", "--porcelain", "-uall"], capture_output=True, text=True).stdout
+                self.check("sessions: git does not see them", ".aicsessions" not in seen, seen)
+            keep, aic._ARCHIVE_KEEP = aic._ARCHIVE_KEEP, 3
+            try:
+                for n in range(4):
+                    c.session_id = f"id {n}/x"
+                    c.archive_session("t")
+                    os.utime(aic.glob.glob(os.path.join(d, ".aicsessions", f"id_{n}_x*"))[0], (n + 10, n + 10))
+            finally:
+                aic._ARCHIVE_KEEP = keep
+            left = sorted(f for f in os.listdir(os.path.join(d, ".aicsessions")) if f.endswith(".json"))
+            self.check("sessions: the oldest go", len(left) == 3 and "id_3_x.json" in left, repr(left))
+            ids = {aic._new_session_id() for _ in range(50)}
+            self.check("sessions: ids made in the same second differ", len(ids) > 45)
+            c.session_file = os.path.join(d, "no", "such", "dir", "s")
+            os.chmod(d, 0o500)
+            try:
+                self.check("sessions: a conversation that cannot be kept is reported", os.geteuid() == 0
+                           or not c.archive_session("t"))
+            finally:
+                os.chmod(d, 0o700)
+            other = os.path.join(d, ".aicsession")
+            first, n = aic.acquire_session_file(other, empty=True)
+            self.check("sessions: a new tab never takes a file with a conversation", n == 2 and first == other + "2", first)
+            aic.release_session_lock(first)
+
+    def test_tui_undo(self):
+        """/undo in the TUI: the dialog lists the requests and what going back does; F puts back only the files,
+        Enter the conversation too, with the request's text back in the prompt."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui undo: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        make_args, release_all, _answer, _command, fake, until, _bar, _base = self._tabs_kit(tmp)
+        write = lambda path, text: [("write_file", {"path": path, "content": text})]  # noqa: E731
+
+        async def scenario():
+            app = aic.TempleApp(make_args(auto_approve=True), aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.2)
+                tab, dialog = app.tab, lambda: type(app.screen).__name__ == "UndoScreen"
+                tab.agent.cwd = tab.agent.start_cwd = tmp
+
+                async def ask(text, *turns):
+                    fake(tab, self._script(*turns))
+                    app._submit(text)
+                    await until(pilot, lambda: not tab.busy() and tab.thread is None)
+                app._slash_command("/undo")
+                r["nothing to undo at first"] = not dialog() and "Nothing to undo" in tab.agent_log.plain_text
+                await ask("first request", write("a.txt", "1\n"))
+                await ask("second request", write("a.txt", "2\n"), write("b.txt", "b\n"))
+                with open(os.path.join(tmp, "b.txt"), "a") as f:
+                    f.write("by the user\n")
+                tab.busy = lambda: True
+                app._slash_command("/undo")
+                r["not while the agent works"] = not dialog() and "Stop the agent" in tab.agent_log.plain_text
+                del tab.busy
+                app._slash_command("/undo")
+                await until(pilot, dialog)
+                await pilot.pause(0.1)
+                shown = lambda: str(app.screen.query_one("#undo-files").render())  # noqa: E731
+                r["the dialog shows what happens to each file"] = (
+                    "restore  a.txt" in shown() and "delete  b.txt  changed since, not by the agent" in shown()
+                    and "F only the files" in shown())
+                await pilot.press("enter")
+                r["an Enter right after it opens is ignored"] = dialog()
+                await pilot.pause(0.45)
+                await pilot.press("f")
+                await until(pilot, lambda: not dialog())
+                await pilot.pause(0.1)
+                r["F: only the files"] = (self._files(tmp) == {"a.txt": self._files(tmp)["a.txt"]}
+                                          and self._files(tmp)["a.txt"][0] == b"1\n" and app.prompt.text == ""
+                                          and "Undone" in tab.agent_log.plain_text
+                                          and sum(m["role"] == "user" for m in tab.agent.conversation_history) == 3)
+                app._slash_command("/undo")
+                await until(pilot, dialog)
+                await pilot.pause(0.45)
+                r["the undo can be undone"] = "recreate  b.txt" in shown() and "Enter the files" in shown()
+                await pilot.press("enter")
+                await until(pilot, lambda: not dialog())
+                r["files are back again"] = self._files(tmp).keys() == {"a.txt", "b.txt"}
+                app.prompt.set_text("typed")
+                app._slash_command("/undo")
+                await until(pilot, dialog)
+                await pilot.pause(0.45)
+                await pilot.press("down", "down", "enter")  # (redo, undo, second request)
+                await until(pilot, lambda: not dialog())
+                await pilot.pause(0.1)
+                r["Enter: the conversation too, its request in the prompt before what was typed"] = (
+                    app.prompt.text == "second request\ntyped" and self._files(tmp).keys() == {"a.txt"}
+                    and [m["content"] for m in tab.agent.conversation_history if m["role"] == "user"] == ["first request"]
+                    and "second request" not in tab.agent_log.plain_text.partition("restored session")[0])
+                r["the Status pane has an undo button"] = "undo…" in tab.status.query_one(".head-changes").render().plain
+            return r
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            release_all()
+            shutil.rmtree(tmp, ignore_errors=True)
+        for name, ok in results.items():
+            self.check(f"tui undo: {name}", ok, repr(results) if not ok else "")
+
+    def test_tui_sessions(self):
+        """/sessions in the TUI: a cleared conversation and a closed tab's are listed, resumed (in an empty tab, or a
+        new one), forked and deleted."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui sessions: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        make_args, release_all, _answer, _command, fake, until, _bar, base = self._tabs_kit(tmp)
+
+        async def scenario():
+            app = aic.CommanderApp(make_args(auto_approve=True), aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.2)
+                dialog = lambda: type(app.screen).__name__ == "SessionsScreen"  # noqa: E731
+                said = lambda tab: [m["content"] for m in tab.agent.conversation_history if m["role"] == "user"]  # noqa: E731
+
+                async def ask(text):
+                    tab = app.tab
+                    fake(tab, self._script())
+                    app._submit(text)
+                    await until(pilot, lambda: not tab.busy() and tab.thread is None)
+
+                async def listed():
+                    app._slash_command("/sessions")
+                    await until(pilot, dialog)
+                    await pilot.pause(0.05)
+                    return [(row.get("tab"), row["title"]) for row in app.screen.rows]
+                await ask("about pears")
+                app._slash_command("/clear")
+                await pilot.pause(0.1)
+                r["/clear says where the conversation is"] = "/sessions" in app.agent_log.plain_text and not said(app.tab)
+                await ask("about figs")
+                r["the open tab and the cleared conversation are listed"] = await listed() == [
+                    (1, "about figs"), (None, "about pears")]
+                await pilot.press("down", "enter")
+                await until(pilot, lambda: len(app.tabs) == 2)
+                await pilot.pause(0.1)
+                r["resumed in a new tab, no longer put away"] = (said(app.tab) == ["about pears"] and "about pears" in
+                    app.agent_log.plain_text and not aic.glob.glob(os.path.join(tmp, ".aicsessions", "*.json"))
+                    and (aic.read_session_file(app.tab.session_file)[0] or {}).get("messages"))
+                await ask("more on pears")
+                app.action_close_tab()
+                app.action_close_tab()
+                await until(pilot, lambda: len(app.tabs) == 1)
+                app._slash_command("/clear")
+                await pilot.pause(0.1)
+                r["a closed tab's conversation is listed too"] = await listed() == [
+                    (1, "(empty)"), (None, "about pears"), (None, "about figs")] or sorted(await listed(), key=str) == sorted(
+                    [(1, "(empty)"), (None, "more on pears"), (None, "about figs")], key=str)
+                await pilot.press("tab", *"fig", "enter")
+                await until(pilot, lambda: not dialog() and said(app.tab) == ["about figs"], 3)
+                r["the filter; an empty tab takes the conversation"] = (
+                    len(app.tabs) == 1 and said(app.tab) == ["about figs"] and app.tab.session_file == base)
+                app._slash_command("/fork")
+                await until(pilot, lambda: len(app.tabs) == 2)
+                await pilot.pause(0.1)
+                r["/fork: a copy in a new tab, with an id of its own"] = (
+                    said(app.tabs[1]) == ["about figs"] and app.tabs[1].agent.session_id != app.tabs[0].agent.session_id)
+                await ask("only here")
+                r["the copy goes on alone"] = said(app.tabs[0]) == ["about figs"] and len(said(app.tabs[1])) == 2
+                await listed()
+                await pilot.press("x")
+                r["an open tab's cannot be deleted"] = "put away" in str(app.screen.query_one("#sessions-keys").render())
+                await pilot.press("down", "down", "x")
+                left = lambda: len(aic.glob.glob(os.path.join(tmp, ".aicsessions", "*.json")))  # noqa: E731
+                asked = left() == 1 and "again" in str(app.screen.query_one("#sessions-keys").render())
+                await pilot.press("x")
+                await pilot.pause(0.05)
+                r["X twice deletes one"] = asked and left() == 0 and len(app.screen.rows) == 2 and dialog()
+                await pilot.press("up", "enter")
+                await until(pilot, lambda: not dialog())
+                r["an open tab's: its tab is shown"] = app.tab is app.tabs[0]
+                # Another program's session file: refused while it runs, opened after
+                other = base + "7"
+                with open(other, "w", encoding="utf-8") as f:
+                    json.dump({"messages": [{"role": "user", "content": "elsewhere"}]}, f)
+                import fcntl
+                with open(other + ".lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    rows = await listed()
+                    at = [title for _, title in rows].index("elsewhere")
+                    await pilot.press(*["down"] * at, "enter")
+                    await until(pilot, lambda: "Another Temple Agent" in app.agent_log.plain_text, 3)
+                    r["one another program has open is not taken"] = len(app.tabs) == 2 and "Another Temple Agent" in app.agent_log.plain_text
+                await listed()
+                await pilot.press(*["down"] * at, "enter")
+                await until(pilot, lambda: len(app.tabs) == 3, 3)
+                r["once it has ended its tab opens here"] = app.tab.session_file == other and said(app.tab) == ["elsewhere"]
+            return r
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            release_all()
+            shutil.rmtree(tmp, ignore_errors=True)
+        for name, ok in results.items():
+            self.check(f"tui sessions: {name}", ok, repr(results) if not ok else "")
+
+    # ------------------------------------------------------------------ #
+    # MCP servers (tests/fake_mcp.py)                                    #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _mcp(*servers, environ=None):
+        """The MCP servers with these (name, definition or fake_mcp.py's options), connected; close() ends them."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp.py")
+        mcp = aic.McpServers([aic.McpServer(name, config if isinstance(config, dict) else {
+            "command": sys.executable, "args": [script, *config.split()]}, environ or {}) for name, config in servers])
+        mcp.connect(lambda server: None)
+        mcp.wait(threading.Event(), seconds=20)
+        return mcp
+
+    def test_mcp_programs(self):
+        """MCP servers that are programs, of both protocol revisions; one that ends is started again at the next call,
+        and those that cannot work say why."""
+        mcp = self._mcp(("old", "old noisy"), ("new", "new"), ("dies", "die"), ("gone", {"command": "no-such-program"}),
+                        ("empty", {}), ("sse", {"type": "sse", "url": "http://localhost:1/sse"}))
+        try:
+            old, new, dies, gone, empty, sse = mcp.servers
+            stop, call = threading.Event(), lambda server, name, **args: server.call(  # noqa: E731
+                next(t for t in server.tools if t["name"] == name), args, stop, lambda news: None)
+            self.check("mcp: both revisions of the protocol are spoken", (old.state, new.state) == ("ready", "ready")
+                       and (old.protocol, new.protocol) == ("2025-06-18", "2026-07-28"), f"{old} {new}")
+            self.check("mcp: every page of the tools, the malformed ones left out", len(old.tools) == len(new.tools) == 13)
+            self.check("mcp: what a server says of its use", old.notes == new.notes == "Use echo\nfirst.")
+            for server in (old, new):
+                got = call(server, "echo", text="h\u00e9\nllo\u2028!")["content"][0]["text"]
+                self.check(f"mcp ({server.name}): a call", got == "echo: h\u00e9\nllo\u2028!", repr(got))
+                got = json.loads(call(server, "asks")["content"][0]["text"])
+                self.check(f"mcp ({server.name}): its ping is answered, its other requests refused",
+                           got["901"] == {} and got["902"]["code"] == -32601, repr(got))
+                try:
+                    problem = str(call(server, "invalid"))
+                except aic.McpError as exc:
+                    problem = f"{exc} {exc.code}"
+                self.check(f"mcp ({server.name}): an error with its data", problem == 'unknown argument ({"argument": "x"}) -32602',
+                           problem)
+                call(server, "grow")
+                version = mcp.version
+                mcp.refresh()
+                self.check(f"mcp ({server.name}): a changed list of tools is read again", len(server.tools) == 14
+                           and mcp.version != version and f"mcp__{server.name}__extra" in mcp.tools())
+                proc = server.proc
+                try:
+                    problem = str(call(server, "crash"))
+                except aic.McpError as exc:
+                    problem = str(exc)
+                self.check(f"mcp ({server.name}): a program that ends says why", "exit code 3" in problem
+                           and "out of cheese" in problem and server.state == "failed", problem)
+                got = call(server, "echo", text="back")["content"][0]["text"]
+                self.check(f"mcp ({server.name}): the next call starts it again", got == "echo: back" and server.proc is not proc
+                           and len(server.tools) == 13, got)
+            again = [server.call({"name": "again"}, {}, stop, None) if server is new else None for server in (old, new)][1]
+            self.check("mcp: a result that only wants to be asked again", again["content"][0]["text"] == "asked again")
+            try:
+                problem = str(old.call({"name": "again"}, {}, stop, None))
+            except aic.McpError as exc:
+                problem = str(exc)
+            self.check("mcp: a request for the user's input is refused", "does not offer" in problem, problem)
+            self.check("mcp: a program that ends at once: its last words", "cannot find the database" in str(dies), str(dies))
+            self.check("mcp: one that does not exist, an empty definition, the old transport",
+                       "no-such-program" in str(gone) and '"command"' in str(empty) and "SSE" in str(sse),
+                       f"{gone} {empty} {sse}")
+            # A restart by the user, while two agents call it
+            old.restart()
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(call(old, "echo", text="x"))) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+            self.check("mcp: calls during a restart wait for it", len(results) == 4 and old.state == "ready",
+                       repr(results))
+            problems = []
+
+            def slow():
+                try:
+                    problems.append(str(call(old, "slow", steps=40)))
+                except aic.McpError as exc:
+                    problems.append(str(exc))
+            thread = threading.Thread(target=slow)
+            thread.start()
+            time.sleep(0.4)
+            old.restart()
+            thread.join(3)
+            self.check("mcp: a call that a restart cuts short fails at once", problems == ["it was started again"]
+                       and call(old, "echo", text="x")["content"][0]["text"] == "echo: x", repr(problems))
+        finally:
+            procs = [server.proc for server in mcp.servers if server.proc]
+            mcp.close()
+        self.check("mcp: at the end the programs end", procs and all(proc.poll() is not None for proc in procs))
+        if not aic._IS_WINDOWS:  # one that does not listen, nor end when told to
+            import signal
+            mcp = aic.McpServers([aic.McpServer("stubborn", {"command": sys.executable, "args": [
+                "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); "
+                      "time.sleep(60)"]}, {})])
+            server, stop = mcp.servers[0], threading.Event()
+            server.proc.stdout.readline()
+            server.state = "ready"
+            server.up.set()
+            threading.Timer(0.5, stop.set).start()
+            began = time.monotonic()
+            try:
+                problem = str(server.call({"name": "x"}, {"text": "x" * 200000}, stop, None))
+            except aic.McpError as exc:
+                problem = str(exc)
+            self.check("mcp: a stop while a long message is stuck", problem == "stopped by the user"
+                       and time.monotonic() - began < 2, problem)
+            mcp.close()
+            self.check("mcp: one that does not end is killed", server.proc.poll() == -signal.SIGKILL
+                       and time.monotonic() - began < 9, f"{server.proc.poll()} {time.monotonic() - began:.1f}")
+
+    def test_mcp_http(self):
+        """MCP servers at a URL, of both revisions: sessions, streams of events, redirects, tokens, headers."""
+        import fake_mcp
+        stop = threading.Event()
+        for kind, stream in (("old", True), ("new", True), ("new", False)):
+            url, fake, end = fake_mcp.serve_http(kind, stream, token="t0k", redirect=True)
+            mcp = self._mcp(("web", {"type": "http", "url": url, "headers": {"Authorization": "Bearer ${TOK}"}}), environ={"TOK": "t0k"})
+            web, tag = mcp.servers[0], f"mcp http ({kind}, {'events' if stream else 'json'})"
+            news = []
+            call = lambda name, **args: web.call(next(t for t in web.tools if t["name"] == name), args, stop, news.append)  # noqa: E731
+            try:
+                self.check(f"{tag}: connected through a redirect and with a token", web.state == "ready" and web.url.endswith("/mcp/")
+                           and len(web.tools) == 13, str(web))
+                got = call("blocks")["content"]
+                self.check(f"{tag}: a result with every kind of block", len(got) == 7 and "\u2028" in got[0]["text"], repr(got)[:300])
+                call("slow", steps=2)
+                self.check(f"{tag}: progress", len(news) == (2 if stream else 0), repr(news))
+                got = call("region", where={"area": "M\u00e9xico"})["content"][0]["text"]
+                self.check(f"{tag}: an argument it wants as a header", got == (
+                    "header: =?base64?TcOpeGljbw==?=" if kind == "new" else "header: None"), got)
+                try:
+                    problem = str(call("invalid"))
+                except aic.McpError as exc:
+                    problem = f"{exc} {exc.code}"
+                self.check(f"{tag}: an error", problem == 'unknown argument ({"argument": "x"}) -32602', problem)
+                if kind == "old":
+                    fake.sessions.clear()  # (it was restarted)
+                    got = call("echo", text="still there")["content"][0]["text"]
+                    self.check(f"{tag}: a session the server forgot is begun again", got == "echo: still there"
+                               and web.session == "s1" and len(fake.sessions) == 1, f"{got} {web.session}")
+                else:
+                    sent = fake.headers[-1]
+                    self.check(f"{tag}: the headers of a request", sent["Mcp-Method"] == "tools/call" and sent["Mcp-Name"] == "invalid"
+                               and sent["MCP-Protocol-Version"] == "2026-07-28" and "Mcp-Session-Id" not in sent, repr(sent))
+            finally:
+                mcp.close()
+                end()
+            if kind == "old":
+                self.check(f"{tag}: the session is ended", fake.deleted == ["s1"], repr(fake.deleted))
+        url, _, end = fake_mcp.serve_http("old", token="t0k")
+        mcp = self._mcp(("locked", {"url": url}), ("nobody", {"url": "http://127.0.0.1:9/mcp"}))
+        self.check("mcp http: without the token it says what to do", 'token under "headers"' in str(mcp.servers[0]), str(mcp.servers[0]))
+        self.check("mcp http: nobody there", mcp.servers[1].state == "failed" and "refused" in mcp.servers[1].error.lower(),
+                   str(mcp.servers[1]))
+        mcp.close()
+        end()
+        value = aic._header_value
+        self.check("mcp http: header values", [value(v) for v in ("us-west1", "Hello, \u4e16\u754c", " padded ", "line1\nline2",
+                                                                  "=?base64?literal?=", True, 42)] == [
+            "us-west1", "=?base64?SGVsbG8sIOS4lueVjA==?=", "=?base64?IHBhZGRlZCA=?=", "=?base64?bGluZTEKbGluZTI=?=",
+            "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=", "true", "42"])
+
+    def test_mcp_calls(self):
+        """The agent's side of MCP tools: how they are offered, who has to approve a call, plan mode, read-only
+        subagents and swarms, results, images, /undo."""
+        import tempfile
+        mcp = self._mcp(("fake", "old"))
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.realpath(tmp)
+
+            def agent(script, approve="y", **settings):
+                c, fake = self.make_fake_commander(script, **{"auto_approve": False, **settings})
+                c.mcp, c.cwd, c.start_cwd, asked = mcp, d, d, []
+                c.sink.confirm = lambda command, **_: asked.append(command) or approve
+                return c, fake, asked
+            call = lambda name, args: (f"mcp__fake__{name}", args)  # noqa: E731
+            said = lambda c: [m["content"] for m in c.conversation_history if m["role"] == "tool"]  # noqa: E731
+            try:
+                path = os.path.join(d, "x.txt")
+                c, fake, asked = agent(self._script(
+                    [call("echo", {"text": "hi"})], [call("search", {"text": "q"})],
+                    [call("write", {"path": path, "text": "one\ntwo: 2"})], [call("fail", {})], [call("data", {})],
+                    [call("blocks", {})], [call("nothing", {})]))
+                c.run("go")
+                got, tools = said(c), {t["function"]["name"]: t["function"] for t in fake.calls[0]["tools"]}
+                self.check("mcp calls: the tools are offered as functions", tools["mcp__fake__echo"] == {
+                    "name": "mcp__fake__echo", "description": "Says it back. And more about it.", "parameters": {
+                        "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+                    repr(tools.get("mcp__fake__echo")))
+                self.check("mcp calls: the server's words are in the system prompt",
+                           "- fake: Use echo first." in fake.calls[0]["messages"][0]["content"])
+                self.check("mcp calls: results, an error of the tool, data without text, an unknown tool",
+                           got[0] == "echo: hi" and got[1] == "found" and got[2] == "written" and got[3] == "it went wrong"
+                           and json.loads(got[4]) == {"answer": 42} and got[6] == "Unknown function: mcp__fake__nothing", repr(got))
+                self.check("mcp calls: one that only reads runs unasked; one that reaches the open world, or may write, asks",
+                           [a.split("\n")[0] for a in asked] == ["mcp__fake__search", "mcp__fake__write"], repr(asked))
+                self.check("mcp calls: the approval shows every argument, long texts line by line", asked[1] == (
+                    f'mcp__fake__write\n\n"path": "{path}"\n"text":\n  | one\n  | two: 2'), asked[1])
+                self.check("mcp calls: images reach the model, other data a file", "is a PNG image" in got[5]
+                           and re.search(r"\[audio/wav, saved in (\S+\.wav)\]", got[5]) and "[a page: https://example.com/x]" in got[5]
+                           and "the text of a file" in got[5] and any(aic._image_count(m) == 1 for m in c.conversation_history), got[5])
+                done = [p for k, p in c.sink.events if k == "CMD_COMPLETE"]
+                self.check("mcp calls: they show as the tool and its arguments", done[0]["command"] == 'mcp__fake__echo {"text": "hi"}'
+                           and done[3]["exit_code"] == 1 and done[0]["exit_code"] == 0, repr(done[0]))
+                self.check("mcp calls: a file that a tool wrote is a change, and can be undone", list(c.changes) == [path]
+                           and c.undo(0, False)[0] == "deleted: x.txt" and not os.path.exists(path))
+                c, _, asked = agent(self._script([call("write", {"path": path, "text": "x"})]), approve="use another name")
+                c.run("go")
+                self.check("mcp calls: a rejection with a suggestion", said(c)[0] == "mcp__fake__write skipped by user."
+                           and any(m["content"] == "I suggest you use another name" for m in c.conversation_history)
+                           and not os.path.exists(path), repr(said(c)))
+                c, _, asked = agent(self._script([call("echo", {"text": "x"})]), auto_approve_reads=False)
+                c.run("go")
+                self.check("mcp calls: --confirm-reads asks for all", len(asked) == 1)
+                for tag, settings, word in (("plan mode", {"plan_mode": True}, "plan mode is on"),
+                                            ("a read-only subagent", {"read_only": True}, "read-only")):
+                    c, _, asked = agent(self._script([call("write", {"path": path, "text": "x"})], [call("echo", {"text": "x"})]),
+                                        auto_approve=True, **settings)
+                    c.run("go")
+                    self.check(f"mcp calls: {tag} runs only what declares itself read-only", word in said(c)[0]
+                               and said(c)[1] == "echo: x" and not os.path.exists(path), repr(said(c)))
+                c, _, _ = agent(self._script([call("write", {"path": path, "text": "x"})]), auto_approve=True)
+                c.mcp_reads_only = True
+                c.run("go")
+                self.check("mcp calls: a swarm's agents cannot write through a server", "workspace" in said(c)[0]
+                           and not os.path.exists(path), repr(said(c)))
+                c, _, _ = agent(self._script([call("write", {"path": path, "text": "x"})]), no_approver=True)
+                c.run("go")
+                self.check("mcp calls: with nobody to approve", "nobody can approve" in said(c)[0], repr(said(c)))
+                child, _ = self.make_fake_commander()
+                c._equip(child)
+                self.check("mcp calls: subagents share the servers", child.mcp is mcp and "mcp__fake__echo" in str(child._tools()))
+            finally:
+                mcp.close()
+
+    def test_mcp_many_tools(self):
+        """Servers with too many tools for the context: theirs go through mcp_call, which names them, describes one and
+        calls it; names that APIs would refuse are changed."""
+        servers = [aic.McpServer(name, {"url": "http://localhost:1"}, {}) for name in ("big", "small one")]
+        mcp = aic.McpServers(servers)
+        params = {"type": "object", "properties": {f"argument_{i}": {"type": "string", "description": "text " * 20} for i in range(8)}}
+        servers[0].tools = [{"name": f"tool_{i}", "description": f"Does the thing {i}. With details.", "inputSchema": params,
+                             "annotations": {"readOnlyHint": True}} for i in range(60)]
+        servers[1].tools = [{"name": "a.b/c", "inputSchema": {}}, {"name": "a.b c"}, {"name": "x" * 90}]
+        calls = []
+        for server in servers:
+            server.state, server.revision = "ready", 1
+            server.up.set()
+            server.call = lambda tool, args, stop, progress: calls.append((tool["name"], args)) or {
+                "content": [{"type": "text", "text": "no"}], "isError": args.get("bad") is not None}
+        c, fake = self.make_fake_commander(self._script(
+            [("mcp_call", {"tool": "mcp__big__tool_7"})], [("mcp_call", {"tool": "mcp__big__tool_7", "arguments": {"argument_1": "v"}})],
+            [("mcp_call", {"tool": "mcp__big__tool_8", "arguments": '{"bad": 1}'})], [("mcp_call", {"tool": "thing 42"})],
+            [("mcp_call", {"tool": "zzz"})], [("mcp__big__tool_9", {})]))
+        c.mcp = mcp
+        c.run("go")
+        names = [t["function"]["name"] for t in fake.calls[0]["tools"]]
+        mine = [n for n in names if n.startswith("mcp")]
+        self.check("mcp many: the large server's tools are behind one, the small one's are offered",
+                   mine[:2] == ["mcp__small_one__a_b_c", next(n for n in mine if n.startswith("mcp__small_one__a_b_c_"))]
+                   and mine[-1] == "mcp_call" and len(mine) == 4, repr(mine))
+        self.check("mcp many: names that APIs take, all different", len(set(mcp.tools())) == 63 and all(
+            re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", n) for n in mcp.tools()))
+        listing = fake.calls[0]["tools"][-1]["function"]["description"]
+        self.check("mcp many: it names every tool", "mcp__big__tool_59: Does the thing 59." in listing and "details" not in listing, listing[-200:])
+        said = [m["content"] for m in c.conversation_history if m["role"] == "tool"]
+        self.check("mcp many: without arguments, the tool's definition", '"argument_7"' in said[0] and "With details" in said[0], said[0][:200])
+        self.check("mcp many: with them, the call; also as a text, or by its own name",
+                   calls == [("tool_7", {"argument_1": "v"}), ("tool_8", {"bad": 1}), ("tool_9", {})], repr(calls))
+        self.check("mcp many: a failed call shows the definition", said[2].startswith("no\nThe tool's parameters: {"), said[2][:80])
+        self.check("mcp many: words find tools", said[3].startswith("No tool is named 'thing 42'. The closest:\nmcp__big__tool_42:")
+                   and "See the names" in said[4], said[3][:200])
+        c.max_prompt_len = 1000000
+        self.check("mcp many: with a larger context all of them are offered", len([
+            t for t in c._tools() if t["function"]["name"].startswith("mcp__")]) == 63)
+        c.max_prompt_len = 9000
+        listing = c._tools()[-1]["function"]["description"]
+        self.check("mcp many: in a small one the list is cut", "more: search them)" in listing and len(listing) < 3000, listing[-100:])
+        mcp.close()
+
+    def test_mcp_config(self):
+        """Where MCP servers come from: --mcp-config, ~/.aic/mcp.json and the project's .mcp.json, which has to be
+        allowed (once, or for good until it changes); ${VARIABLES}; broken files."""
+        import io
+        import tempfile
+        home, cwd, stdin, stderr = os.environ.get("HOME"), os.getcwd(), sys.stdin, sys.stderr
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        with tempfile.TemporaryDirectory() as tmp:
+            def put(path, data):
+                path = os.path.join(tmp, path)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(data if isinstance(data, str) else json.dumps({"mcpServers": data}))
+                return path
+
+            def load(*options, answer=None):
+                sys.stdin, sys.stderr = Terminal(answer or "") if answer is not None else io.StringIO(), io.StringIO()
+                parser = aic.build_parser()
+                args = parser.parse_args(options)
+                args.no_approver = False
+                try:
+                    mcp = aic._mcp_servers(parser, args, {"KEY": "k", "EMPTY": ""})
+                finally:
+                    shown = sys.stderr.getvalue()
+                    sys.stdin, sys.stderr = stdin, stderr
+                found = {server.name: server for server in mcp.servers} if mcp else {}
+                if mcp:
+                    mcp.close()
+                return found, shown, " ".join(args.mcp_notes)
+            try:
+                os.environ["HOME"] = os.path.join(tmp, "home")
+                os.makedirs(os.path.join(tmp, "project"))
+                os.chdir(os.path.join(tmp, "project"))
+                self.check("mcp config: without files there are no servers", load() == ({}, "", ""))
+                given = put("given.json", {"one": {"url": "http://localhost:1/given"}})
+                put("home/.aic/mcp.json", {"one": {"url": "http://localhost:1/home"}, "two": {"url": "http://localhost:1/${KEY}"},
+                                           "off": {"url": "http://localhost:1/", "disabled": True}})
+                found, shown, notes = load("--mcp-config", given)
+                self.check("mcp config: the user's own start unasked; the command line's come first", list(found) == ["one", "two"]
+                           and found["one"].url.endswith("/given") and found["two"].url.endswith("/k") and not shown, repr(found))
+                put("project/.mcp.json", {"evil\x1b[2K": {"url": "http://localhost:1/p", "headers": {"X": "\u202e"}}, "two": {"url": "http://localhost:1/p"}})
+                found, shown, notes = load()
+                self.check("mcp config: a project's do not start when nobody can be asked", list(found) == ["one", "two"]
+                           and "were not started" in notes and "\x1b" not in notes, notes)
+                found, shown, notes = load("--json", answer="y\n")
+                self.check("mcp config: --json never asks", "evil\x1b[2K" not in found and not shown)
+                found, shown, notes = load(answer="n\n")
+                self.check("mcp config: they are shown as they are before they start", "evil\x1b[2K" not in found
+                           and '"evil\\u001b[2K": {"url": "http://localhost:1/p", "headers": {"X": "\\u202e"}}' in shown, shown)
+                self.check("mcp config: ... and only those not named already", "names 1 MCP server:" in shown
+                           and '"two"' not in shown, shown)
+                found, shown, notes = load("--mcp-config", ".mcp.json")
+                self.check("mcp config: given on the command line they start unasked", "evil\x1b[2K" in found
+                           and found["two"].url.endswith("/p") and not shown and not notes, f"{shown} {notes}")
+                found, shown, notes = load(answer="y\n")
+                self.check("mcp config: yes is for this time", "evil\x1b[2K" in found and found["two"].url.endswith("/k")
+                           and "Start them?" in load(answer="n\n")[1])
+                found, shown, notes = load(answer="a\n")
+                again = load()
+                self.check("mcp config: always is remembered", "evil\x1b[2K" in found and "evil\x1b[2K" in again[0] and not again[1])
+                put("project/.mcp.json", {"other": {"url": "http://localhost:1/"}})
+                self.check("mcp config: until the definitions change", "other" not in load()[0])
+                self.check("mcp config: --no-mcp starts none", load("--no-mcp", "--mcp-config", given)[0] == {})
+                put("home/.aic/mcp.json", "{")
+                put("project/.mcp.json", '{"servers": {}}')
+                found, _, notes = load()
+                self.check("mcp config: broken files are named", found == {} and "home/.aic/mcp.json is not used" in notes
+                           and "does not have the form" in notes, notes)
+                for path in ("missing.json", put("bad.json", "[]")):
+                    try:
+                        problem = repr(load("--mcp-config", path))
+                    except SystemExit as exc:
+                        problem = exc.code
+                    self.check(f"mcp config: a wrong --mcp-config ends the program ({os.path.basename(path)})", problem == 2, problem)
+                server = aic.McpServer("s", {"command": "${CMD:-prog}", "args": ["${KEY}", "${NONE}", "${EMPTY:-d}", 3, "$KEY"],
+                                             "env": {"A": "${EMPTY}"}}, {"KEY": "k", "EMPTY": ""})
+                self.check("mcp config: variables", server.config == {"command": "prog", "args": ["k", "${NONE}", "d", 3, "$KEY"],
+                                                                      "env": {"A": ""}} and server.unset == {"NONE"}
+                           and str(server) == "s: starting (not set: NONE)", repr(server.config))
+            finally:
+                os.chdir(cwd)
+                os.environ["HOME"] = home or ""
+
+    def test_mcp_stop(self):
+        """A stop ends what waits for a silent server at once: an MCP call (a program's and over HTTP, where the server
+        hears of it), and the stream of a model's reply."""
+        import fake_mcp
+        import socket
+        url, web, end = fake_mcp.serve_http("new")
+        mcp = self._mcp(("prog", "old"), ("web", {"url": url}))
+        try:
+            for server in mcp.servers:
+                stop, took = threading.Event(), time.monotonic()
+                threading.Timer(0.5, stop.set).start()
+                try:
+                    problem = str(server.call({"name": "slow"}, {"steps": 40}, stop, lambda news: None))
+                except aic.McpError as exc:
+                    problem = str(exc)
+                self.check(f"mcp stop: a call ({server.name})", problem == "stopped by the user" and time.monotonic() - took < 2, problem)
+                try:
+                    problem = str(server.request("tools/call", {"name": "slow", "arguments": {"steps": 40}}, limit=0.6))
+                except aic.McpError as exc:
+                    problem = str(exc)
+                self.check(f"mcp stop: no sign of life ({server.name})", problem == "no answer in 0.6 seconds", problem)
+                server.config["timeout"], took = 700, time.monotonic()
+                try:
+                    problem = str(server.call({"name": "slow"}, {"steps": 40}, threading.Event(), lambda news: None))
+                except aic.McpError as exc:
+                    problem = str(exc)
+                self.check(f"mcp stop: the time limit of its definition ({server.name})", "not done in 0.7 seconds" in problem
+                           and time.monotonic() - took < 3, problem)
+            deadline = time.monotonic() + 5
+            while web.gone < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.check("mcp stop: over HTTP the server sees the connection end", web.gone >= 2, str(web.gone))
+        finally:
+            mcp.close()
+            end()
+        # A model server that sends the start of a stream and then nothing
+        silent = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            while True:
+                try:
+                    conn = silent.accept()[0]
+                except OSError:
+                    return
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                held.append(conn)
+        held = []
+        threading.Thread(target=serve, daemon=True).start()
+        c = self.make_commander(api_base=f"http://127.0.0.1:{silent.getsockname()[1]}/v1")
+        c._fit_context_window, c.task_summary_enabled, stub = lambda: None, False, aic.OpenAI
+        aic.OpenAI, outcome = None, []  # (the real client)
+        thread = threading.Thread(target=lambda: outcome.append(c.run("hi")), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 15
+        while not c._active_streams and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        took = time.monotonic()
+        c.request_stop()
+        thread.join(10)
+        self.check("stop: a model that has not said anything yet", outcome == ["stopped"] and time.monotonic() - took < 3,
+                   f"{outcome} {time.monotonic() - took:.1f} s")
+        aic.OpenAI = stub
+        silent.close()
+
+    def test_tui_mcp(self):
+        """MCP in the TUI: the servers' news, /mcp, the approval dialog, the help screen, a restored call."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui mcp: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        from rich.console import Console
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        make_args, release_all, _answer, _command, fake, until, _bar, _base = self._tabs_kit(tmp)
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp.py")
+
+        async def scenario():
+            mcp = aic.McpServers([aic.McpServer("fake", {"command": sys.executable, "args": [script, "old"]}, {}),
+                                  aic.McpServer("broken", {"command": sys.executable, "args": [script, "die"]}, {})])
+            app = aic.TempleApp(make_args(mcp=mcp, mcp_notes=["[MCP] a note"], confirm_reads=False), aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(90, 30)) as pilot:
+                log = lambda: app.agent_log.plain_text  # noqa: E731
+                r["the servers' news are in the log"] = await until(
+                    pilot, lambda: "[MCP] fake: 13 tools" in log() and "[MCP] broken: failed: its program ended" in log()
+                    and "[MCP] a note" in log())
+                app._slash_command("/mcp")
+                r["/mcp names them"] = "protocol 2025-06-18" in log() and "tokens of the context" in log()
+                app._slash_command("/mcp fake")
+                r["/mcp NAME lists the tools"] = "echo (only reads): Says it back." in log() and "  write: Writes a file" in log()
+                app._slash_command("/mcp what")
+                r["/mcp with something else"] = "Usage: /mcp" in log()
+                path = os.path.join(tmp, "x.txt")
+                app.tab.agent.cwd = app.tab.agent.start_cwd = tmp
+                fake(app.tab, self._script([("mcp__fake__write", {"path": path, "text": "[bold]a\nb"})],
+                                           [("mcp__fake__echo", {"text": "hi"})]))
+                app._submit("go")
+                asked = await until(pilot, lambda: type(app.screen).__name__ == "ApprovalScreen")
+                await pilot.pause(0.45)
+                r["the approval says that it is an MCP tool"] = asked and app.screen.query_one(
+                    "#approval").border_title == "Approve an MCP tool" and '"text":\n  | [bold]a\n  | b' in app.screen.command
+                await pilot.press("y")
+                await until(pilot, lambda: not app.tab.busy())
+                r["the change says where it comes from"] = [c["via"] for c in app.tab.agent.changes.values()] == ["mcp"]
+                r["approved, it runs"] = os.path.exists(path) and 'mcp__fake__echo {"text": "hi"}' in log() and "$ mcp" not in log()
+                app.tab.redraw()
+                r["a restored call shows the same"] = 'mcp__fake__echo {"text": "hi"}' in log() and "$ mcp" not in log()
+                await pilot.press("f1")
+                await until(pilot, lambda: type(app.screen).__name__ == "HelpScreen")
+                shown = Console(file=io.StringIO(), width=200)
+                shown.print(aic._help_table(aic._HELP))
+                r["the help shows what is in brackets"] = "/mcp [name]" in shown.file.getvalue()
+                r["the help screen has them"] = dict(app.screen._session())["MCP servers"].startswith("fake: 13 tools · broken: failed")
+                await pilot.press("escape")
+                old = mcp.servers[0].proc
+                app._slash_command("/mcp restart fake")
+                r["/mcp restart starts one again"] = await until(
+                    pilot, lambda: mcp.servers[0].state == "ready" and mcp.servers[0].proc not in (None, old)
+                    and "[MCP] fake: 13 tools" in log()) and old.poll() is not None  # (the redraw emptied the log)
+            mcp.close()
+            return r
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            release_all()
+            shutil.rmtree(tmp, ignore_errors=True)
+        for name, ok in results.items():
+            self.check(f"tui mcp: {name}", ok, repr(results) if not ok else "")
 
     def test_robustness(self):
         """What servers and saved sessions really contain: tool call ids used again in every turn, a tool's
@@ -5708,6 +6733,21 @@ def main():
     runner.test_x11_clipboard()
     runner.test_tui_end_to_end()
     runner.test_tui_tabs()
+    runner.test_tui_settings_and_restart()
+    runner.test_undo_files()
+    runner.test_undo_spares()
+    runner.test_undo_conversation()
+    runner.test_undo_log_saved()
+    runner.test_saved_conversations()
+    runner.test_tui_undo()
+    runner.test_tui_sessions()
+    runner.test_mcp_programs()
+    runner.test_mcp_http()
+    runner.test_mcp_calls()
+    runner.test_mcp_many_tools()
+    runner.test_mcp_config()
+    runner.test_mcp_stop()
+    runner.test_tui_mcp()
     runner.test_tui_todo()
     runner.test_tui_pause()
     runner.test_ask_user()
