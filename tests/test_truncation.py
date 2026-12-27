@@ -1175,6 +1175,7 @@ class TestRunner:
                     and app.tabs[0].pane == "shell")
                 if len(app.tabs) == 2:
                     r["reopened tab shows its conversation"] = "third-answer" in app.tabs[1].agent_log.plain_text
+                    app.select_tab(app.tabs[0])
                     r["first tab restored too"] = "first-answer" in app.tabs[0].agent_log.plain_text
                 app.prompt.focus()
                 await pilot.press(*"/quit", "enter")
@@ -1890,6 +1891,45 @@ class TestRunner:
         self.check("effort: a rejected reasoning_effort is dropped for good",
                    len(fake2.calls) == 3 and "reasoning_effort" not in fake2.calls[1]
                    and "reasoning_effort" not in fake2.calls[2], f"calls={len(fake2.calls)}")
+
+    def test_unknown_effort_is_replaced(self):
+        # Models know different efforts. One that is refused must not end the run, nor leave the
+        # server its default, which can be the slowest: the nearest one that it offers is used.
+        class Rejected(Exception):
+            status_code = 400
+        done = [fake_openai.content_chunk("ok"), fake_openai.usage_chunk(1, 1)]
+        ask = [{"role": "user", "content": "x"}]
+
+        def sent(call):
+            return (call.get("reasoning_effort"),
+                    call["extra_body"]["chat_template_kwargs"].get("reasoning_effort"))
+        vllm = Rejected("Error code: 400 - Unexpected reasoning effort high. Supported types are xhigh "
+                        "(default), medium, and low.")
+        c, fake = self.make_fake_commander([vllm, done, done, done], reasoning_effort="high")
+        c.call_llm_api(ask, use_tools=False)
+        c.call_llm_api(ask, use_tools=False)
+        c._llm_summarize(ask, None)
+        self.check("effort: an unknown one is replaced by the nearest that the endpoint offers, for good",
+                   [sent(k) for k in fake.calls[1:]] == [("medium", "medium")] * 2 + [("low", "low")],
+                   repr([sent(k) for k in fake.calls]))
+        child = self.make_commander(reasoning_effort="high")
+        c._equip(child)
+        self.check("effort: subagents know it, too", child._known_effort("high") == "medium")
+        c2, fake2 = self.make_fake_commander([Rejected("reasoning_effort must be one of: low, medium"),
+                                              Rejected("reasoning_effort 'medium' is not available: low"),
+                                              Rejected("this model has no reasoning.effort"), done, done],
+                                             reasoning_effort="xhigh")
+        c2.call_llm_api(ask, use_tools=False)
+        c2.call_llm_api(ask, use_tools=False)
+        self.check("effort: replacements that are refused as well are not tried again",
+                   [k.get("reasoning_effort") for k in fake2.calls] == ["xhigh", "medium", "low", None, None]
+                   and sent(fake2.calls[-2]) == (None, None), repr([sent(k) for k in fake2.calls]))
+        c3, fake3 = self.make_fake_commander([vllm, done], reasoning_effort="high")
+        c3.call_llm_api([*ask, {"role": "assistant", "content": "y", "reasoning_content": "because"}, *ask],
+                        use_tools=False)
+        self.check("effort: its refusal does not cost the earlier reasoning",
+                   c3._send_reasoning and len(fake3.calls) == 2
+                   and any("reasoning_content" in m for m in fake3.calls[1]["messages"]), repr(fake3.calls[-1]))
 
     def test_rejected_params_adapt(self):
         # OpenAI reasoning models take max_completion_tokens, not max_tokens, and only
@@ -3924,6 +3964,89 @@ class TestRunner:
             shutil.rmtree(tmp, ignore_errors=True)
         for name, ok in results.items():
             self.check(f"tui sessions: {name}", ok, repr(results) if not ok else "")
+
+    def test_tui_saved_tabs(self):
+        """The saved tabs reopened at the start get their panes when they are first shown, so that many of them do
+        not slow it down: until then they are listed, locked, closed and copied like any other."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("saved tabs: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        make_args, release_all, answer, _command, _fake, until, _bar, base = self._tabs_kit(tmp)
+        paths = [base + str(n or "") for n in (0, 2, 3, 4, 5, 6)]
+        for n, path in enumerate(paths, 1):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"messages": [{"role": role, "content": f"{role} {n}-{i}"} for i in range(40)
+                                        for role in ("user", "assistant")], "task_summary": f"title {n}",
+                           "session_id": f"id{n}", "selected_at": 104.0 if n == 4 else 100.0 - n,
+                           "pane": "tools" if n == 2 else "status"}, f)
+        loop = os.path.join(tmp, "LOOP.md")
+        with open(loop, "w", encoding="utf-8") as f:
+            f.write("say hi")
+
+        def content(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        async def without_loop():
+            app = aic.CommanderApp(make_args(), aic.PromptHistory(None))
+            r, before = {}, [content(p) for p in paths]
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.2)
+                tabs = list(app.tabs)
+                r["all are listed, only the one on screen has its panes"] = (
+                    [t.agent.task_summary for t in tabs] == [f"title {n}" for n in range(1, 7)] and app.tab is tabs[3]
+                    and [t.built for t in tabs] == [t is app.tab for t in tabs]
+                    and [t.built for t in tabs] == [bool(t.agent_log.parent) for t in tabs])
+                r["all their files are locked"] = all(aic._acquire_instance_lock(p) is None for p in paths)
+                app.select_tab(tabs[1])
+                log = tabs[1].agent_log
+                await until(pilot, lambda: log._width and log.scroll_y)
+                r["shown: its conversation, at the end, and its right pane"] = (
+                    "user 2-0" in log.plain_text and "assistant 2-39" in log.plain_text
+                    and log.scroll_y == log.max_scroll_y > 40 and log.display and not tabs[3].agent_log.display
+                    and tabs[1].pane == "tools" and tabs[1].console_log.display)
+                app.action_close_tab(3)
+                asked = tabs[2] in app.tabs
+                app.action_close_tab(3)
+                kept = [aic.read_session_file(p)[0] for p in aic.glob.glob(os.path.join(tmp, ".aicsessions", "*.json"))]
+                r["closed unseen: asks twice, its conversation is kept, its file is free"] = (
+                    asked and tabs[2] not in app.tabs and ["user 3-39" in json.dumps(d) for d in kept] == [True]
+                    and not os.path.exists(paths[2]) and aic._acquire_instance_lock(paths[2]) is not None)
+                aic.release_session_lock(paths[2])
+                app._open_saved({"tab": app.tabs.index(tabs[4]) + 1, "path": paths[4], "archived": False}, True)
+                await until(pilot, lambda: app.tab not in tabs)
+                r["copied unseen"] = (app.tab not in tabs and "assistant 5-39" in app.agent_log.plain_text
+                                      and app.agent.session_id != "id5" and not tabs[4].built)
+                app.prompt.focus()
+                await pilot.press(*"/quit", "enter")
+                await pilot.pause(0.3)
+            r["quitting writes the files of the shown ones only"] = [content(p) == before[paths.index(p)] for p in (
+                paths[0], paths[1], paths[3], paths[4], paths[5])] == [True, False, False, True, True]
+            return r
+
+        async def with_loop():
+            app = aic.CommanderApp(make_args(loop=loop, max_iterations=1), aic.PromptHistory(None))
+            async with app.run_test(size=(100, 30)) as pilot:
+                first = app.tabs[0]
+                shown = await until(pilot, lambda: "loop says hi" in first.agent_log.plain_text)
+                await until(pilot, lambda: not first.busy())
+                return {"--loop runs in the first tab, on screen or not": shown and app.tab is not first
+                        and "assistant 1-39" in first.agent_log.plain_text}
+        client = aic.OpenAI
+        try:
+            results = asyncio.run(without_loop())
+            release_all()
+            aic.OpenAI = lambda **_: fake_openai.FakeOpenAIClient([answer("loop says hi")] * 5)
+            results.update(asyncio.run(with_loop()))
+        finally:
+            aic.OpenAI = client
+            release_all()
+            shutil.rmtree(tmp, ignore_errors=True)
+        for name, ok in results.items():
+            self.check(f"saved tabs: {name}", ok, repr(results) if not ok else "")
 
     # ------------------------------------------------------------------ #
     # MCP servers (tests/fake_mcp.py)                                    #
@@ -6720,6 +6843,7 @@ def main():
     runner.test_ccllm_summary_is_folded_not_stacked()
     runner.test_summarizer_failures_fall_back()
     runner.test_internal_calls_use_low_effort()
+    runner.test_unknown_effort_is_replaced()
     runner.test_rejected_params_adapt()
     runner.test_sampling_settings()
     runner.test_token_calibration()
@@ -6742,6 +6866,7 @@ def main():
     runner.test_saved_conversations()
     runner.test_tui_undo()
     runner.test_tui_sessions()
+    runner.test_tui_saved_tabs()
     runner.test_mcp_programs()
     runner.test_mcp_http()
     runner.test_mcp_calls()

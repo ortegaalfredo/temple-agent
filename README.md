@@ -256,7 +256,7 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--compress-alg` | Context-compression algorithm (`context-compressor-llm` or `truncate`). |
 | `--compress-target` | Fraction of the prompt budget retained as headroom (default: `0.4`). |
 | `--fast` | Fast mode: force `truncate` compression and a smaller system prompt, for slow inference systems. |
-| `--reasoning-effort` | Reasoning effort for the LLM (e.g. `low`, `medium`, `high`). |
+| `--reasoning-effort` | Reasoning effort for the LLM (e.g. `low`, `medium`, `high`). One that the endpoint does not know is replaced by the nearest one that it offers. |
 | `--temperature N` | Sampling temperature for the agent's turns (default `$AIC_TEMPERATURE_TOOL` or `0.7`; summaries keep `$AIC_TEMPERATURE_TEXT` or `1.0`). `default` leaves it to the server. |
 | `--top-p`, `--top-k`, `--min-p` | Nucleus, top-k and min-p sampling (default: the server's). `--top-k` and `--min-p` are not OpenAI parameters, so they are sent in the request's extra fields, which llama.cpp, vLLM and SGLang read. |
 | `--presence-penalty`, `--frequency-penalty` | OpenAI's repetition penalties (default: the server's). |

@@ -1,6 +1,18 @@
 Temple Agent changelog
 ======================
 
+3.4.1
+-----
+
+- The TUI starts fast in a directory with many saved conversations: with 35
+  of them you can type after 0.6 seconds instead of 2. They all open as tabs
+  as before, but a tab is drawn only when you first go to it. Quitting is
+  faster too: it saves only the tabs you have been to.
+- Reasoning effort: when an endpoint does not know the one you chose, it gets
+  the nearest one that its error message offers, and /help shows which.
+  Before, such a refusal ended the run ("Unexpected reasoning effort high")
+  or turned the setting off.
+
 3.4.0
 -----
 

@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.4.0"
+__version__ = "3.4.1"
 
 import argparse
 import asyncio
@@ -743,6 +743,18 @@ def _is_param_rejection(exc: Exception) -> bool:
     return any(k in text for k in ("stream_options", "extra_body", "chat_template_kwargs",
                                    "enable_thinking", "unrecognized", "unexpected keyword",
                                    "extra fields", "extra inputs"))
+
+
+_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")  # reasoning efforts, ascending
+
+
+def _offered_effort(refused: str, exc: Exception, known_bad) -> str:
+    """The effort nearest to *refused* that an endpoint names in its refusal, the lower of two equally near
+    ones, or "" ("Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.")."""
+    at = _EFFORTS.index(refused) if refused in _EFFORTS else _EFFORTS.index("medium")
+    offered = [e for e in _EFFORTS if e != refused and e not in known_bad
+               and re.search(rf"\b{e}\b", str(exc), re.I)]
+    return min(offered, key=lambda e: (abs(_EFFORTS.index(e) - at), _EFFORTS.index(e)), default="")
 
 
 def _is_context_overflow(exc: Exception) -> bool:
@@ -2220,6 +2232,7 @@ class TempleAgent:
         self._command_started = 0.0
         self._send_reasoning = True  # off once an endpoint rejects reasoning_content in requests
         self._effort_rejected = False  # set once an endpoint rejects reasoning_effort
+        self._effort_instead: dict[str, str] = {}  # an effort the endpoint does not know: the one it gets
         self.sampling: dict[str, int | float | None] = {k: None for k in _SAMPLING}  # see _SAMPLING
         self.sampling["temperature"] = _env_float("AIC_TEMPERATURE_TOOL", 0.7)
         self._sampling_rejected: set[str] = set()  # settings an endpoint refused (e.g. o-series temperature)
@@ -3873,7 +3886,7 @@ Rules:
                 f"I have completed my response. No further actions are needed.\n\n{self.COMPLETION_MARKER}",
                 terminal=True)
         params: dict[str, Any] = {"model": self.model, "messages": messages, "stream": True}
-        effort = None if self._effort_rejected else (reasoning_effort or self.reasoning_effort)
+        effort = None if self._effort_rejected else self._known_effort(reasoning_effort or self.reasoning_effort)
         if effort:
             params["reasoning_effort"] = effort
         # vLLM/SGLang extensions; servers that reject them get a retry without
@@ -3912,6 +3925,8 @@ Rules:
             except Exception as exc:
                 if self.stop_event.is_set():
                     return self._assistant_response(None, stopped=True)
+                if self._adapt_rejected_effort(params, exc):  # (before the next one: it says "reasoning", too)
+                    continue
                 if (self._send_reasoning and getattr(exc, "status_code", None) in (400, 422)
                         and "reasoning" in str(exc).lower()
                         and any("reasoning_content" in m for m in params["messages"])):
@@ -3929,12 +3944,6 @@ Rules:
                     for msg in self.conversation_history + params["messages"]:
                         _drop_images(msg, "this model does not accept images")
                     self._log("[API] The endpoint does not accept images; continuing without them.", style="yellow")
-                    continue
-                if "reasoning_effort" in params and "reasoning_effort" in str(exc).lower() \
-                        and getattr(exc, "status_code", None) in (400, 422):
-                    self._effort_rejected = True  # e.g. a non-reasoning model
-                    params.pop("reasoning_effort")
-                    self._log("[API] The endpoint rejected reasoning_effort; continuing without it.", style="yellow")
                     continue
                 fixed = self._adapt_rejected_param(params, exc)
                 if fixed:
@@ -3959,6 +3968,33 @@ Rules:
                 self._status("api_retry", retry=f"retry {attempt}/{max_attempts} in {wait:g}s")
                 if self.stop_event.wait(wait):
                     return self._assistant_response(None, stopped=True)
+
+    def _known_effort(self, effort: str | None) -> str | None:
+        """*effort*, or what this endpoint gets in its place."""
+        for _ in _EFFORTS:  # (not "while": agents that run at once share the table, and must not hang on a circle)
+            effort = self._effort_instead.get(effort, effort)
+        return effort
+
+    def _adapt_rejected_effort(self, params: dict, exc: Exception) -> bool:
+        """Did the endpoint refuse the reasoning effort? Then *params* get the nearest one that its error
+        offers, or none (e.g. a non-reasoning model), for this and later calls."""
+        refused = params.get("reasoning_effort")
+        if not refused or getattr(exc, "status_code", None) not in (400, 422) \
+                or not re.search(r"reasoning.effort", str(exc), re.I):  # reasoning_effort, or in words
+            return False
+        effort = _offered_effort(refused, exc, self._effort_instead)
+        if effort:
+            self._effort_instead[refused] = effort
+            self._log(f"[API] The endpoint does not know reasoning effort {refused}; continuing with {effort}.",
+                      style="yellow")
+        else:
+            self._effort_rejected = True
+            self._log("[API] The endpoint rejected reasoning_effort; continuing without it.", style="yellow")
+        for where in (params, params.get("extra_body", {}).get("chat_template_kwargs", {})):
+            where.pop("reasoning_effort", None)
+            if effort:
+                where["reasoning_effort"] = effort
+        return True
 
     def _adapt_rejected_param(self, params: dict, exc: Exception) -> str:
         """Fit *params* to an endpoint that rejected the reply cap or a sampling setting
@@ -5309,7 +5345,8 @@ Rules:
             self.asked_prompt_len, self.max_prompt_len = self.max_prompt_len, window
 
     # What an agent learns of its endpoint (refusals, measurements), passed on to the agents it starts
-    _ENDPOINT_LEARNED = ("_send_reasoning", "_effort_rejected", "_token_param", "_token_ratio", "_images_rejected")
+    _ENDPOINT_LEARNED = ("_send_reasoning", "_effort_rejected", "_effort_instead", "_token_param", "_token_ratio",
+                         "_images_rejected")
 
     def _equip(self, child: TempleAgent) -> None:
         """A subagent or swarm agent: this agent's client, reply cap and sampling, and what it learned of the
@@ -6507,8 +6544,8 @@ if _TEXTUAL_AVAILABLE:
         def _rows_changed(self, follow: bool) -> None:
             """After the rows changed: the new virtual size, and the view kept on the last row if *follow*."""
             self.virtual_size = Size(self._width, len(self._rows))
-            if follow:
-                self.scroll_end(animate=False, immediate=True, x_axis=False)
+            if follow:  # (force: also before the first layout, when its styles do not allow it yet)
+                self.scroll_end(animate=False, immediate=True, x_axis=False, force=True)
 
         # Rendering and selection ---------------------------------------------
 
@@ -8786,12 +8823,13 @@ if _TEXTUAL_AVAILABLE:
             sampling = " · ".join(f"{k.replace('_', ' ')} {_setting_text(v)}"
                                   + (" (rejected by the endpoint)" if k in agent._sampling_rejected else "")
                                   for k, v in agent.sampling.items() if v is not None)
-            effort = agent.reasoning_effort or "none"
+            effort, used = agent.reasoning_effort or "none", agent._known_effort(agent.reasoning_effort)
             return [
                 ("Endpoint", agent.base_url), ("Model", agent.model),
                 ("Sampling", (sampling + " · " if sampling else "") + "the rest: the server's defaults"),
                 ("Replies", f"up to {agent.max_tokens} tokens · reasoning effort {effort}"
-                            + (" (rejected by the endpoint)" if agent._effort_rejected else "")),
+                            + (" (rejected by the endpoint)" if agent._effort_rejected else
+                               f" (the endpoint takes {used} instead)" if used != agent.reasoning_effort else "")),
                 ("Context", f"{agent.max_prompt_len} tokens · {agent.compress_algorithm} compression to "
                             f"{agent.compress_target:g} of it" + (" · fast mode" if agent.fast else "")),
                 ("Commands", f"auto-approve {on(self.tab.auto_approve)} · ask before reads "
@@ -9102,7 +9140,8 @@ if _TEXTUAL_AVAILABLE:
     class AgentTab:
         """One agent of the TUI: its TempleAgent (own session file, lock, queue
         and thread), its panes (agent log, console, shell) and run state. Its
-        events render into its own panes whether or not it is on screen."""
+        events render into its own panes whether or not it is on screen. A saved
+        tab reopened at the start has no panes until it is first shown: see build."""
 
         _next_uid = 0
 
@@ -9128,6 +9167,7 @@ if _TEXTUAL_AVAILABLE:
             self.subs: dict[int, dict] = {}  # the subagents its agent started, by number (the Subagents pane)
             for widget in self.widgets:
                 widget.display = False
+            self.built = False  # its panes are mounted, with the conversation in them
             self.pane = "status"  # what the right panel shows for this tab: one of _PANES
             self.tools_unseen = False  # tool output arrived while the Tools tab was hidden
             self.reopen_at = 0.0  # when its saved session says the tab was last on screen
@@ -9213,23 +9253,31 @@ if _TEXTUAL_AVAILABLE:
                 return _SPINNER[int(time.monotonic() * 10) % len(_SPINNER)] + " "
             return "● " if self.unseen else ""
 
-        def start_up(self) -> None:
-            """Greeting lines and the restored session (the panes are mounted)."""
+        def load(self, data: dict | None = None) -> None:
+            """Take up the saved session (*data*: its file, already read), without drawing it."""
+            try:
+                restored = self.agent.restore_session(data) if data else self.agent.load_session(notify=False)
+            except Exception as exc:
+                restored = False
+                self.sink.emit("ERROR", {"text": f"[SESSION] Could not restore the session: {exc}"})
+            if restored:
+                self.reopen_at = self.agent.selected_at  # the latest is the tab on screen at the last exit
+                self.pane = self.agent.pane if self.agent.pane in _PANES[:4] else self.pane
+
+        def build(self) -> None:
+            """Mount the panes and write the greeting and the conversation into them. Put off until the tab is
+            first shown (or runs a loop): dozens of saved tabs would hold up the start for seconds."""
+            if self.built:
+                return
+            self.built = True
+            self.app.query_one("#agent-stack").mount(self.agent_log)
+            self.app.query_one("#switcher").mount(*self.widgets[1:])
             a, log = self.args, self.agent_log
-            log.border_title = "Agent"
             log.write_line(f"Temple Agent {__version__} · model {a.model} · {a.api_base}", _C_DIM)
             log.write_line(a.sandbox_msg, _C_OK if a.sandbox_enabled else _C_FAIL)
             log.write_line(self.session_msg, _C_OK if self.session_file and "WARNING" not in self.session_msg
                            else "#ffd75f")
-            try:
-                restored = self.agent.load_session(notify=False)
-            except Exception as exc:
-                restored = False
-                log.write_line(f"[SESSION] Could not restore the session: {exc}", _C_FAIL)
-            if restored:
-                self.reopen_at = self.agent.selected_at  # the latest is the tab on screen at the last exit
-                self.pane = self.agent.pane if self.agent.pane in _PANES[:4] else self.pane
-                self.render_history()
+            self.render_history()
             log.write_line("Commands run automatically (auto-approve is ON; F2 toggles)." if self.auto_approve
                            else f"{self.asks} (F2 or /aa turns on auto-approve).",
                            "#ffd75f" if self.auto_approve else _C_DIM)
@@ -9401,6 +9449,8 @@ if _TEXTUAL_AVAILABLE:
                 self.set_phase("stopping")
 
         def tick(self) -> None:
+            if not self.built:  # (its events wait for its panes)
+                return
             self._drain_events()
             if self.pane == "status" and self is self.app.tab:
                 self.status.update()
@@ -9854,35 +9904,35 @@ if _TEXTUAL_AVAILABLE:
         def prompt(self) -> PromptArea:
             return self.query_one("#prompt-input", PromptArea)
 
-        async def on_mount(self) -> None:
+        def on_mount(self) -> None:
             self.title = "Temple Agent"
             self.prompt.border_title = "Prompt"
             self._tabs_bar = self.query_one("#agent-tabs", AgentTabs)
             self._status_bar = self.query_one("#status-bar", Static)
             atexit.register(self.save_sessions, "process_exit")
             if self.args.model:
-                await self._start()
+                self._start()
             else:  # no --model: the user picks one of the server's models first
                 self.push_screen(ModelScreen(getattr(self.args, "model_choices", []), self.args.api_base,
                                              getattr(self.args, "model_preferred", "")), self._model_chosen)
 
-        async def _model_chosen(self, model: str | None) -> None:
+        def _model_chosen(self, model: str | None) -> None:
             if not model:
                 self.exit(message="No model chosen.")
                 return
             self.args.model = model
-            await self._start()
+            self._start()
 
         def check_action(self, action: str, parameters: tuple) -> bool:
             """Until the first tab opens (while a model is being chosen) only help and quit work."""
             return self.tab is not None or action in ("help", "quit")
 
-        async def _start(self) -> None:
+        def _start(self) -> None:
             """Open the tab of this directory's session (and its other saved ones), then
             run the task or loop given on the command line."""
-            first = await self._open_tab(self.args.session_file, self.args.instance_number, self.args.session_msg)
-            await self._restore_tabs()
-            threading.Thread(target=_openai, daemon=True, name="aic-import-openai").start()  # ready for the 1st task
+            first = self._open_tab(self.args.session_file, self.args.instance_number, self.args.session_msg,
+                                   select=False)
+            self._restore_tabs()
             self.select_tab(max(self.tabs, key=lambda t: t.reopen_at))  # the tab on screen at the last exit
             self.prompt.focus()
             for note in getattr(self.args, "mcp_notes", ()):
@@ -9890,14 +9940,17 @@ if _TEXTUAL_AVAILABLE:
             if getattr(self.args, "mcp", None):
                 self.args.mcp.connect(self._mcp_news)
             self.set_interval(1 / 20, self._tick)
+            # Ready for the 1st task (after the 1st screen, which it would slow down).
+            self.call_after_refresh(threading.Thread(target=_openai, daemon=True, name="aic-import-openai").start)
             request = " ".join(self.args.request or [])
             self.args.request = []
             if self.args.loop:
+                first.build()
                 self.call_after_refresh(first.start_loop, self.args.loop)
             elif request.strip():
                 self.call_after_refresh(self._submit, request)
 
-        async def _restore_tabs(self) -> None:
+        def _restore_tabs(self) -> None:
             """Reopen a tab for every other saved session of this directory that no
             running agent holds, so tabs survive a restart."""
             if not self.args.session_file:
@@ -9907,20 +9960,17 @@ if _TEXTUAL_AVAILABLE:
                     continue
                 data, _err = read_session_file(path)
                 if data and data.get("messages"):
-                    await self._open_tab(path, number, f"[SESSION] Restored this tab from {path}", select=False)
+                    self._open_tab(path, number, f"[SESSION] Restored this tab from {path}", data, select=False)
                 else:
                     release_session_lock(path)
 
         # Tabs -------------------------------------------------------------------
 
-        async def _open_tab(self, session_file: str, instance_number: int, session_msg: str,
-                            select: bool = True) -> AgentTab:
+        def _open_tab(self, session_file: str, instance_number: int, session_msg: str, data: dict | None = None,
+                      select: bool = True) -> AgentTab:
             tab = AgentTab(self, session_file, instance_number, session_msg)
             self.tabs.append(tab)
-            await self.query_one("#agent-stack").mount(tab.agent_log)
-            await self.query_one("#switcher").mount(tab.status, tab.console_log, tab.shell, tab.help, tab.swarm_pane,
-                                                    tab.subagent_pane)
-            tab.start_up()
+            tab.load(data)
             if select:
                 self.select_tab(tab)
             return tab
@@ -9930,6 +9980,7 @@ if _TEXTUAL_AVAILABLE:
             old = self.tab
             if old is tab or tab not in self.tabs:
                 return
+            tab.build()
             if self.screen.maximized is not None:
                 self.screen.minimize()
             if self._approval_screen is not None:
@@ -9956,7 +10007,7 @@ if _TEXTUAL_AVAILABLE:
             if tab.pending_approval is not None:
                 self.call_after_refresh(self._show_approval, tab)
 
-        async def action_new_tab(self) -> None:
+        def action_new_tab(self) -> None:
             if self._shutting_down:
                 return
             if isinstance(self.screen, TabSwitcher):
@@ -9966,7 +10017,7 @@ if _TEXTUAL_AVAILABLE:
                 session_file, number = acquire_session_file(getattr(self.args, "session", None), empty=True)
                 msg = (f"[SESSION] Persisting this tab's session to {session_file}" if session_file else
                        "[SESSION] WARNING: could not lock a session file; this tab runs without persistence")
-            await self._open_tab(session_file, number, msg)
+            self._open_tab(session_file, number, msg)
             self.prompt.focus()
 
         def action_tab_switcher(self) -> None:
@@ -10029,12 +10080,13 @@ if _TEXTUAL_AVAILABLE:
                 with contextlib.suppress(OSError):
                     os.unlink(tab.session_file if kept else "")
                 release_session_lock(tab.session_file)
-            for widget in tab.widgets:
+            for widget in tab.widgets if tab.built else ():
                 widget.remove()
 
         def save_sessions(self, reason: str) -> None:
             for tab in list(self.tabs):
-                tab.agent.save_session(reason)
+                if tab.built:  # (one never shown is as its file has it)
+                    tab.agent.save_session(reason)
 
         def _tick(self) -> None:
             if not self._status_bar.is_attached:  # shutting down: the widgets are being removed
@@ -10376,6 +10428,7 @@ if _TEXTUAL_AVAILABLE:
                     # Forget what the old server or model refused or measured.
                     agent._send_reasoning, agent._token_param, agent._token_ratio = True, "", None
                     agent._sampling_rejected, agent._effort_rejected, agent._images_rejected = set(), False, False
+                    agent._effort_instead = {}
                 agent._sampling_rejected -= {k for k in _SAMPLING if agent.sampling[k] != sampling[k]}  # retry
                 agent._effort_rejected &= agent.reasoning_effort == values["reasoning_effort"]
                 agent.sampling = dict(sampling)  # one assignment: the agent thread may be reading it
@@ -10469,7 +10522,7 @@ if _TEXTUAL_AVAILABLE:
             else:
                 self.agent_log.write_line("Nothing to fork: this conversation is empty.", _C_DIM)
 
-        async def _open_saved(self, row: dict[str, Any], fork: bool) -> None:
+        def _open_saved(self, row: dict[str, Any], fork: bool) -> None:
             """Go on with a conversation of /sessions, or with a copy of it (*fork*): in this tab while it is empty,
             else in a new one (an open one: in its tab)."""
             source, path, tab = self.tabs[row["tab"] - 1] if row.get("tab") else None, row["path"], self.tab
@@ -10486,10 +10539,10 @@ if _TEXTUAL_AVAILABLE:
                     self.agent_log.write_line(f"Another Temple Agent has {os.path.basename(path)} open: in /sessions, "
                                               f"F goes on with a copy of it.", _C_FAIL)
                 else:
-                    await self._open_tab(path, number, f"[SESSION] Restored this tab from {path}")
+                    self._open_tab(path, number, f"[SESSION] Restored this tab from {path}")
             else:
                 if tab.busy() or tab.agent.conversation_history:
-                    await self.action_new_tab()
+                    self.action_new_tab()
                     if self.tab is tab:  # (shutting down)
                         return
                     tab = self.tab
