@@ -6457,6 +6457,16 @@ class TestRunner:
                    repr([text(m) for m in calls[-1][-2:]]))
         read = [aic._swarm_line(p) for k, p in c.sink.events if k == "SWARM" and p.get("from")]
         self.check("orders: the user sees that it was read", read == [("↳ alpha read your message", "dim")], repr(read))
+        sink, before = aic.SubagentSink(c, "kid", 7), len(c.sink.events)
+        for kind, payload in (("LLM_MESSAGE", {"text": "Reading a.py."}),
+                              ("LOG", {"text": "[Suggestion from user] how far?", "from": "the user"}),
+                              ("LLM_MESSAGE", {"text": "\n"}), ("LLM_MESSAGE", {"text": "Half way."}),
+                              ("LLM_MESSAGE", {"text": "Reading b.py."})):
+            sink.emit(kind, payload)
+        said = [p for _, p in c.sink.events[before:] if p["event"] == "MESSAGE"]
+        self.check("orders: its next text is the answer, for the terminal and --json too",
+                   said == [{"text": "Half way.", "agent": "kid", "event": "MESSAGE", "subagent": 7}]
+                   and aic._swarm_line(said[0]) == ("[kid] Half way.", "cyan"), repr(said))
         c.order("/pause alpine")
         gates["alpine"].set()
         kid = c.named("alpine")[0]
@@ -6782,8 +6792,16 @@ class TestRunner:
                    status == "complete" and main.final_summary == "the answer"
                    and main.take_suggestions() == ["too late"], repr((status, main.final_summary)))
         swarm = main.swarm  # (its members, by name: dev-1 and dev-2)
-        got = {line: [name for name in ("orchestrator", "dev-1", "dev-2") if swarm._for(name, ["user: " + line])[0]]
-               for line in ("@dev-1 only you", "ask dev-1 first", "hello @dev-1", "@media rules matter", "@all stop")}
+        names, asked = ("orchestrator", "dev-1", "dev-2"), "The user waits for your answer: post_message"
+        lines = ("@dev-1 only you", "ask dev-1 first", "hello @dev-1", "@media rules matter", "@all stop")
+        got = {line: [name for name in names if swarm._for(name, ["user: " + line])] for line in lines}
+        ask = {line: [name for name in names if asked in swarm._for(name, ["user: " + line])]
+               for line in (*lines, "@dev-1 @dev-2 how far?")}
+        self.check("swarm orders: the one the user wrote to is told to answer, for the team the orchestrator",
+                   list(ask.values()) == [["dev-1"], ["orchestrator"], ["orchestrator", "dev-1"], ["orchestrator"],
+                                          ["orchestrator"], ["dev-1", "dev-2"]]
+                   and asked not in swarm._for("dev-1", ["orchestrator: @dev-1 go on", "dev-2: @dev-1 @user hi"])
+                   and asked in results[2] and asked in told["dev-1"] and asked not in told["dev-2"], repr(ask))
         self.check("swarm orders: only a message that starts with an agent's @name is kept from the others",
                    got.pop("@dev-1 only you") == ["orchestrator", "dev-1"]
                    and all(names == ["orchestrator", "dev-1", "dev-2"] for names in got.values()), repr(got))
@@ -6867,7 +6885,7 @@ class TestRunner:
                 async def button(widget, label):
                     """Click the button *label* of the row of them in *widget*."""
                     lines = widget.content.plain.split("\n")
-                    y = next(i for i, line in enumerate(lines) if " message " in line)
+                    y = next(i for i, line in enumerate(lines) if f" {label} " in line)
                     await pilot.click(widget, offset=(lines[y].index(f" {label} ") + 1, y))
                     await pilot.pause(0.05)
                 await pilot.press(*"investigate", "enter")
@@ -6906,22 +6924,14 @@ class TestRunner:
                 await pilot.click(pane.query_one(".rows"), offset=(8, 2))
                 await pilot.pause(0.1)
                 orders = pane.query_one(".orders")
-                r["buttons for the selected one"] = orders.content.plain.split() == [
-                    "message", "resume", "stop", "stop", "all"]
-                await button(orders, "message")
-                r["message: the prompt addresses it"] = prompt.text == "@beta " and app.focused is prompt
-                await pilot.click(pane.query_one(".rows"), offset=(8, 1))
-                await pilot.press("enter")
-                r["Enter in the tree too, instead of the other"] = prompt.text == "@alpha " and app.focused is prompt
-                prompt.set_text("")
-                await pilot.click(pane.query_one(".rows"), offset=(8, 2))
-                await pilot.pause(0.1)
+                r["buttons for the selected one"] = orders.content.plain.split() == ["resume", "stop", "stop", "all"]
                 await button(orders, "resume")
                 r["resume: it goes on"] = await until(pilot, lambda: tab.subs[2]["steps"] > 3)
                 await button(orders, "stop")
                 r["stop: it ends, by you, and has no buttons; the others go on"] = await until(
                     pilot, lambda: "[subagent beta] stopped by you after " in log.plain_text and not orders.display
                 ) and tab.subs[2]["state"] == "stopped" and tab.subs[1]["state"] == "running"
+                prompt.focus()
                 await pilot.press(*"/stop nobody", "enter")
                 await pilot.pause(0.1)
                 r["a wrong name is said, the line comes back to correct it"] = (
@@ -6963,10 +6973,10 @@ class TestRunner:
                 await pilot.pause(0.6)
                 team = tab.swarm_pane.query_one(".team")
                 rows = team.content.plain.split("\n")
-                r["swarm: the team in rows, buttons for the selected one"] = (
+                r["swarm: the team in rows, buttons for all of it at first"] = (
                     len(rows) == 5 and "Team · 2 of 2 working" in rows[0] and "● orchestrator · step 0" in rows[1]
                     and "● dev-2 · step 0 · the role of dev-2" in rows[3]
-                    and rows[4].split() == ["message", "pause", "stop", "all"])
+                    and rows[4].split() == ["pause", "all", "stop", "all"])
                 app.prompt.focus()
                 await pilot.press(*"hello all", "enter", *"@dev-1 only the tests", "enter")
                 await pilot.pause(0.6)
@@ -7000,6 +7010,273 @@ class TestRunner:
             aic.clipboard_write_native, aic.clipboard_read_native = native
         for name, ok in results.items():
             self.check(f"tui orders: {name}", ok, repr(results) if not ok else "")
+
+    def test_tui_chat_box(self):
+        """The TUI: the text box of the Subagents and Swarm tabs writes to the agent selected there, and only to it,
+        whoever starts or ends while the user types; its answer shows."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("chat box: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        import types
+        from textual import events
+        args = argparse.Namespace(
+            api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=True,
+            no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=1000,
+            debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
+            request=[], session_file="", instance_number=1, session_msg="[SESSION] off",
+            sandbox_enabled=False, sandbox_msg="[SANDBOX] off", sandbox_write_dir=os.getcwd(),
+            loop="", max_iterations=10, verify="", confirm_reads=True)
+        steps = {name: threading.Semaphore(1) for name in ("alpha", "beta", "gamma")}  # how many each may take
+        ending, swarm_over = set(), threading.Event()
+
+        def text(m):
+            return aic._content_text(m["content"])
+
+        def spawn(*names):
+            return [*(fake_openai.tool_call_chunk(i, id=f"s-{name}", name="spawn_subagent",
+                                                  arguments=json.dumps({"name": name, "task": f"find {name}"}))
+                      for i, name in enumerate(names)), fake_openai.usage_chunk(1, 1)]
+
+        def create(**params):
+            msgs = params["messages"]
+            first = next(text(m) for m in msgs if m["role"] == "user")
+            if first.startswith("investigate"):
+                reports = sum(text(m).startswith("[Subagent ") for m in msgs)
+                return iter(spawn("alpha", "beta") if len(msgs) == 2 else
+                            spawn("gamma") if reports == 1 and not any(m.get("tool_call_id") == "s-gamma" for m in msgs)
+                            else self._call("task_complete", {"summary": "all in"}) if reports == 3
+                            else self._done("Waiting."))
+            name = first.split()[-1]
+            steps[name].acquire(timeout=20)
+            if name in ending:
+                return iter(self._call("task_complete", {"summary": f"{name} is through"}))
+            call = self._call("execute_bash", {"command": "sleep 0.02"})
+            if "how far" in text(msgs[-1]):
+                call.insert(0, fake_openai.content_chunk("Two files\n\nare left."))
+            return iter(call)
+
+        async def until(pilot, condition, timeout=10):
+            end = time.monotonic() + timeout
+            while not condition() and time.monotonic() < end:
+                await pilot.pause(0.05)
+            return condition()
+
+        async def scenario(tmp):
+            app = aic.CommanderApp(args, aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(140, 36)) as pilot:
+                await pilot.pause(0.2)
+                tab, prompt, notes = app.tab, app.prompt, []
+                app.notify = lambda message, **kwargs: notes.append(message)
+                pane, log, box = tab.subagent_pane, tab.agent_log, tab.subagent_pane.box
+                work, rows = pane.query_one(".work"), pane.query_one(".rows")
+                tab.agent.client = types.SimpleNamespace(chat=types.SimpleNamespace(
+                    completions=types.SimpleNamespace(create=create)))
+                tab.agent.task_summary_enabled = False
+                await pilot.press(*"investigate", "enter")
+                await until(pilot, lambda: len(tab.subs) == 2 and all(s["steps"] == 2 for s in tab.subs.values()))
+                await until(pilot, lambda: box.display)
+                r["it writes to the selected subagent; the focus stays in the prompt"] = (
+                    box.display and str(box.border_title) == "Message to alpha" and app.focused is prompt
+                    and box.region.bottom == pane.region.bottom - 1 and box.region.height == 2)
+                await pilot.click(work, offset=(3, 2))
+                await pilot.press(*"how")
+                typed = app.focused is box and box.text == "how" and prompt.text == ""
+                app.post_message(events.Paste(" far\nare you?"))
+                await pilot.pause(0.1)
+                r["what is typed or pasted on its log goes there"] = typed and box.text == "how far\nare you?"
+
+                app.post_message(events.AppBlur())  # another window gets the focus, and a new turn's subagent starts
+                await pilot.pause(0.1)
+                ending.add("beta")
+                steps["beta"].release()
+                started = await until(pilot, lambda: len(tab.subs) == 3 and tab.subs[3]["steps"] == 2)
+                await pilot.pause(0.6)
+                app.post_message(events.AppFocus())
+                await pilot.pause(0.1)
+                r["others end and start: the text, whom it is for and the focus stay"] = (
+                    started and pane.selected is tab.subs[1] and str(box.border_title) == "Message to alpha"
+                    and box.text == "how far\nare you?" and app.focused is box)
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                shown = work.plain_text
+                r["Enter sends it to that one; it shows at once and the box is ready for the next"] = (
+                    [m for _, m in tab.agent.team()["alpha"]._mail] == ["how far\nare you?"]
+                    and tab.agent.suggestion_queue.empty() and not tab.agent.team()["gamma"]._mail
+                    and "You · " in shown and "    are you?" in shown and "↳ queued: read at its next step" in shown
+                    and box.text == "" and app.focused is box and "You → alpha · " in log.plain_text)
+                steps["alpha"].release()
+                await until(pilot, lambda: tab.subs[1]["steps"] == 3)
+                steps["alpha"].release()
+                await until(pilot, lambda: "Two files" in work.plain_text)
+                shown = work.plain_text
+                r["its answer shows under its name, in the agent's log too"] = (
+                    "↳ alpha read your message\nalpha\nTwo files\n\nare left." in shown
+                    and "[alpha] Two files are left." in log.plain_text
+                    and "[Suggestion from user]" not in shown)
+                await pilot.press("up")
+                r["↑ brings back what was sent"] = box.text == "how far\nare you?"
+                box.clear()
+                await pilot.press("a")
+                tab.sink.emit("QUESTION", {"text": "which one?"})  # the agent asks something meanwhile
+                await until(pilot, lambda: tab.pending_question is not None)
+                await pilot.press("b", "enter")
+                await pilot.pause(0.1)
+                r["a question of the agent does not take the focus, nor what is typed as its answer"] = (
+                    app.focused is box and tab.pending_question == "which one?" and "question" in notes[-1]
+                    and [m for _, m in tab.agent.team()["alpha"]._mail] == ["ab"] and prompt.text == "")
+                tab.pending_question = None
+                notes.clear()
+                await pilot.press("f7")
+                await pilot.pause(0.1)
+                zoomed = app.screen.maximized is pane and box.region.height == 2
+                await pilot.press("escape")
+                await pilot.pause(0.1)
+                r["zoomed: it is there, and Esc restores the panes first"] = (
+                    zoomed and app.screen.maximized is None and app.focused is box)
+
+                await pilot.press(*"one")
+                await pilot.click(rows, offset=(8, 4))  # gamma
+                await pilot.press(*"hi")
+                other = str(box.border_title), box.text
+                await pilot.click(rows, offset=(8, 1))
+                await pilot.pause(0.1)
+                r["each has its own draft"] = other == ("Message to gamma", "hi") and box.text == "one"
+                await pilot.press("enter")  # (in the tree: to the box)
+                await pilot.press(*" two")
+                ending.add("alpha")
+                steps["alpha"].release(2)  # (it cannot end before it has read "ab")
+                await until(pilot, lambda: "has ended" in str(box.border_title))
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                r["it ends while the user types: nothing is sent, to nobody else either, nor lost"] = (
+                    str(box.border_title) == "alpha has ended" and box.text == "one two" and app.focused is box
+                    and "Enter" not in str(box.placeholder)
+                    and notes == ["alpha has ended: nothing was sent. Esc takes the text to the prompt."]
+                    and tab.agent.suggestion_queue.empty() and not tab.agent.team()["gamma"]._mail)
+                prompt.set_text("draft")
+                await pilot.press("escape")
+                gone = await until(pilot, lambda: not box.display)
+                taken = prompt.text == "draft\none two" and app.focused is prompt
+                await pilot.click(rows, offset=(8, 2))  # (the first turn is folded: gamma)
+                await pilot.pause(0.1)
+                r["Esc takes the text to the prompt; the draft for the other is still there"] = (
+                    gone and taken and str(box.border_title) == "Message to gamma" and box.text == "hi")
+                prompt.clear()
+
+                box.clear()
+                box.focus()
+                await pilot.press(*"/clear", "enter")
+                await pilot.pause(0.1)
+                refused = "/clear works in the prompt only" in notes[-1] and box.text == "/clear" and len(tab.subs) == 3
+                box.clear()
+                await pilot.press(*"/pause", "enter")
+                held = await until(pilot, lambda: tab.agent.team()["gamma"].paused) and not tab.agent.paused
+                await pilot.press(*"wait", "enter")
+                await pilot.pause(0.1)
+                r["/pause holds that one alone, other commands are refused; a message waits then"] = (
+                    refused and held and "↳ queued: read when it goes on" in work.plain_text)
+                await pilot.press(*"/stop", "enter")
+                steps["gamma"].release()
+                await until(pilot, lambda: not tab.busy())
+                r["/stop ends it; a message it never read is said"] = (
+                    tab.subs[3]["state"] == "stopped" and tab.agent.final_summary == "all in"
+                    and "↳ it ended before it read your message" in work.plain_text)
+                await until(pilot, lambda: "gamma has ended" == str(box.border_title))
+                await pilot.press("escape")
+                r["not in use, it goes when the subagent ended"] = await until(pilot, lambda: not box.display)
+                await pilot.click(work, offset=(3, 2))
+                await pilot.press("enter")
+                await pilot.pause(0.6)
+                shut = not box.display and app.focused is not box
+                await pilot.press("x")
+                r["and typing there goes to the prompt again"] = (
+                    shut and prompt.text == "x" and app.focused is prompt)
+                prompt.clear()
+
+                # the Swarm tab
+                tab.agent.cwd = tab.agent.start_cwd = tmp
+                swarm = aic.Swarm(tab.agent, 3, 600, "t")
+                for name in ("orchestrator", "dev-1", "dev-2"):
+                    swarm._agent(name, f"the role of {name}", "")
+                tab.agent.stop_event.clear()
+                tab.agent.swarm, tab.swarm_used = swarm, True
+                tab.thread = threading.Thread(target=swarm_over.wait, args=(20,), daemon=True)
+                tab.thread.start()
+                app.show_pane("swarm")
+                pane, box = tab.swarm_pane, tab.swarm_pane.box
+                team = pane.query_one(".team")
+                await until(pilot, lambda: box.display)
+                for i in range(40):
+                    swarm.post("dev-1", f"line {i}")
+                await pilot.pause(0.6)
+                title, below = str(box.border_title), box.region.bottom == pane.region.bottom - 1
+                await pilot.click(box, offset=(3, 1))
+                await pilot.press(*"hi", "enter")
+                await pilot.click(team, offset=(8, 2))
+                await pilot.pause(0.1)
+                to = str(box.border_title)
+                await pilot.press(*"go", "enter")
+                await pilot.pause(0.6)
+                r["swarm: to all at first, then to the one selected; the chat shows it"] = (
+                    (title, to, below) == ("Message to the team", "Message to dev-1", True)
+                    and swarm.transcript()[-2:] == ["user: hi", "user: @dev-1 go"]
+                    and "@dev-1 go" in pane.query_one(".body").content.plain
+                    and pane.scroll_y == pane.max_scroll_y and app.focused is box)
+                await pilot.click(team, offset=(8, 0))
+                await pilot.press(*"/pause", "enter")
+                await pilot.pause(0.1)
+                r["swarm: a click on the first row selects all again, /pause holds all"] = (
+                    str(box.border_title) == "Message to the team" and all(a.paused for a in tab.agent.team().values())
+                    and len(tab.agent.team()) == 3 and "resume all" in team.content.plain)
+                prompt.focus()
+                pane.scroll_to(y=5, animate=False)
+                await pilot.pause(0.1)
+                await pilot.click(box, offset=(3, 1))
+                await pilot.press("a")
+                await pilot.pause(0.6)
+                r["swarm: writing does not move the chat away from what is read"] = (
+                    app.focused is box and box.text == "a" and pane.scroll_y == 5)
+                pane.scroll_end(animate=False)
+                await pilot.pause(0.1)
+                ends = [w.scroll_y >= w.max_scroll_y > 0 for w in (pane, log)]
+                box.set_text("a\nb\nc\nd")
+                prompt.set_text("a\nb\nc\nd\ne\nf")
+                await pilot.pause(0.2)
+                ends.append(log.scroll_y >= log.max_scroll_y)
+                await until(pilot, lambda: pane.scroll_y >= pane.max_scroll_y)
+                ends += [w.scroll_y >= w.max_scroll_y > 0 for w in (pane, log)] + [box.region.height == 5]
+                log.write_line("more")
+                await pilot.pause(0.1)
+                r["text of many lines: the chat and the log above keep their end in sight"] = (
+                    all(ends) and log.scroll_y >= log.max_scroll_y)
+                box.clear()
+                prompt.clear()
+                box.focus()
+                app._open_tab("", 2, "")
+                await pilot.pause(0.2)
+                app.select_tab(tab)
+                await pilot.pause(0.2)
+                r["another tab and back: a widget has the focus"] = app.focused is not None
+                swarm_over.set()
+                await until(pilot, lambda: not tab.busy())
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                results = asyncio.run(scenario(tmp))
+        finally:
+            ending.update(steps)
+            for gate in steps.values():
+                gate.release(100)
+            swarm_over.set()
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+        for name, ok in results.items():
+            self.check(f"chat box: {name}", ok, repr(results) if not ok else "")
 
     def test_skills(self):
         """Skills: SKILL.md folders in .agents/skills and .claude/skills (the project's, then ~/) are listed
@@ -7590,6 +7867,7 @@ def main():
     runner.test_tui_plan_subagents_skills()
     runner.test_tui_subagents()
     runner.test_tui_orders()
+    runner.test_tui_chat_box()
 
     if not args.skip_live:
         print("\n=== Live integration tests (network) ===")

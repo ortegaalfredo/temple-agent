@@ -89,8 +89,9 @@ A similar session in the Norton Commander skin (`--norton`):
 - **Subagents** — the agent hands side tasks (a search through a large
   codebase, a web research) to helpers with a fresh context, which work in
   the background, several in parallel, while it goes on; it gets back only
-  their reports (`--subagents off` turns them off). You and the agent can
-  write to each one, pause it and stop it while it works.
+  their reports (`--subagents off` turns them off). While one works you can
+  chat with it in a text box under its log, and you and the agent can pause
+  it and stop it.
 - **Skills** — folders with a `SKILL.md` in `.agents/skills` or
   `.claude/skills` (the format Claude Code, Codex and OpenCode share) are
   listed to the agent, which follows one when a task matches.
@@ -523,11 +524,11 @@ marked, as it loses those changes too. What stays as it is:
 
 | Key | Action |
 | --- | ------ |
-| `Enter` | Send the prompt. |
+| `Enter` | Send the prompt. In the Subagents and Swarm tabs, go to their text box, and send what it holds. |
 | `Ctrl+J` / `Shift+Enter` | Insert a new line in the prompt. |
 | `Up` / `Ctrl+P`, `Down` / `Ctrl+N` | Previous / next prompt in history (when the cursor is on the first / last line). |
 | `Ctrl+R` | Reverse incremental search over prompt history. |
-| `Esc` `Esc` | Empty the prompt (twice within a second; `Ctrl+Z` brings the text back). A single `Esc` still closes the task list or a diff first. |
+| `Esc` `Esc` | Empty the prompt (twice within a second; `Ctrl+Z` brings the text back). A single `Esc` still closes the task list or a diff first, and leaves the text box of the Subagents or Swarm tab for the prompt. |
 | `Tab` | Complete a `/command`; otherwise move to the next pane. |
 | `F1` | Help: the current endpoint, model and settings, then the keys and commands. |
 | `F2` | Toggle auto-approve. |
@@ -558,7 +559,8 @@ use `F6` or the mouse to leave it.
   whole line.
 - **Right-click** copies the selection of the pane you click; with no
   selection it pastes. **Middle-click** pastes. Pasting into an output pane
-  goes to the prompt; pasting into the shell honours bracketed-paste mode.
+  goes to the prompt (in the Subagents and Swarm tabs, to their text box);
+  pasting into the shell honours bracketed-paste mode.
 - **Keyboard**: `Ctrl+C` copies a selection, `Ctrl+V` pastes in the prompt,
   `F4` copies the selection or the last answer, `F5` pastes. Your terminal's
   own paste (e.g. `Ctrl+Shift+V`) works too, including multi-line text.
@@ -774,14 +776,16 @@ in.
   tab, `Subagents ⠋2`, and in the status line, `subagents 45s: 2 of 3
   running`). Under the tree is the selected subagent's work: its task,
   replies, commands (a click unfolds the output) with their exit codes, and
-  its report. A click on another subagent, or `↑` `↓`, selects it. The agent
+  its report; while it works, there is a [text box](#directing-subagents) to
+  write to it. A click on another subagent, or `↑` `↓`, selects it. The agent
   pane only notes when each one starts (its task on one row) and ends.
   `/clear` empties the tab.
 - `--nogui` prints their starts, ends and commands as `[name] ...` lines;
   `--json` emits them as `SWARM` events with `agent` (its name), `subagent`
   (its number) and `event`: `START` (`text`: the task, `read_only`, `batch`:
-  the number of the first subagent of its turn), its own events, and `END`
-  (`status`, `steps`, `duration`, `text`: its report, `by`: who stopped it).
+  the number of the first subagent of its turn), its own events, `MESSAGE`
+  (`text`: its answer to a message of yours) and `END` (`status`, `steps`,
+  `duration`, `text`: its report, `by`: who stopped it).
 - The files they change join the Status pane's Changes.
 - Their approvals go through the same gate, one at a time, the dialog naming
   the subagent; auto-approve covers them too.
@@ -803,20 +807,33 @@ in.
 ### Directing subagents
 
 While subagents work, you can reach each of them, not only the agent that
-started them:
+started them. In the **Subagents** tab this works as in a chat:
 
-- `@NAME text` in the prompt writes to one: it reads the message at its next
-  step, and the log then says so. Several names (`@auth-audit @dep-check ...`)
-  or `@all` write to more. `Tab` completes the names, and the prompt's border
-  says whom the line goes to. Any other line steers the agent, as always.
+- The text box at the bottom (`Message to auth-audit`) writes to the subagent
+  selected in the tree. Click in it, or just type while the tab has the focus
+  (`F6` gets there without the mouse), and send with `Enter`. The cursor stays
+  there for your next message; `Esc` goes back to the prompt.
+- Your message shows in the subagent's log at once. It reads the message at
+  its next step, so after the command it is running, and answers in a sentence
+  or two while it goes on with its work.
+- A message goes only to the subagent you typed it for. Each has a draft of
+  its own, and while the cursor is in the box it stays with that subagent,
+  even if others start or end. If the subagent ends before you press `Enter`,
+  nothing is sent, and `Esc` takes your text to the prompt.
+- `/stop`, `/pause` and `/resume` typed there act on that subagent, as the
+  buttons under the tree do: *pause* or *resume*, *stop* and *stop all*.
+
+You can also direct them from the prompt:
+
+- `@NAME text` writes to one: the log says when it has read the message, and
+  shows its answer. Several names (`@auth-audit @dep-check ...`) or `@all`
+  write to more. `Tab` completes the names, and the prompt's border says whom
+  the line goes to. Any other line steers the agent, as always.
 - `/stop NAME` ends one at once: what it found so far reaches the agent as its
   report, marked as stopped by you, and the agent goes on (it is told not to
   start that work again). `/pause NAME` holds one after its current step until
   `/resume NAME`. They take several names, or `all`.
 - A name may be cut short as long as only one fits (`@auth ...`).
-- In the **Subagents** tab, buttons under the tree do the same for the
-  selected subagent: *message* (or `Enter`) starts a message to it in the
-  prompt, then *pause* or *resume*, *stop* and *stop all*.
 - A subagent that waits for your approval and is stopped takes its question
   back: the dialog closes.
 
@@ -1038,10 +1055,13 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
   naming the agent; `F2` and `--auto-approve` cover the whole swarm. `F9` or
   `Ctrl+C` stops the whole team.
 - **In the TUI**, a **Swarm** tab in the right panel shows the team (each
-  agent's state, step and latest action; a click selects one, and the buttons
-  under the team write to it, pause and stop it) and the chat, and the agent log
-  tells who joined, said and ran what. In `--nogui` mode the same lines go to
-  the terminal; `--json` emits them as `SWARM` events.
+  agent's state, step and latest action) and the chat, and the agent log tells
+  who joined, said and ran what. The text box under the chat writes to the
+  whole team, or to the agent you select with a click (a click on the first
+  row selects the team again): that agent, or for the team the orchestrator,
+  answers on the chat at its next step. The buttons pause and stop them. In
+  `--nogui` mode the same lines go to the terminal; `--json` emits them as
+  `SWARM` events.
 
 ## Context compression
 

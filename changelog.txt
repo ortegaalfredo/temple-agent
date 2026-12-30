@@ -1,6 +1,31 @@
 Temple Agent changelog
 ======================
 
+3.6.0
+-----
+
+- The Subagents tab has a text box to chat with the selected subagent while it
+  works: type, press Enter, and go on typing. Your message shows in its log at
+  once, and at its next step the subagent answers in a sentence or two while
+  it goes on with its work. Before, every message had to start with "@NAME" in
+  the prompt (the "message" button wrote that for you), and subagents were not
+  told to answer.
+- A message goes only to the subagent you typed it for: each has a draft of
+  its own, and the box stays with that one while others start or end. If it
+  ends before you press Enter, nothing is sent, and Esc takes the text to the
+  prompt.
+- The Swarm tab has the same box, for the whole team or for the agent that you
+  select with a click. The one you write to (for the team, the orchestrator) is
+  now told to answer on the chat; before, a busy agent often did not.
+- What you type or paste while one of these tabs has the focus goes to its
+  text box, no longer to the prompt.
+- A subagent's answer also shows in the agent log and in --nogui mode; --json
+  has it as a SWARM event, MESSAGE.
+- Fixed: the agent log stopped following the agent while you wrote a prompt of
+  three lines or more.
+- Fixed: a question of the agent (/ask) moved the cursor to the prompt while
+  you typed in the Shell, so the rest of a command could be sent as the answer.
+
 3.5.0
 -----
 
