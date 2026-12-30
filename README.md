@@ -89,7 +89,8 @@ A similar session in the Norton Commander skin (`--norton`):
 - **Subagents** — the agent hands side tasks (a search through a large
   codebase, a web research) to helpers with a fresh context, which work in
   the background, several in parallel, while it goes on; it gets back only
-  their reports (`--subagents off` turns them off).
+  their reports (`--subagents off` turns them off). You and the agent can
+  write to each one, pause it and stop it while it works.
 - **Skills** — folders with a `SKILL.md` in `.agents/skills` or
   `.claude/skills` (the format Claude Code, Codex and OpenCode share) are
   listed to the agent, which follows one when a task matches.
@@ -477,8 +478,8 @@ controls, so they are **not** added to prompt history:
 | `/copy` | — | Copy the agent's last answer to the clipboard. |
 | `/todo` | — | Print the agent's task list (its progress is always in the agent pane's bottom border). |
 | `/loop [file]` | — | Start a [ralph loop](#ralph-loop-mode) over a prompt file (default `PROMPT.md`), up to `--max-iterations`. |
-| `/stop` | — | Stop the running agent (same as `F9`). |
-| `/pause` | `/resume`, `/unpause` | Pause the agent after its current step without ending the run (the running command or reply finishes first); `/pause` again, `/resume` or `/unpause` goes on with the same conversation, step count and reasoning. Messages typed while paused are delivered on resume. |
+| `/stop [NAME]` | — | Stop the running agent (same as `F9`). With names, or `all`: only those [subagents](#directing-subagents) or [swarm agents](#swarm-mode-experimental). |
+| `/pause [NAME]` | `/resume`, `/unpause` | Pause the agent after its current step without ending the run (the running command or reply finishes first); `/pause` again, `/resume` or `/unpause` goes on with the same conversation, step count and reasoning. Messages typed while paused are delivered on resume. With names, or `all`, `/pause` and `/resume` act only on those subagents or swarm agents; `/resume` alone lets them all go on. |
 | `/newtab` | — | Open a new agent tab (same as `Ctrl+T`). |
 | `/closetab` | — | Close the current agent tab (twice if it has a conversation, which `/sessions` keeps). |
 | `/tab N` | — | Select agent tab N (same as `Ctrl+G`, then `N`'s number). |
@@ -653,7 +654,11 @@ waiting for input:
 - otherwise it is a steering message.
 
 A line starting with `/steer` is always a steering message, even while a prompt
-is open or a command runs. A line typed before a prompt opens steers instead of
+is open or a command runs. `/stop`, `/pause` and `/resume` always act too: on
+the agent and all that work for it, or, with a name (`/stop dep-check`,
+`/pause all`), only on that [subagent](#directing-subagents) or swarm agent;
+`@dep-check ...` writes to it (`/steer @dep-check ...` while a prompt is open or
+a command runs). A line typed before a prompt opens steers instead of
 answering it, so typing ahead can never approve a command. A message the agent
 had no step left to read is printed when the run ends.
 
@@ -661,9 +666,9 @@ From a terminal this is always on (a run started in the background with `&`
 reads nothing until it is brought to the foreground). A pipe steers only with
 `--steer`, so `yes | temple-agent --nogui ...` still answers every prompt. With
 `--json --steer` a program writes steering lines to stdin and gets a
-`SUGGESTION_QUEUED` event for each; it should answer an approval only once the
-question is on stderr, since a line sent earlier is a steering message. Not on
-Windows.
+`SUGGESTION_QUEUED` event for each (`to`: the names it is for, when it starts
+with `@name`); it should answer an approval only once the question is on
+stderr, since a line sent earlier is a steering message. Not on Windows.
 
 You can toggle auto-approve at any time with `F2` or `/autoapprove` (`/aa`), or
 start with `--auto-approve`. When auto-approve is ON, all commands run without
@@ -776,7 +781,7 @@ in.
   `--json` emits them as `SWARM` events with `agent` (its name), `subagent`
   (its number) and `event`: `START` (`text`: the task, `read_only`, `batch`:
   the number of the first subagent of its turn), its own events, and `END`
-  (`status`, `steps`, `duration`, `text`: its report).
+  (`status`, `steps`, `duration`, `text`: its report, `by`: who stopped it).
 - The files they change join the Status pane's Changes.
 - Their approvals go through the same gate, one at a time, the dialog naming
   the subagent; auto-approve covers them too.
@@ -788,12 +793,43 @@ in.
   its prompt tells it to report before they run out: near the end it is told
   to finish, and at the limit it writes its report without tools, from what
   it has found. The agent knows the limit, to hand out tasks that fit.
-- Stopping (`F9`) or pausing the agent stops or pauses its subagents, and a
-  run that ends otherwise (an error, the step or time limit) stops the ones
-  still working; their background jobs end with them. Their tokens count in
-  the tab's total.
+- Stopping (`F9`) or pausing (`/pause`) the agent stops or pauses its
+  subagents, and a run that ends otherwise (an error, the step or time limit)
+  stops the ones still working; their background jobs end with them. Their
+  tokens count in the tab's total.
 
 `--subagents off`, or `/subagents off` in the TUI, turns them off.
+
+### Directing subagents
+
+While subagents work, you can reach each of them, not only the agent that
+started them:
+
+- `@NAME text` in the prompt writes to one: it reads the message at its next
+  step, and the log then says so. Several names (`@auth-audit @dep-check ...`)
+  or `@all` write to more. `Tab` completes the names, and the prompt's border
+  says whom the line goes to. Any other line steers the agent, as always.
+- `/stop NAME` ends one at once: what it found so far reaches the agent as its
+  report, marked as stopped by you, and the agent goes on (it is told not to
+  start that work again). `/pause NAME` holds one after its current step until
+  `/resume NAME`. They take several names, or `all`.
+- A name may be cut short as long as only one fits (`@auth ...`).
+- In the **Subagents** tab, buttons under the tree do the same for the
+  selected subagent: *message* (or `Enter`) starts a message to it in the
+  prompt, then *pause* or *resume*, *stop* and *stop all*.
+- A subagent that waits for your approval and is stopped takes its question
+  back: the dialog closes.
+
+The agent can do the same with `control_subagent(name, action, message)`:
+`message`, `stop`, `pause` or `resume` for one subagent or `all`, for example
+to stop the others once one of them has found the answer. With each report and
+with each message of yours it is told what the others at work are doing, so
+you can also just ask it to stop those it no longer needs. It cannot resume
+what you paused. A subagent's report tells the agent what you told that
+subagent meanwhile.
+
+The same lines work for the agents of a [swarm](#swarm-mode-experimental) and
+in [`--nogui` mode](#steering-in---nogui-mode).
 
 ---
 
@@ -973,8 +1009,14 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
   (`developer-2: the patch is ready`), written with `post_message`. The
   orchestrator reads every message; an agent gets the orchestrator's, finish
   notices and those naming it (`@developer-2`, `@all`), and is told how many
-  others it skipped; a fresh reviewer gets only those naming it. What you
-  type while a swarm runs goes there as `user: ...` and reaches everyone.
+  others it skipped; a fresh reviewer gets only those naming it.
+- **You**: what you type while a swarm runs goes on the chat at once, as
+  `user: ...`, and reaches everyone; the orchestrator cannot finish before it
+  read it. A line that starts with an agent's name (`@developer-2 ...`) goes
+  only to that agent and the orchestrator. `/stop NAME`, `/pause NAME` and
+  `/resume NAME` (or `all`: every agent but the orchestrator) act as they do
+  on [subagents](#directing-subagents). The orchestrator can stop an agent too
+  (`stop_agent`), which frees its slot.
 - **Writes**: swarm agents read anything but write only in their private
   workspace, `work/swarm/<id>/`, and a private `$TMPDIR`. With the sandbox
   on, Landlock enforces it on their threads and on every command they run
@@ -996,7 +1038,8 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
   naming the agent; `F2` and `--auto-approve` cover the whole swarm. `F9` or
   `Ctrl+C` stops the whole team.
 - **In the TUI**, a **Swarm** tab in the right panel shows the team (each
-  agent's state, step and latest action) and the chat, and the agent log
+  agent's state, step and latest action; a click selects one, and the buttons
+  under the team write to it, pause and stop it) and the chat, and the agent log
   tells who joined, said and ran what. In `--nogui` mode the same lines go to
   the terminal; `--json` emits them as `SWARM` events.
 

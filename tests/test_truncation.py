@@ -4048,6 +4048,34 @@ class TestRunner:
         for name, ok in results.items():
             self.check(f"saved tabs: {name}", ok, repr(results) if not ok else "")
 
+    def test_tui_typed_early(self):
+        """What is typed while the TUI is still starting goes to the prompt. It went to the hidden FindBar, which had
+        nothing to search: that ended the program."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("typed early: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        from textual import events
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        make_args, release_all, _answer, _command, _fake, until, _bar, _base = self._tabs_kit(tmp)
+
+        async def scenario():
+            app = aic.CommanderApp(make_args(), aic.PromptHistory(None))
+            for key in "hello":
+                app.post_message(events.Key(key, key))
+            async with app.run_test(size=(100, 30)) as pilot:
+                await until(pilot, lambda: app.prompt.text == "hello", 2)
+                return app.prompt.text
+        try:
+            typed = asyncio.run(scenario())
+        except Exception as exc:
+            typed = repr(exc)
+        finally:
+            release_all()
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.check("typed early: it is in the prompt", typed == "hello", typed)
+
     # ------------------------------------------------------------------ #
     # MCP servers (tests/fake_mcp.py)                                    #
     # ------------------------------------------------------------------ #
@@ -4729,6 +4757,12 @@ class TestRunner:
                 r["the session's model is highlighted"] = (
                     screen.shown[screen.query_one(aic.OptionList).highlighted] == "gamma")
                 await pilot.press("f3", "f9")  # they need a tab: ignored meanwhile
+                await pilot.press("f1")
+                await pilot.pause(0.1)
+                helped = type(app.screen).__name__ == "HelpScreen"
+                await pilot.press("escape")
+                await pilot.pause(0.1)
+                r["F1 shows the help over it"] = helped and app.screen is screen
                 await pilot.press(*"bet")
                 await pilot.pause(0.1)
                 r["typing filters the list"] = screen.shown == ["beta-large"]
@@ -6266,7 +6300,7 @@ class TestRunner:
                    woke and woke[0] - asked < 1, repr(woke and woke[0] - asked))
         self.check("subagents: the run's end stops the ones still working, their commands too",
                    outcome == ["error"] and time.monotonic() - asked < 6 and [p["status"] for p in ended] == ["stopped"]
-                   and not c._subagent_runs and not c._subagent_reports, repr((outcome, ended)))
+                   and not c._subagent_runs and not c._mail, repr((outcome, ended)))
 
         def boss(params):
             msgs = params["messages"]
@@ -6316,14 +6350,14 @@ class TestRunner:
                    "spawn_subagent" not in [t["function"]["name"] for t in fake.calls[0]["tools"]]
                    and [m for m in fake.calls[1]["messages"] if m["role"] == "tool"][0]["content"].startswith("Not available"))
         c = self.make_commander(subagents=True, plan_mode=True)
-        c._subagent = lambda name, task, read_only, ids: f"{name}:{read_only}:{ids}"
+        c._subagent = lambda sub, task, batch: f"{sub.name}:{sub.read_only}:{(sub.sink.number, batch)}"
 
         def run(calls):
             results = c._run_subagents(calls)
             for thread in list(c._subagent_runs.values()):
                 thread.join(5)
             with c._subagent_lock:
-                reports, c._subagent_reports = sorted(c._subagent_reports), []
+                reports, c._mail, c._subagents = sorted(report for _, report in c._mail), [], []
             return results, reports
         first, second = (run([{"tool_call_id": "a", "arguments": {"task": "t"}}, {"tool_call_id": "b", "arguments": {}},
                               {"tool_call_id": "c", "arguments": {"task": "u", "name": "x"}}]),
@@ -6335,6 +6369,637 @@ class TestRunner:
         parser = aic.build_parser()
         self.check("subagents: on by default, --subagents off",
                    parser.parse_args([]).subagents == "on" and parser.parse_args(["--subagents", "off"]).subagents == "off")
+
+    def test_orders(self):
+        """The user (@name text, /stop, /pause, /resume NAME) and the agent (control_subagent) direct subagents at
+        work; a stopped one's approval is withdrawn, and a late answer to it never reaches another's command."""
+        import types
+
+        def text(m):
+            return aic._content_text(m["content"])
+
+        def until(condition, timeout=10):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and not condition():
+                time.sleep(0.01)
+            return condition()
+
+        class Router:
+            """Each request's reply comes from the function of the agent it is from (by its first user message)."""
+            def __init__(self, turns):
+                self.turns, self.calls = turns, {key: [] for key in turns}
+                self.chat = types.SimpleNamespace(completions=self)
+
+            def create(self, **params):
+                first = next(text(m) for m in params["messages"] if m["role"] == "user")
+                key = next(k for k in self.turns if k in first)
+                self.calls[key].append(params["messages"])
+                return iter(self.turns[key](params["messages"]))
+
+        def spawn(index, name, task):
+            return fake_openai.tool_call_chunk(index, id=f"s{index}", name="spawn_subagent",
+                                               arguments=json.dumps({"name": name, "task": task}))
+        gates = {name: threading.Event() for name in ("alpha", "alpine", "beta")}
+
+        def sub(name):
+            def turn(msgs):
+                n = sum(m["role"] == "assistant" for m in msgs)
+                if n == 1:
+                    gates[name].wait(10)
+                if name == "alpha" and n:
+                    summary = "docs checked" if "docs" in text(msgs[-1]) else "early"
+                    return self._call("task_complete", {"summary": summary})
+                return self._call("execute_bash", {"command": "true"})
+            return turn
+
+        def main(msgs):
+            if len(msgs) == 2:
+                return [*(spawn(i, name, f"find {name}") for i, name in enumerate(gates)),
+                        fake_openai.usage_chunk(1, 1)]
+            if sum(text(m).startswith("[Subagent ") for m in msgs) < 3:
+                return self._done("Waiting.")
+            return self._call("task_complete", {"summary": "all in"})
+        router = Router({"investigate": main, **{f"find {name}": sub(name) for name in gates}})
+        c = self.make_commander(subagents=True)
+        c.client, c.task_summary_enabled = router, False
+        runner = threading.Thread(target=c.run, args=("investigate",), daemon=True)
+        runner.start()
+        at_gate = until(lambda: all(len(router.calls[f"find {name}"]) == 2 for name in gates))
+        names = {who: [a.name for a in c.named(who)] for who in ("alph", "al", "Alpha", "all", "", "nobody")}
+        self.check("orders: a subagent is named exactly, by the start of only one name, or all", at_gate and names == {
+            "alph": ["alpha"], "al": [], "Alpha": ["alpha"], "all": list(gates), "": [], "nobody": []}, repr(names))
+        lines = {line: c.order(line) for line in ("stop it", "@media rules first", "/undo alpha", "alpha @beta")}
+        errors = {}
+        for line in ("/stop nobody", "@alpha"):
+            try:
+                c.order(line)
+            except ValueError as exc:
+                errors[line] = str(exc)
+        self.check("orders: other lines are for the agent; a wrong name or a missing message is said",
+                   set(lines.values()) == {None} and errors == {
+                       "/stop nobody": "No agent at work is called nobody: there are alpha, alpine, beta.",
+                       "@alpha": "Write the message after the name: @alpha …"}, repr((lines, errors)))
+        told = c.order("@alpha also read the docs")
+        gates["alpha"].set()
+        until(lambda: any(text(m).startswith("[Subagent alpha ") for m in router.calls["investigate"][-1]))
+        seen, calls = router.calls["find alpha"][-1], router.calls["investigate"]
+        self.check("orders: @name writes to that subagent, which cannot end before it read the message",
+                   told == ("message", ["alpha"], "also read the docs") and len(router.calls["find alpha"]) == 3
+                   and text(seen[-1]) == "[Suggestion from user] also read the docs"
+                   and text(seen[-2]).startswith("Not accepted yet: a new message for you follows.")
+                   and not any("also read" in text(m) for key in ("find alpine", "find beta")
+                               for m in router.calls[key][-1]), repr([text(m) for m in seen]))
+        self.check("orders: its report says what the user told it, and the state of the others follows",
+                   text(calls[-1][-2]) == "[Subagent alpha (complete, 3 steps) reports]\n[The user told it while it "
+                   "worked: also read the docs]\ndocs checked"
+                   and re.fullmatch(r"\[Subagents at work\]\n- alpine: step 2 of 80, [\d.]+s, now: thinking\n"
+                                    r"- beta: step 2 of 80, [\d.]+s, now: thinking", text(calls[-1][-1])) is not None,
+                   repr([text(m) for m in calls[-1][-2:]]))
+        read = [aic._swarm_line(p) for k, p in c.sink.events if k == "SWARM" and p.get("from")]
+        self.check("orders: the user sees that it was read", read == [("↳ alpha read your message", "dim")], repr(read))
+        c.order("/pause alpine")
+        gates["alpine"].set()
+        kid = c.named("alpine")[0]
+        held = until(lambda: any(k == "SWARM" and p.get("phase") == "paused" for k, p in c.sink.events))
+        time.sleep(0.2)
+        self.check("orders: /pause NAME holds that one after its step, not the agent nor the others",
+                   held and len(router.calls["find alpine"]) == 2 and kid.paused and not c.paused
+                   and not c.named("beta")[0].paused and "- alpine: step 2 of 80" in c._team_state()
+                   and "paused by the user" in c._team_state(), c._team_state())
+        c._control({"name": "alpine", "action": "pause"})  # (no way around it)
+        refused = c._control({"name": "alpine", "action": "resume"})
+        self.check("orders: the agent cannot resume what the user paused",
+                   refused == "Not done: the user paused alpine, and resumes it when they want." and kid.paused,
+                   refused)
+        c.pause()
+        c.pause(False)
+        resumed = until(lambda: len(router.calls["find alpine"]) > 2)
+        self.check("orders: the agent's own resume lets it go on too", resumed and not kid.paused)
+        c.order("/stop @alpine, beta")
+        gates["beta"].set()
+        runner.join(10)
+        reports = [text(m).split("\n")[0] for m in c.conversation_history if text(m).startswith("[Subagent ")]
+        self.check("orders: /stop NAME ends it at once; the agent goes on, and its report says who stopped it",
+                   c.final_summary == "all in" and len(reports) == 3 and re.match(
+                       r"\[Subagent alpine \(stopped by the user, \d+ steps?\) reports\]", sorted(reports)[1])
+                   and any(text(m).startswith("[Subagent beta (stopped by the user, 2 steps) reports]\n[The user does "
+                                              "not want this work: do not start it again unless they ask.]\n")
+                           for m in c.conversation_history), repr(reports))
+        ends = [aic._swarm_line(p)[0] for k, p in c.sink.events if k == "SWARM" and p["event"] == "END"]
+        self.check("orders: to the user it is \"stopped by you\"",
+                   any(line.startswith("[subagent beta] stopped by you after 2 steps in ") for line in ends),
+                   repr(ends))
+
+        # the agent's own orders
+        heard = threading.Event()
+
+        def endless(msgs):
+            if any(text(m) == "[Message from your caller] only src/" for m in msgs):
+                heard.set()
+            return self._call("execute_bash", {"command": "sleep 0.02"})
+        script = [lambda: [spawn(0, "worker", "endless work"), fake_openai.usage_chunk(1, 1)],
+                  lambda: self._call("control_subagent", {"name": "worker", "message": "only src/"}, id="tell"),
+                  lambda: heard.wait(10) and self._call("control_subagent", {"name": "helper", "action": "stop"},
+                                                        id="who"),
+                  lambda: self._call("control_subagent", {"name": "all", "action": "restart"}, id="what"),
+                  lambda: self._call("control_subagent", {"name": "all", "action": "pause"}, id="hold"),
+                  lambda: self._done("Waiting."),
+                  lambda: self._call("control_subagent", {"name": "all", "action": "stop"}, id="stop"),
+                  lambda: self._call("task_complete", {"summary": "stopped it"}, id="end")]
+        router = Router({"boss task": lambda msgs: script.pop(0)(), "endless work": endless})
+        c = self.make_commander(subagents=True, max_steps=2000)
+        c.client, c.task_summary_enabled = router, False
+        status = c.run("boss task")
+        msgs = c.conversation_history
+        results = {m["tool_call_id"]: m["content"] for m in msgs if m["role"] == "tool"}
+        self.check("orders: the agent writes to a subagent (the action may be left out)",
+                   heard.is_set() and results.get("tell") == "Sent: worker will read it at the next step.",
+                   repr(results))
+        self.check("orders: a wrong name or action is an error that says what there is",
+                   results.get("who", "").startswith("Not done: no subagent at work is called helper ")
+                   and results["who"].endswith("At work: worker.") and results.get("what", "").startswith(
+                       "ERROR: control_subagent needs an 'action' (message, stop, pause, resume)"), repr(results))
+        note = next((text(m) for m in msgs if text(m).startswith("[SYSTEM NOTE]")), "")
+        self.check("orders: waiting for subagents that it paused itself gets a note, not an endless wait",
+                   results.get("hold", "").startswith("Paused worker") and note.startswith(
+                       "[SYSTEM NOTE] You paused every subagent at work (worker), so no report will come"), note)
+        at = next((i for i, m in enumerate(msgs) if m.get("tool_call_id") == "stop"), -2)
+        self.check("orders: the agent stops them all; the report is there at its next step, and it can finish",
+                   status == "complete" and c.final_summary == "stopped it" and results.get("stop", "").startswith(
+                       "Stopped worker: ") and re.match(r"\[Subagent worker \(stopped by you, \d+ steps?\) reports\]",
+                                                        text(msgs[at + 1])) is not None, repr(msgs[at + 1:at + 2]))
+        log = [p["text"] for k, p in c.sink.events if k == "LOG" and p["text"].startswith("[agent → ")]
+        self.check("orders: the user sees the agent's orders",
+                   log == ["[agent → worker] only src/", "[agent → worker] pause", "[agent → worker] stop"], repr(log))
+        tools = [t["function"]["name"] for t in c._tools()]
+        self.check("orders: control_subagent comes with spawn_subagent, not without",
+                   "control_subagent" in tools and "control_subagent" not in json.dumps(self.make_commander()._tools()))
+
+        # it paused them all and only waits: told once, then it waits for the user, or they go on if nobody can write
+        for listens in (True, False):
+            paused = threading.Event()
+
+            def worker(msgs):
+                if any(m["role"] == "assistant" for m in msgs):
+                    return self._call("task_complete", {"summary": "went on"})
+                paused.wait(10)
+                return self._call("execute_bash", {"command": "true"})
+
+            def boss(msgs):
+                last = text(msgs[-1])
+                if len(msgs) == 2:
+                    return [spawn(0, "worker", "held work"), fake_openai.usage_chunk(1, 1)]
+                if last.startswith("Subagent worker started"):
+                    return self._call("control_subagent", {"name": "worker", "action": "pause"})
+                paused.set()
+                if any("go on now" in text(m) for m in msgs[-2:]):
+                    return self._call("control_subagent", {"name": "worker", "action": "resume"})
+                if any(text(m).startswith("[Subagent worker (complete") for m in msgs):
+                    return self._call("task_complete", {"summary": "all in"})
+                return self._done("They are paused.")
+            router = Router({"hold them": boss, "held work": worker})
+            c = self.make_commander(subagents=True, max_steps=30)
+            c.client, c.task_summary_enabled, c.sink.listens = router, False, lambda listens=listens: listens
+            runner = threading.Thread(target=c.run, args=("hold them",), daemon=True)
+            runner.start()
+            if listens:
+                until(lambda: len(router.calls["hold them"]) >= 4)
+                time.sleep(0.5)
+                quiet = len(router.calls["hold them"]) == 4 and runner.is_alive() and c.named("worker")[0].paused
+                c.inject_suggestion("go on now")
+            runner.join(10)
+            notes = [text(m) for m in c.conversation_history if text(m).startswith("[SYSTEM NOTE] You paused")]
+            self.check("orders: held by the agent, " + ("it waits for the user, without asking the model on and on"
+                                                        if listens else "they go on if nobody could end the wait"),
+                       c.final_summary == "all in" and len(notes) == 1 and (quiet if listens else True)
+                       and ("wait for the user" in notes[0]) == listens,
+                       repr((len(router.calls["hold them"]), c.final_summary, notes[:2])))
+            c.request_stop()
+            runner.join(10)
+
+        # what comes too late to be read is in the report
+        c = self.make_commander(subagents=True)
+        kid = c._new_subagent("kid", False)
+        c._subagents.append(kid)
+        c.direct("message", [kid], "and the tests", "you")
+        c.direct("message", [kid], "and the docs")
+        c._subagent_runs["kid"] = threading.current_thread()
+        kid.run = lambda task: "complete"
+        report = c._subagent(kid, "t", 1)
+        self.check("orders: messages it never read are in its report", report == (
+            "[Subagent kid (complete, 0 steps) reports]\n[It ended before it read your message: and the tests]\n"
+            "[It ended before it read this message from the user: and the docs]\n(no report)"), report)
+
+        # approvals
+        c = self.make_commander(subagents=True)
+        events = queue.Queue()
+        c.sink = sink = aic.TUISink(events, c.stop_event)
+        c.auto_approve = False
+        kids = [c._new_subagent(name, False) for name in ("one", "two")]
+        c._subagents += kids
+        answers, threads = {}, []
+        for kid, command in zip(kids, ("rm -rf build", "ls")):
+            threads.append(threading.Thread(target=lambda kid=kid, command=command: answers.update(
+                {kid.name: kid.get_user_confirmation(command)}), daemon=True))
+            threads[-1].start()
+            time.sleep(0.1)
+        first = events.get(timeout=5)["payload"]
+        c.order("/stop one")
+        gone, second = events.get(timeout=5), events.get(timeout=5)
+        threads[0].join(5)
+        sink.resolve_approval(True, request=first["request"])  # (the user's key met a dialog about to close)
+        time.sleep(0.3)
+        self.check("orders: a stopped subagent's approval is withdrawn, the next one asks",
+                   answers == {"one": (False, None)} and first["command"] == "rm -rf build"
+                   and gone["kind"] == "WITHDRAWN" and gone["payload"]["request"] is first["request"]
+                   and second["kind"] == "APPROVAL_REQUEST" and second["payload"]["agent"] == "two",
+                   repr((answers, gone, second)))
+        sink.resolve_approval(True)
+        threads[1].join(5)
+        self.check("orders: a late answer to it approves nobody else's command, its own does",
+                   answers["two"] == (True, None), repr(answers))
+
+    def test_nogui_orders(self):
+        """--nogui: @name, /stop, /pause and /resume typed while the agent works, also at an open approval."""
+        def until(cond, timeout=5.0):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and not cond():
+                time.sleep(0.01)
+            return cond()
+        c = self.make_commander(subagents=True)
+        r, w = os.pipe()
+        saved, sys.stdin = sys.stdin, os.fdopen(r, "r", closefd=False)
+        try:
+            router = aic._start_steering(argparse.Namespace(steer=True, no_approver=False), c, c.sink)
+        finally:
+            sys.stdin = saved
+        kid = c._new_subagent("kid", False)
+        c._subagents.append(kid)
+
+        def typed(line, kind="LOG"):
+            """The event *line* gives."""
+            before = len(c.sink.events)
+            os.write(w, line.encode() + b"\n")
+            until(lambda: any(e[0] == kind for e in c.sink.events[before:]))
+            return next((e[1] for e in c.sink.events[before:] if e[0] == kind), {})
+        told = typed("@kid look in src", "SUGGESTION_QUEUED")
+        self.check("nogui orders: @name writes to that subagent, not to the agent",
+                   told == {"text": "look in src", "to": ["kid"]} and kid._mail == [("the user", "look in src")]
+                   and c.suggestion_queue.empty(), repr((told, kid._mail)))
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            sink = aic.ConsoleSink()
+            sink.emit("SUGGESTION_QUEUED", told)
+            sink.emit("SUGGESTION_QUEUED", {"text": "x"})
+        self.check("nogui orders: the console says who reads it", shown.getvalue() == (
+            "↳ queued: kid reads it at its next step\n↳ queued: the agent reads it at its next step\n"),
+                   shown.getvalue())
+        paused = typed("/pause kid"), kid.paused, c.paused
+        resumed = typed("/resume kid"), kid.paused
+        self.check("nogui orders: /pause and /resume NAME act on it alone",
+                   paused == ({"text": "[STEER] Pausing kid after the current step… (/resume kid to go on)",
+                               "style": "yellow"}, True, False) and resumed[1] is False, repr((paused, resumed)))
+        wrong = typed("/stop kit")
+        self.check("nogui orders: a wrong name is said", wrong.get("text") ==
+                   "[STEER] No agent at work is called kit: there is kid.", repr(wrong))
+        got = []
+        asked = threading.Thread(target=lambda: got.append(router.answer(kid.stop_event)), daemon=True)
+        asked.start()
+        until(lambda: router._slot is not None)
+        typed("/pause")
+        waits = c.paused and kid.paused and asked.is_alive()
+        typed("/stop kid")
+        asked.join(5)
+        self.check("nogui orders: they work while an approval is open, which a stop withdraws",
+                   waits and got == [""] and kid.stop_event.is_set() and kid.stopped_by == "the user"
+                   and not c.stop_event.is_set(), repr((waits, got)))
+        c._subagents[:] = kids = [c._new_subagent(name, False) for name in ("mine", "yours")]
+        c.pause(False)
+        c.direct("pause", kids[:1], by="you")
+        typed("/pause yours")
+        os.close(w)
+        self.check("nogui orders: what the user paused goes on once nobody can type /resume",
+                   until(lambda: not kids[1].paused) and kids[0].paused)
+        os.close(r)
+        r, w = os.pipe()
+        sink = aic.ConsoleSink()
+        c = self.make_commander(plan_mode=True)
+        c.sink, c.auto_approve = sink, False
+        sink.router = aic._InputRouter(r, c.order)
+        with contextlib.redirect_stdout(io.StringIO()):
+            asked = threading.Thread(target=lambda: got.append(c._present_plan({"plan": "1. Do it."}, [])), daemon=True)
+            asked.start()
+            until(lambda: sink.router._slot is not None)
+            os.write(w, b"/stop\n")
+            asked.join(5)
+        self.check("nogui orders: /stop alone stops the agent, also while its plan waits for an answer",
+                   c.stop_event.is_set() and got[1:] == [("No answer: the user stopped the agent.", False)], repr(got))
+        os.close(w)
+        until(lambda: sink.router._closed)
+        os.close(r)
+
+    def test_swarm_orders(self):
+        """What the user types while a swarm runs is on its chat at once (it wakes wait_for_team), @name text only
+        for that agent and the orchestrator; /stop NAME and stop_agent end a member; the orchestrator cannot
+        finish over a message it has not read, and one that comes too late goes back to the user."""
+        import tempfile
+        import types
+        project = tempfile.mkdtemp()
+        main = self.make_commander()
+        main.cwd = main.start_cwd = project
+
+        def call(tool, /, **args):
+            return self._call(tool, args, id=f"{tool}-{time.monotonic_ns()}")
+
+        def later(act, after=0.3):
+            threading.Timer(after, act).start()
+        started, waits, joined = time.monotonic(), [], threading.Event()
+
+        def orchestrator(msgs):
+            turn = sum(m["role"] == "assistant" for m in msgs)
+            if turn < 2:
+                return call("spawn_agent", name=f"dev-{turn + 1}", system_prompt="You are a developer.", task="Work.")
+            if turn == 2:
+                later(lambda: (main.inject_suggestion("hurry up\nplease"), main.order("@dev-1 only the tests")))
+                waits.append(time.monotonic())
+                return call("wait_for_team", seconds=60)
+            if turn == 3:
+                waits.append(time.monotonic())
+                joined.wait(10)
+                return call("stop_agent", name="dev-2")
+            if turn == 4:
+                later(lambda: main.order("/stop dev-1"))
+                return call("wait_for_team", seconds=60)
+            if turn == 5 and main.team().get("dev-1"):  # (its chat notice may come before it has ended)
+                time.sleep(0.5)
+            if turn == 5:
+                main.inject_suggestion("one more thing")
+                return call("task_complete", summary="early")
+            if turn == 6:
+                main.swarm.members["orchestrator"]["agent"].finish_check = None
+                main.inject_suggestion("too late")
+            return call("task_complete", summary="the answer")
+
+        def member(name, msgs):
+            heard = " ".join(str(m.get("content")) for m in msgs)
+            told[name] = heard
+            if "only the tests" in told.get("dev-1", "") and "hurry up" in told.get("dev-2", ""):
+                joined.set()
+            return call("execute_bash", command="sleep 0.05")
+        told = {}
+
+        class Team:
+            def __init__(self):
+                self.chat = types.SimpleNamespace(completions=self)
+
+            def create(self, **params):
+                msgs = params["messages"]
+                name = re.search(r"\*\*Swarm:\*\* you are (\S+),", msgs[0]["content"])
+                return iter(member(name[1], msgs) if name else orchestrator(msgs))
+        main.client, main.max_steps = Team(), 2000
+        try:
+            status = main.run_swarm("build it", 3, 250)
+            chat = open(main.swarm.channel, encoding="utf-8").read()
+            orch = main.swarm.members["orchestrator"]["agent"]
+            results = [m["content"] for m in orch.conversation_history if m.get("role") == "tool"]
+        finally:
+            shutil.rmtree(project, ignore_errors=True)
+        self.check("swarm orders: a message of the user's ends the orchestrator's wait at once",
+                   len(waits) == 2 and waits[1] - waits[0] < 5 and "user: hurry up\n  please" in results[2],
+                   repr((waits, results[2:3])))
+        self.check("swarm orders: everyone reads it; one that starts with @name, only that agent",
+                   all("user: hurry up" in told[name] for name in ("dev-1", "dev-2"))
+                   and "user: @dev-1 only the tests" in told["dev-1"] and "only the tests" not in told["dev-2"]
+                   and "user: @dev-1 only the tests" in chat, chat)
+        self.check("swarm orders: the orchestrator stops an agent, the user another one",
+                   results[3] == "Stopped dev-2: what was made is in the workspace."
+                   and "dev-2: [finished: stopped by the orchestrator]" in chat
+                   and "dev-1: [finished: stopped by the user]" in chat, repr((results[3], chat)))
+        self.check("swarm orders: it cannot finish before it read the user's last message",
+                   results[5].startswith("Not accepted yet: the user has just written on the chat")
+                   and any("user: one more thing" in str(m.get("content")) for m in orch.conversation_history),
+                   repr(results[4:]))
+        self.check("swarm orders: a message that came too late goes back to the user",
+                   status == "complete" and main.final_summary == "the answer"
+                   and main.take_suggestions() == ["too late"], repr((status, main.final_summary)))
+        swarm = main.swarm  # (its members, by name: dev-1 and dev-2)
+        got = {line: [name for name in ("orchestrator", "dev-1", "dev-2") if swarm._for(name, ["user: " + line])[0]]
+               for line in ("@dev-1 only you", "ask dev-1 first", "hello @dev-1", "@media rules matter", "@all stop")}
+        self.check("swarm orders: only a message that starts with an agent's @name is kept from the others",
+                   got.pop("@dev-1 only you") == ["orchestrator", "dev-1"]
+                   and all(names == ["orchestrator", "dev-1", "dev-2"] for names in got.values()), repr(got))
+        self.check("swarm orders: only the orchestrator has stop_agent",
+                   "stop_agent" in json.dumps(orch._tools())
+                   and "stop_agent" not in json.dumps(main.swarm.members["dev-1"]["agent"]._tools()))
+
+    def test_tui_orders(self):
+        """The TUI: @name text and /stop, /pause, /resume NAME for subagents and swarm agents at work, completed
+        with Tab; the panes' buttons do the same; the approval of a subagent that is stopped closes."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui orders: skipped (textual missing)", True)
+            return
+        import asyncio
+        import tempfile
+        import types
+        args = argparse.Namespace(
+            api_base="http://localhost:1/v1", model="test-model", api_key="test-key", auto_approve=True,
+            no_thinking=False, timeout=30, max_prompt_len=80000, max_output_bytes=10240, max_steps=1000,
+            debug=False, compress_alg="truncate", compress_target=0.4, fast=False, reasoning_effort=None,
+            request=[], session_file="", instance_number=1, session_msg="[SESSION] off",
+            sandbox_enabled=False, sandbox_msg="[SANDBOX] off", sandbox_write_dir=os.getcwd(),
+            loop="", max_iterations=10, verify="", confirm_reads=True)
+        gates = {name: threading.Event() for name in ("alpha", "beta", "gamma", "stop gamma", "swarm")}
+
+        def text(m):
+            return aic._content_text(m["content"])
+
+        def spawn(*names):
+            return [*(fake_openai.tool_call_chunk(i, id=f"s-{name}", name="spawn_subagent",
+                                                  arguments=json.dumps({"name": name, "task": f"find {name}"}))
+                      for i, name in enumerate(names)), fake_openai.usage_chunk(1, 1)]
+
+        def main(msgs):
+            reports = sum(text(m).startswith("[Subagent ") for m in msgs)
+            if len(msgs) == 2:
+                return spawn("alpha", "beta")
+            if reports < 2:
+                return self._done("Waiting.")
+            if not any(m.get("tool_call_id") == "s-gamma" for m in msgs):
+                gates["gamma"].wait(20)
+                return spawn("gamma")
+            if reports < 3:
+                gates["stop gamma"].wait(20)
+                return self._call("control_subagent", {"name": "gamma", "action": "stop"}, id="stop")
+            return self._call("task_complete", {"summary": "all in"}, id="end")
+
+        def sub(name):
+            def turn(msgs):
+                if sum(m["role"] == "assistant" for m in msgs) == 1:
+                    gates[name].wait(20)
+                if any("read the docs" in text(m) for m in msgs):
+                    return self._call("task_complete", {"summary": "docs read"})
+                return self._call("execute_bash", {"command": "sleep 0.05"})
+            return turn
+        turns = {"investigate": main, **{f"find {name}": sub(name) for name in ("alpha", "beta", "gamma")}}
+
+        class Router:
+            def __init__(self):
+                self.chat = types.SimpleNamespace(completions=self)
+
+            def create(self, **params):
+                first = next(text(m) for m in params["messages"] if m["role"] == "user")
+                return iter(next(turn for key, turn in turns.items() if key in first)(params["messages"]))
+
+        async def until(pilot, condition, timeout=10):
+            end = time.monotonic() + timeout
+            while not condition() and time.monotonic() < end:
+                await pilot.pause(0.05)
+            return condition()
+
+        async def scenario(tmp):
+            app = aic.CommanderApp(args, aic.PromptHistory(None))
+            r = {}
+            async with app.run_test(size=(140, 36)) as pilot:
+                await pilot.pause(0.2)
+                tab, prompt = app.tab, app.prompt
+                pane, log = tab.subagent_pane, tab.agent_log
+                tab.agent.client, tab.agent.task_summary_enabled = Router(), False
+
+                async def button(widget, label):
+                    """Click the button *label* of the row of them in *widget*."""
+                    lines = widget.content.plain.split("\n")
+                    y = next(i for i, line in enumerate(lines) if " message " in line)
+                    await pilot.click(widget, offset=(lines[y].index(f" {label} ") + 1, y))
+                    await pilot.pause(0.05)
+                await pilot.press(*"investigate", "enter")
+                await until(pilot, lambda: len(tab.subs) == 2 and all(s["steps"] == 2 for s in tab.subs.values()))
+                await pilot.press(*"@alp")
+                await pilot.pause(0.05)
+                hint = prompt.border_subtitle
+                await pilot.press("tab")
+                completed = prompt.text
+                await pilot.press(*"read the docs")
+                await pilot.pause(0.05)
+                r["Tab completes a subagent's name after @"] = (
+                    hint == "Tab completes: @alpha" and completed == "@alpha "
+                    and prompt.border_subtitle == "Enter sends it to alpha")
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                shown = log.plain_text
+                r["the message shows with whom it is for"] = (
+                    "You → alpha · " in shown and "    read the docs" in shown
+                    and "↳ queued: alpha reads it at its next step" in shown and prompt.text == "")
+                await pilot.press(*"/pause ")
+                await pilot.pause(0.05)
+                hint = prompt.border_subtitle
+                await pilot.press("b", "tab", "enter")
+                await pilot.pause(0.6)
+                r["/pause NAME (completed too): marked in the tree while its step goes on"] = (
+                    hint == "Tab completes: alpha beta all"
+                    and "⏸ beta · step 2" in pane.query_one(".rows").content.plain
+                    and "pausing after this step" in pane.query_one(".rows").content.plain
+                    and "Pausing beta after the current step" in log.plain_text)
+                gates["beta"].set()
+                await until(pilot, lambda: tab.subs[2]["doing"] == "paused")
+                await until(pilot, lambda: "1 paused" in app._last_status)
+                r["then held; the status line counts it"] = (
+                    "2 of 2 running, 1 paused" in app._last_status and tab.subs[2]["steps"] == 2)
+                await pilot.click(pane.query_one(".rows"), offset=(8, 2))
+                await pilot.pause(0.1)
+                orders = pane.query_one(".orders")
+                r["buttons for the selected one"] = orders.content.plain.split() == [
+                    "message", "resume", "stop", "stop", "all"]
+                await button(orders, "message")
+                r["message: the prompt addresses it"] = prompt.text == "@beta " and app.focused is prompt
+                await pilot.click(pane.query_one(".rows"), offset=(8, 1))
+                await pilot.press("enter")
+                r["Enter in the tree too, instead of the other"] = prompt.text == "@alpha " and app.focused is prompt
+                prompt.set_text("")
+                await pilot.click(pane.query_one(".rows"), offset=(8, 2))
+                await pilot.pause(0.1)
+                await button(orders, "resume")
+                r["resume: it goes on"] = await until(pilot, lambda: tab.subs[2]["steps"] > 3)
+                await button(orders, "stop")
+                r["stop: it ends, by you, and has no buttons; the others go on"] = await until(
+                    pilot, lambda: "[subagent beta] stopped by you after " in log.plain_text and not orders.display
+                ) and tab.subs[2]["state"] == "stopped" and tab.subs[1]["state"] == "running"
+                await pilot.press(*"/stop nobody", "enter")
+                await pilot.pause(0.1)
+                r["a wrong name is said, the line comes back to correct it"] = (
+                    "No agent at work is called nobody: there is alpha." in log.plain_text
+                    and prompt.text == "/stop nobody")
+                prompt.set_text("")
+                gates["alpha"].set()
+                r["the log says when it read the message"] = await until(
+                    pilot, lambda: "↳ alpha read your message" in log.plain_text)
+                app._set_auto_approve(False, tab)
+                gates["gamma"].set()
+                asked = await until(pilot, lambda: type(app.screen).__name__ == "ApprovalScreen")
+                gates["stop gamma"].set()
+                r["the agent stops one that waits for approval: its dialog closes"] = asked and await until(
+                    pilot, lambda: type(app.screen).__name__ != "ApprovalScreen" and not tab.busy())
+                await pilot.pause(0.1)
+                shown = log.plain_text
+                r["the log has the agent's order and who ended it"] = (
+                    "[agent → gamma] stop" in shown and "[subagent gamma] stopped by the agent after " in shown
+                    and tab.pending_approval is None and tab.agent.final_summary == "all in")
+
+                r["a stop on purpose is no error"] = not any("[STOP]" in line for line in shown.splitlines())
+                tab.redraw()  # (as when the conversation is reopened)
+                shown = log.plain_text
+                r["reopened: the reports in folds, not as if the user had typed them"] = (
+                    "Subagent gamma (stopped by the agent, 1 step" in shown
+                    and "Subagent beta (stopped by you, " in shown
+                    and "[Subagents at work]" not in shown and shown.count("You") == 1)
+
+                # a swarm's team
+                tab.agent.cwd = tab.agent.start_cwd = tmp
+                swarm = aic.Swarm(tab.agent, 3, 600, "t")
+                for name in ("orchestrator", "dev-1", "dev-2"):
+                    swarm._agent(name, f"the role of {name}", "")
+                tab.agent.swarm, tab.swarm_used = swarm, True
+                tab.thread = threading.Thread(target=gates["swarm"].wait, args=(20,), daemon=True)
+                tab.thread.start()
+                app.show_pane("swarm")
+                await pilot.pause(0.6)
+                team = tab.swarm_pane.query_one(".team")
+                rows = team.content.plain.split("\n")
+                r["swarm: the team in rows, buttons for the selected one"] = (
+                    len(rows) == 5 and "Team · 2 of 2 working" in rows[0] and "● orchestrator · step 0" in rows[1]
+                    and "● dev-2 · step 0 · the role of dev-2" in rows[3]
+                    and rows[4].split() == ["message", "pause", "stop", "all"])
+                app.prompt.focus()
+                await pilot.press(*"hello all", "enter", *"@dev-1 only the tests", "enter")
+                await pilot.pause(0.6)
+                chat, shown = "\n".join(swarm.transcript()), log.plain_text
+                r["swarm: what is typed is on the chat at once, once in the log"] = (
+                    chat == "user: hello all\nuser: @dev-1 only the tests" and shown.count("hello all") == 1
+                    and "You → the team · " in shown and "You → dev-1 · " in shown
+                    and "hello all" in tab.swarm_pane.query_one(".body").content.plain)
+                await pilot.click(team, offset=(8, 3))
+                await pilot.pause(0.1)
+                await button(team, "pause")
+                await pilot.pause(0.1)
+                held = swarm.members["dev-2"]["agent"].paused and "⏸ dev-2 · step 0 · paused" in team.content.plain
+                await button(team, "stop")
+                r["swarm: a click selects an agent, its buttons pause and stop it alone"] = (
+                    held and swarm.members["dev-2"]["agent"].stopped_by == "the user"
+                    and not swarm.members["dev-1"]["agent"].paused
+                    and list(tab.agent.team()) == ["orchestrator", "dev-1"])
+                gates["swarm"].set()
+                await until(pilot, lambda: not tab.busy())
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                results = asyncio.run(scenario(tmp))
+        finally:
+            for gate in gates.values():
+                gate.set()
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+        for name, ok in results.items():
+            self.check(f"tui orders: {name}", ok, repr(results) if not ok else "")
 
     def test_skills(self):
         """Skills: SKILL.md folders in .agents/skills and .claude/skills (the project's, then ~/) are listed
@@ -6867,6 +7532,7 @@ def main():
     runner.test_tui_undo()
     runner.test_tui_sessions()
     runner.test_tui_saved_tabs()
+    runner.test_tui_typed_early()
     runner.test_mcp_programs()
     runner.test_mcp_http()
     runner.test_mcp_calls()
@@ -6916,10 +7582,14 @@ def main():
     runner.test_plan_mode()
     runner.test_images()
     runner.test_subagents()
+    runner.test_orders()
+    runner.test_nogui_orders()
+    runner.test_swarm_orders()
     runner.test_skills()
     runner.test_context_window()
     runner.test_tui_plan_subagents_skills()
     runner.test_tui_subagents()
+    runner.test_tui_orders()
 
     if not args.skip_live:
         print("\n=== Live integration tests (network) ===")

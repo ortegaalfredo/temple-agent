@@ -1,6 +1,36 @@
 Temple Agent changelog
 ======================
 
+3.5.0
+-----
+
+- You can reach each subagent, and each agent of a swarm, while it works:
+  "@NAME text" writes to one, /stop NAME ends one, /pause NAME and
+  /resume NAME hold it and let it go on. They take several names, or all, and
+  Tab completes the names. Before, you could only write to the agent that had
+  started them, and /stop and /pause acted on everything. The Subagents and
+  Swarm tabs have buttons for the same, for the agent selected there.
+- What a subagent that you stop has found so far still reaches the agent,
+  marked as stopped by you, and the agent is told not to start that work
+  again. If it was waiting for your approval, the dialog closes.
+- The agent can write to its subagents, stop, pause and resume them too (the
+  tool control_subagent), for example to stop the others once one of them has
+  found the answer: with each report it is told what the others are doing. It
+  cannot resume one that you paused. A swarm's orchestrator can stop the
+  agents of its team.
+- What you type while a swarm runs is on the team's chat at once, and the
+  swarm cannot finish before the orchestrator has read it. Before, it waited
+  for the orchestrator's next step, for minutes at times. A line that starts
+  with @NAME goes only to that agent and the orchestrator.
+- --nogui: /stop, /pause and /resume work while you steer, also at an open
+  prompt and while a command runs. With --json, SUGGESTION_QUEUED names the
+  agents a message is for (to), and a subagent's END event who stopped it
+  (by).
+- A conversation that is opened again shows the reports of its subagents
+  folded; before, they looked like messages that you had typed.
+- Fixed: a key typed right after the start, or F1 while choosing the model,
+  ended the program.
+
 3.4.1
 -----
 

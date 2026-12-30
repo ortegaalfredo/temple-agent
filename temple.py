@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.4.1"
+__version__ = "3.5.0"
 
 import argparse
 import asyncio
@@ -1236,8 +1236,17 @@ class EventSink:
     TASK_TITLE, TODO (the task list: items), CHANGES (a file the agent changed:
     path, count), QUESTION (the model asks the user: text), RESULT (the request's
     result: text, source, complete), SUGGESTION_QUEUED (--nogui steering: a line
-    typed for the agent's next step: text), SYSTEM and SHUTDOWN.
+    typed for the agent's next step: text; to: the subagents or swarm agents it is
+    for), WITHDRAWN (TUI: the open question needs no answer, its agent was stopped),
+    SYSTEM and SHUTDOWN.
     """
+
+    asker: threading.Event | None = None  # the stop event of the agent whose question is open (see ask_for)
+    router: _InputRouter | None = None  # --nogui steering: what the user types comes from it, answers too
+
+    def listens(self) -> bool:
+        """Whether the user can write to the agent while it works."""
+        return self.router is not None and not self.router._closed
 
     def emit(self, kind: str, payload: dict):
         raise NotImplementedError
@@ -1250,6 +1259,20 @@ class EventSink:
         """Put the model's *question* to the user and wait for the answer ("": none)."""
         return ""
 
+    def ask_for(self, agent: TempleAgent, lock: threading.Lock, ask: collections.abc.Callable[[], str]) -> str:
+        """The answer to *agent*'s question, which *ask* puts with confirm() or ask(), one at a time (*lock*).
+        Once the agent is stopped its question is withdrawn: "", whatever is answered."""
+        while not lock.acquire(timeout=0.2):
+            if agent.stop_event.is_set():
+                return ""
+        self.asker = agent.stop_event
+        try:
+            answer = "" if agent.stop_event.is_set() else ask()
+            return "" if agent.stop_event.is_set() else answer
+        finally:
+            self.asker = None
+            lock.release()
+
     def close(self):
         pass
 
@@ -1259,29 +1282,35 @@ class _InputRouter:
     and routes each line. While an approval or a question waits, the line answers it;
     while a command runs (from a terminal), it goes to the command, as typed keys always
     did; otherwise it steers the agent at its next step (on_steer). A line starting
-    with /steer always steers. The descriptor is read directly (a read blocked in
-    sys.stdin would hold its lock at exit), and only while the process is in the
-    terminal's foreground (a read from the background stops it with SIGTTIN)."""
+    with /steer always steers, and so do /stop, /pause and /resume. The descriptor is
+    read directly (a read blocked in sys.stdin would hold its lock at exit), and only
+    while the process is in the terminal's foreground (a read from the background
+    stops it with SIGTTIN)."""
 
     STEER = "/steer"
 
     def __init__(self, fd: int, on_steer):
         self.fd, self.on_steer, self.tty = fd, on_steer, os.isatty(fd)
+        self.on_close = lambda: None  # the input ended: nobody types any more
         self._forward: int | None = None  # the running command's terminal (attach)
         self._lock = threading.Lock()
         self._slot: queue.Queue | None = None  # the open prompt's answer
         self._closed = False
         threading.Thread(target=self._read, name="steer-input", daemon=True).start()
 
-    def answer(self) -> str:
-        """The next line, as the answer to a prompt; EOFError once the input is closed."""
+    def answer(self, stop: threading.Event | None = None) -> str:
+        """The next line, as the answer to a prompt ("" once *stop* is set); EOFError once the input is closed."""
         slot: queue.Queue = queue.Queue()
         with self._lock:
             if self._closed:
                 raise EOFError
             self._slot = slot
+        line: str | None = ""
         try:
-            line = slot.get()
+            while not (stop and stop.is_set()):
+                with contextlib.suppress(queue.Empty):
+                    line = slot.get(timeout=0.2 if stop else None)
+                    break
         finally:
             with self._lock:
                 self._slot = None
@@ -1325,15 +1354,17 @@ class _InputRouter:
             self._closed, slot = True, self._slot
         if slot is not None:
             slot.put(None)
+        self.on_close()
 
     def _route(self, line: str) -> None:
         word, _, rest = line.strip().partition(" ")
         steer = word == self.STEER
+        always = steer or word.lower() in _USER_ORDERS
         with self._lock:
-            slot = None if steer else self._slot
+            slot = None if always else self._slot
             if slot is not None:
                 self._slot = None
-            elif not steer and self._forward is not None:
+            elif not always and self._forward is not None:
                 with contextlib.suppress(OSError):  # (non-blocking: a full buffer drops the line)
                     os.write(self._forward, (line + "\n").encode())
                 return
@@ -1360,13 +1391,33 @@ def _one_line(text: Any, most: int = 200) -> str:
     return text if len(text) <= most else text[:most - 1] + "…"
 
 
+def _slug(text: Any) -> str:
+    """*text* as an agent's name: its words, joined by dashes."""
+    return "-".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))[:30]
+
+
+# What the user (typing these) and an agent (control_subagent) can have the agents at work do
+_USER_ORDERS = {"/stop": "stop", "/pause": "pause", "/resume": "resume", "/unpause": "resume"}
+
+
+def _order_line(action: str, names: list[str]) -> str:
+    """What the user is told of an order they gave: one of _USER_ORDERS', or a message."""
+    who, one = ", ".join(names) or "the agent", len(names) < 2
+    return {"stop": f"Stopping {who}…", "resume": f"Resuming {who}.",
+            "pause": f"Pausing {who} after the current step… (/resume{' ' * bool(names) + ' '.join(names)} to go on)",
+            "message": f"↳ queued: {who} {'reads it at its' if one else 'read it at their'} next step"}[action]
+
+
 def _swarm_line(p: dict) -> tuple[str, str] | None:
     """A SWARM event worth a line in the console or the TUI's agent log: (text, style), or None."""
     name, event, text = p.get("agent", "?"), p.get("event"), " ".join(str(p.get("text") or "").split())
+    if p.get("from") == "the user":  # (a subagent's LOG: its mail)
+        return f"↳ {name} read your message", "dim"
     if p.get("subagent") and event == "START":
         return f"[subagent {name}]{' (read-only)' if p.get('read_only') else ''} {text[:300]}", "yellow"
     if p.get("subagent") and event == "END":
-        return (f"[subagent {name}] {p.get('status')} after {_count(p.get('steps'), 'step')} in "
+        by = f" by {p['by']}" if p.get("by") else ""
+        return (f"[subagent {name}] {p.get('status')}{by} after {_count(p.get('steps'), 'step')} in "
                 f"{_fmt_secs(p.get('duration') or 0)}", "green" if p.get("status") == "complete" else "yellow")
     return {"MESSAGE": (f"[{name}] {text}", "cyan"), "START": (f"[{name}] joined: {text[:200]}", "bold bright_yellow"),
             "CMD_EXEC": (f"[{name}] " + TempleAgent.command_label(p.get("function_name"), " ".join(
@@ -1381,8 +1432,6 @@ class ConsoleSink(EventSink):
                 "CONSOLE_STREAM": colors.YELLOW, "CMD_OUTPUT": colors.GREEN}
     _LOG_STYLES = {"yellow": colors.YELLOW, "green": colors.GREEN, "red": colors.RED,
                    "cyan": colors.CYAN, "dim": colors.DIM, "bold bright_yellow": colors.BOLD + colors.YELLOW}
-
-    router: _InputRouter | None = None  # steering: answers come from it
 
     def __init__(self):
         self._at_line_start = True
@@ -1446,7 +1495,7 @@ class ConsoleSink(EventSink):
             elif kind == "SHUTDOWN" and payload.get("status") == "plan":
                 self._line("[PLAN NOT APPROVED] The plan is the result; nothing was changed.", colors.BOLD + colors.YELLOW)
             elif kind == "SUGGESTION_QUEUED":
-                self._line("↳ queued: the agent reads it at its next step", colors.DIM)
+                self._line(_order_line("message", payload.get("to") or []), colors.DIM)
             elif kind == "SWARM" and (line := _swarm_line(payload)):
                 self._line(line[0], self._LOG_STYLES.get(line[1], ""))
             # STATUS_UPDATE, TOKEN_USAGE, TASK_TITLE, APPROVAL_REQUEST: TUI only
@@ -1460,14 +1509,16 @@ class ConsoleSink(EventSink):
             self._prompt, self._at_line_start = prompt, False
         try:
             if self.router:
-                answer, tty = self.router.answer(), self.router.tty
+                answer, tty = self.router.answer(self.asker), self.router.tty
             else:
                 with contextlib.suppress(ImportError):
                     import readline  # noqa: F401  (line editing for the answer)
                 answer, tty = input(prompt), sys.stdin.isatty()
         finally:
             self._prompt = ""
-        if not tty:  # nothing echoed the answer's newline
+        if self.asker and self.asker.is_set():
+            print("(no answer needed: it was stopped)")
+        elif not tty:  # nothing echoed the answer's newline
             print(answer)
         self._at_line_start = True
         return answer
@@ -1492,7 +1543,6 @@ class JsonSink(EventSink):
     the per-call TOKEN_USAGE (which feed the TUI's live gauges)."""
 
     _SKIPPED = ("LLM_STREAM", "THINKING_STREAM", "CONSOLE_STREAM", "TOKEN_USAGE")
-    router: _InputRouter | None = None  # --steer: answers come from it
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -1509,7 +1559,7 @@ class JsonSink(EventSink):
         sys.stderr.write(prompt)
         sys.stderr.flush()
         if self.router:
-            return self.router.answer()
+            return self.router.answer(self.asker)
         line = sys.stdin.readline()
         if not line:
             raise EOFError
@@ -1532,8 +1582,10 @@ class TUISink(EventSink):
         self.queue = event_queue
         self.stop_event = stop_event
         self.auto_approve = False
-        self._approval_event: threading.Event | None = None
-        self._approval_response: str | None = None
+        self._request: list | None = None  # the open question: [the event of its answer, the answer]
+
+    def listens(self) -> bool:
+        return True
 
     def emit(self, kind: str, payload: dict):
         # The TUI styles text itself, so terminal escape codes are removed here.
@@ -1549,30 +1601,31 @@ class TUISink(EventSink):
         return self._wait_for("QUESTION", {"text": question}) or ""
 
     def _wait_for(self, kind: str, payload: dict) -> str | None:
-        """Publish *kind* and block until the UI responds or the run stops (None)."""
-        # Create the event before publishing the request so the UI can never
-        # answer before we wait on it.
-        event = self._approval_event = threading.Event()
-        self._approval_response = None
-        self.emit(kind, payload)
-        while not event.wait(0.1):
+        """Publish *kind* and block until the UI responds, or the run or the agent that asks stops (None)."""
+        # The question goes with its event: the UI answers that one, never the next (another agent's command).
+        request = self._request = [threading.Event(), None]
+        self.emit(kind, {**payload, "request": request})
+        while not request[0].wait(0.1):
             if self.stop_event.is_set():
                 break
-        response = self._approval_response if event.is_set() else None
-        self._approval_event = None
-        return response
+            if self.asker and self.asker.is_set():
+                self.emit("WITHDRAWN", {"request": request})  # (the UI closes its dialog)
+                break
+        self._request = None
+        return request[1]
 
-    def resolve_approval(self, approved: bool, suggestion: str = ""):
-        self.answer("y" if approved else (suggestion or "n"))
+    def resolve_approval(self, approved: bool, suggestion: str = "", request: list | None = None):
+        self.answer("y" if approved else (suggestion or "n"), request)
 
-    def answer(self, text: str):
-        self._approval_response = text
-        if self._approval_event:
-            self._approval_event.set()
+    def answer(self, text: str, request: list | None = None):
+        """The user's answer to *request* (by default the open one)."""
+        if request := request or self._request:
+            request[1] = text
+            request[0].set()
 
     def close(self):
-        if self._approval_event:
-            self._approval_event.set()
+        if request := self._request:
+            request[0].set()
 
 
 class CommandTimeoutError(Exception):
@@ -2081,9 +2134,18 @@ _SUBAGENT_SCHEMA = _tool(
     name={"type": "string", "description": "A short label for it, e.g. find-auth-code"},
     read_only={"type": "boolean", "description": "true: it may only read and search, never change files "
                                                  "(default false)"})
+_ORDERS = ("message", "stop", "pause", "resume")
+_CONTROL_SCHEMA = _tool(
+    "control_subagent", "Direct a subagent at work, or all of them: message (a correction, news, a changed task: it "
+                        "reads it at its next step), stop (at once, when its work is no longer needed or goes wrong: "
+                        "what it found so far comes as its report), pause (after its current step) and resume. Do not "
+                        "use it to ask how they get on: their reports come by themselves.", ["name", "action"],
+    name={"type": "string", "description": "The subagent's name, or \"all\""},
+    action={"type": "string", "enum": list(_ORDERS)},
+    message={"type": "string", "description": "What to tell it (action message)"})
 _SUBAGENT_NOTE = """
 
-**Subagent:** another agent (your caller) gave you this task and sees nothing of your work but your final report. Do the task, staying within it; when it is done, call task_complete with the report as its summary: everything the caller needs (findings with their sources: file paths and line numbers, URLs; what you changed and how you checked it, what you could not do), complete but concise. You have {steps} steps (each reply of yours is one) and must call task_complete before they run out: plan your work to fit them; if it cannot, report what you found and what is left."""
+**Subagent:** another agent (your caller) gave you this task and sees nothing of your work but your final report. Do the task, staying within it; when it is done, call task_complete with the report as its summary: everything the caller needs (findings with their sources: file paths and line numbers, URLs; what you changed and how you checked it, what you could not do), complete but concise. Messages from your caller or the user may come while you work: follow them, they add to the task or change it. You have {steps} steps (each reply of yours is one) and must call task_complete before they run out: plan your work to fit them; if it cannot, report what you found and what is left."""
 
 
 class TempleAgent:
@@ -2096,8 +2158,9 @@ class TempleAgent:
     PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")  # the first one found is added to the system prompt
     MAX_PROJECT_FILE_CHARS = 16000
     FILE_TOOLS = ("read_file", "edit_file", "write_file")
-    PLAN_TOOL, SUBAGENT_TOOL = "present_plan", "spawn_subagent"
-    AGENT_TOOLS = ("todo", "task_complete", "ask_user", PLAN_TOOL, SUBAGENT_TOOL)  # handled by the agent itself
+    PLAN_TOOL, SUBAGENT_TOOL, CONTROL_TOOL = "present_plan", "spawn_subagent", "control_subagent"
+    # Handled by the agent itself
+    AGENT_TOOLS = ("todo", "task_complete", "ask_user", PLAN_TOOL, SUBAGENT_TOOL, CONTROL_TOOL)
     MCP_TOOL = "mcp_call"  # calls the tools of the MCP servers that have too many of them to offer each
     _TODO_MARKS = {"pending": "[ ]", "in_progress": "[>]", "done": "[x]"}
     TODO_REMINDER_STEPS = 3  # steps of tool calls without a todo update before the model is reminded
@@ -2163,16 +2226,21 @@ class TempleAgent:
         self.plan_mode = self._plan_told = plan_mode
         self.read_only = read_only
         self.subagents = subagents  # offer spawn_subagent (--subagents, /subagents)
-        self._subagents: set[TempleAgent] = set()  # the ones running, stopped with this agent
+        self._subagents: list[TempleAgent] = []  # the ones running, stopped with this agent
         self._subagent_seq = 0  # subagents started so far: each one's number tags its events
-        # Subagents work in the background: the running ones' threads by name, and the reports of those that
-        # ended, which reach the model at its next step. _news wakes a turn that waits for them (a report, a
-        # message from the user, a stop). _asking: one approval or question at a time, this agent's or theirs.
+        # Subagents work in the background: the running ones' threads by name. _mail: what reaches the model at
+        # its next step, (sender, text): the reports of those that ended ("") and, in a subagent, the messages
+        # from "the user" and from its caller ("you"). _news wakes a turn that waits for them (a report, a message
+        # from the user, a stop). _asking: one approval or question at a time, this agent's or theirs.
         self._subagent_runs: dict[str, threading.Thread] = {}
-        self._subagent_reports: list[str] = []
+        self._mail: list[tuple[str, str]] = []
         self._subagent_lock = threading.Lock()
         self._news = threading.Event()
         self._asking = threading.Lock()
+        # Of a subagent or swarm agent: its name, who stopped or paused it (see direct) and what the user told it
+        self.name = self.stopped_by = self.paused_by = ""
+        self.told: list[str] = []
+        self._held_told = False  # it was told that no report comes while it holds all its subagents
         self._images_rejected = False  # the endpoint refused images: they are no longer sent
         self._pending_images: list[tuple[str, dict]] = []  # read_file images, sent after the turn's results
         self._deadline: float | None = None  # this request's --time-limit, as time.monotonic()
@@ -2318,9 +2386,10 @@ class TempleAgent:
         self._client = value
 
     def pause(self, paused: bool = True):
-        """Hold the run before its next LLM call (the current step finishes) or
-        let it go on; its conversation, step count and reasoning stay as they are."""
+        """Hold the run before its next LLM call (the current step finishes) or let it go on, and all that work
+        for it; its conversation, step count and reasoning stay as they are."""
         (self.resume_event.clear if paused else self.resume_event.set)()
+        self.direct("pause" if paused else "resume", list(self.team().values()))
 
     @property
     def paused(self) -> bool:
@@ -2353,6 +2422,74 @@ class TempleAgent:
             sub.request_stop()
         for stream in list(self._active_streams):
             _hang_up(getattr(stream, "response", stream))
+
+    # --- The agents at work for this one --------------------------------------
+
+    def team(self) -> dict[str, TempleAgent]:
+        """The agents at work for this one, by name: its subagents, or its swarm's."""
+        members = list(self.swarm.members.values()) if self.swarm else []
+        agents = [*self._subagents, *(m["agent"] for m in members if m["state"] == "running")]
+        return {agent.name: agent for agent in agents if not agent.stop_event.is_set()}
+
+    def named(self, who: str) -> list[TempleAgent]:
+        """Those of the team called *who*: a name, the start of only one, or "all" (but a swarm's orchestrator)."""
+        team, who = self.team(), _slug(who)
+        if who == "all":
+            return [agent for name, agent in team.items() if name != "orchestrator"]
+        found = [team[who]] if who in team else [team[name] for name in team if who and name.startswith(who)]
+        return found if len(found) == 1 else []
+
+    def direct(self, action: str, agents: list[TempleAgent], text: str = "", by: str = "the user") -> None:
+        """Have *agents* of the team do one of _ORDERS (message: *text*). *by* reads as it will in a report to this
+        agent: "you", when the order is its own."""
+        if action == "message" and self.swarm and self.swarm.running:
+            try:
+                self.swarm.post("user", " ".join(f"@{agent.name}" for agent in agents) + f" {text}")
+            except OSError as exc:
+                raise ValueError(f"The swarm's chat cannot be written: {exc}") from exc
+            return
+        for agent in agents:
+            if action == "message":
+                with agent._subagent_lock:
+                    agent._mail.append((by, text))
+            elif action == "stop":
+                agent.stopped_by = by
+                agent.request_stop()
+            else:
+                if by == "the user" or not agent.paused:  # (what the user paused stays theirs to resume)
+                    agent.paused_by = by
+                agent.pause(action == "pause")
+
+    def addressed(self, text: str) -> tuple[list[TempleAgent], str]:
+        """The agents at work that *text* names at its start (@name, @all), and what follows."""
+        agents: list[TempleAgent] = []
+        while (m := re.match(r"@([\w-]+)[,:]?(?:\s+|$)", text)) and (found := self.named(m[1])):
+            agents, text = agents + [agent for agent in found if agent not in agents], text[m.end():]
+        return agents, text
+
+    def order(self, line: str) -> tuple[str, list[str], str] | None:
+        """Carry out a line that the user typed for the agents at work: "@name text" (several names, "@all"), or
+        /stop, /pause, /resume with names (without any: this agent and all of them). Returns (action, names,
+        text), or None for any other line, which is for this agent. ValueError: why it could not."""
+        word, _, rest = line.strip().partition(" ")
+        if action := _USER_ORDERS.get(word.lower(), ""):
+            agents, text, names = [], "", rest.replace(",", " ").split()
+            for name in names:
+                if not (found := self.named(name)):
+                    team = ", ".join(self.team())
+                    raise ValueError(f"No agent at work is called {name}: there " + (
+                        f"{'are' if ',' in team else 'is'} {team}." if team else "are no subagents at work."))
+                agents += [agent for agent in found if agent not in agents]
+            if not names:
+                (self.request_stop if action == "stop" else lambda: self.pause(action == "pause"))()
+        else:
+            action, (agents, text) = "message", self.addressed(line.strip())
+            if not agents:
+                return None
+            if not text:
+                raise ValueError(f"Write the message after the name: {line.strip()} …")
+        self.direct(action, agents, text)
+        return action, [agent.name for agent in agents], text
 
     # --- Token accounting ---------------------------------------------------
 
@@ -3371,7 +3508,7 @@ Rules:
         try:
             while True:
                 if self.stop_event.is_set():
-                    self._log_error("[STOP] Agent shutdown requested. Terminating command.")
+                    self._log("[STOP] Agent shutdown requested. Terminating command.", style="yellow")
                     exit_code = self._kill_process_group(pid)
                     break
                 if time.monotonic() > deadline:
@@ -3561,7 +3698,7 @@ Rules:
         deadline = time.monotonic() + self.command_timeout
         while proc.poll() is None:
             if self.stop_event.is_set():
-                self._log_error("[STOP] Agent shutdown requested. Terminating command.")
+                self._log("[STOP] Agent shutdown requested. Terminating command.", style="yellow")
                 terminate()
                 break
             if time.monotonic() > deadline:
@@ -3585,6 +3722,10 @@ Rules:
         return self._finish_command(output, command, proc.returncode if proc.returncode is not None else 1,
                                     timed_out)
 
+    def _answer(self, ask: collections.abc.Callable[[], str]) -> str:
+        """The user's answer to this agent's question (see EventSink.ask_for)."""
+        return (self.sink.ask_for(self, self._asking, ask) or "").strip()
+
     def get_user_confirmation(self, command: str) -> tuple[bool, str | None]:
         """Ask the sink to approve *command*: (approved, suggestion-or-None).
         A blank answer, EOF or Ctrl+C never approves."""
@@ -3593,8 +3734,7 @@ Rules:
         if self.no_approver:
             return False, None
         try:
-            with self._asking:
-                answer = (self.sink.confirm(command) or "").strip()
+            answer = self._answer(lambda: self.sink.confirm(command))
         except EOFError:
             self.no_approver = True  # the input is closed: nobody will ever answer
             return False, None
@@ -4027,7 +4167,8 @@ Rules:
         """The tool schemas the model is offered."""
         tools = self.loop_tool_schemas if self.loop_iteration else self.tool_schemas
         extra = ([self.ask_schema] * self.ask_user + [_PLAN_SCHEMA] * self.planning
-                 + [_SUBAGENT_SCHEMA] * self.subagents + [schema for schema, _ in self.extra_tools.values()]
+                 + [_SUBAGENT_SCHEMA, _CONTROL_SCHEMA] * self.subagents
+                 + [schema for schema, _ in self.extra_tools.values()]
                  + (self._mcp_schemas() if self.mcp else []))
         return tools + extra if extra else tools
 
@@ -4188,11 +4329,17 @@ Rules:
 
     # --- The agent loop ----------------------------------------------------------
 
-    def inject_suggestion(self, suggestion: str):
-        """Queue a mid-run steering message, delivered at the start of the next step."""
-        if suggestion and suggestion.strip():
-            self.suggestion_queue.put(suggestion.strip())
+    def inject_suggestion(self, suggestion: str) -> bool:
+        """Queue a mid-run steering message, delivered at the start of the next step. While a swarm runs it goes
+        on the team's chat instead, for all of them: True."""
+        if suggestion := (suggestion or "").strip():
+            if self.swarm and self.swarm.running:
+                with contextlib.suppress(OSError):
+                    self.swarm.post("user", suggestion)
+                    return True
+            self.suggestion_queue.put(suggestion)
             self._news.set()  # (a turn waiting for its subagents takes it at once)
+        return False
 
     def take_suggestions(self) -> list[str]:
         """The steering messages queued so far, emptying the queue."""
@@ -4749,6 +4896,8 @@ Rules:
         if self.jobs:
             notes.append("Background jobs still running:\n" + "\n".join(
                 f"- job {n}: {command} (log {log})" for n, (_proc, log, command) in self.jobs.items()))
+        if state := self._team_state():
+            notes.append(state)
         last = _content_text(self.conversation_history[-1].get("content"))
         if notes and not last.startswith("[CONTEXT COMPACTED]"):
             self.conversation_history.append({"role": "user", "content": "[CONTEXT COMPACTED] " + "\n".join(notes)})
@@ -4796,8 +4945,10 @@ Rules:
                 result = self._plan_refusal(f"{name} {args.get('path') or ''}")
             elif name in self.FILE_TOOLS:
                 result = self._run_file_tool(name, args, suggestions)
-            elif name == self.SUBAGENT_TOOL and not self.subagents:
+            elif name in (self.SUBAGENT_TOOL, self.CONTROL_TOOL) and not self.subagents:
                 result = "Not available: subagents are turned off. Do the work yourself."
+            elif name == self.CONTROL_TOOL:
+                result = self._control(args)
             elif name == self.SUBAGENT_TOOL:
                 if tcid not in subagent_results:  # this turn's subagents start together (one group in the TUI)
                     subagent_results = self._run_subagents([c for c in calls[index:] if c.get("function_name") == name])
@@ -5042,8 +5193,7 @@ Rules:
         if not question:
             return "ERROR: ask_user requires a 'question' string argument."
         try:
-            with self._asking:
-                answer = (self.sink.ask(question) or "").strip()
+            answer = self._answer(lambda: self.sink.ask(question))
         except (EOFError, KeyboardInterrupt):
             answer = ""
         if self.stop_event.is_set():
@@ -5063,8 +5213,7 @@ Rules:
         answer = ""
         if not self.no_approver:  # asked even with auto-approve: reviewing the plan is the point
             try:
-                with self._asking:
-                    answer = (self.sink.confirm(f"{self.PLAN_TOOL}\n\n{plan}") or "").strip()
+                answer = self._answer(lambda: self.sink.confirm(f"{self.PLAN_TOOL}\n\n{plan}"))
             except EOFError:
                 self.no_approver = True
             except KeyboardInterrupt:
@@ -5093,7 +5242,7 @@ Rules:
 
     def _run_subagents(self, calls: list[dict[str, Any]]) -> dict[str, str]:
         """spawn_subagent calls: each starts a subagent in the background, a thread; tool_call_id -> the
-        result. When one ends, its report reaches the model at its next step (see _report_subagents)."""
+        result. When one ends, its report reaches the model at its next step (see _read_mail)."""
         results: dict[str, str] = {}
         batch = self._subagent_seq + 1  # this turn's subagents: the number of the first one
         for call in calls:
@@ -5102,24 +5251,28 @@ Rules:
             if not task:
                 results[call["tool_call_id"]] = f"ERROR: {self.SUBAGENT_TOOL} needs a 'task' string: the complete brief."
                 continue
-            base = "-".join(re.findall(r"[a-z0-9]+", str(args.get("name") or "").lower()))[:30] or "subagent"
-            name = next(n for n in (base, *(f"{base}-{i}" for i in range(2, 999))) if n not in self._subagent_runs)
+            base = _slug(args.get("name")) or "subagent"
+            taken = {*self._subagent_runs, "all", "user", "orchestrator"}
+            name = next(n for n in (base, *(f"{base}-{i}" for i in range(2, 999))) if n not in taken)
             read_only = self.no_writes or args.get("read_only") in (True, "true")
-            self._subagent_seq += 1
+            sub = self._new_subagent(name, read_only)
 
-            def run(name=name, task=task, read_only=read_only, ids=(self._subagent_seq, batch)):
+            def run(sub=sub, task=task):
                 try:
-                    report = self._subagent(name, task, read_only, ids)
+                    report = self._subagent(sub, task, batch)
                 except Exception as exc:  # (it must report whatever happens)
-                    report = f"[Subagent {name} failed: {exc!r}]"
+                    report = f"[Subagent {sub.name} failed: {exc!r}]"
                 with self._subagent_lock:
-                    if self._subagent_runs.get(name) is threading.current_thread():  # (not: its run ended)
-                        del self._subagent_runs[name]
-                        self._subagent_reports.append(report)
+                    if self._subagent_runs.get(sub.name) is threading.current_thread():  # (not: its run ended)
+                        del self._subagent_runs[sub.name]
+                        self._mail.append(("", report))
                 self._news.set()
             thread = threading.Thread(target=run, daemon=True, name=f"subagent-{name}")
             with self._subagent_lock:
                 self._subagent_runs[name] = thread
+            self._subagents.append(sub)  # (here: an order may come at once)
+            while sub.paused != self.paused:  # (/pause holds the new ones too, whenever it comes)
+                sub.pause(self.paused)
             thread.start()
             results[call["tool_call_id"]] = (
                 f"Subagent {name} started{' (read-only)' if read_only else ''}: it works in the background and its "
@@ -5129,28 +5282,91 @@ Rules:
 
     @property
     def _subagents_busy(self) -> bool:
-        """Subagents still work, or their reports have not reached the model yet."""
-        return bool(self._subagent_runs or self._subagent_reports)
+        """Subagents still work, or a report (a subagent's: a message for it) has not reached the model yet."""
+        return bool(self._subagent_runs or self._mail)
 
     def _subagents_note(self, name: str) -> str:
-        """The result of task_complete or present_plan called while subagents work."""
+        """The result of task_complete or present_plan called while subagents work or a message waits."""
+        if any(sender for sender, _ in self._mail):
+            return f"Not accepted yet: a new message for you follows. Act on it, then call {name}."
         working = ", ".join(self._subagent_runs)
         return (f"Not accepted while subagents work{f' ({working})' if working else ''}: their reports come as "
-                f"messages. Wait for them (reply without a tool call), then call {name}.")
+                f"messages. Wait for them (reply without a tool call), or stop those whose work is no longer needed "
+                f"({self.CONTROL_TOOL}), then call {name}.")
 
-    def _report_subagents(self) -> None:
-        """The reports of the subagents that ended since the last step reach the model."""
+    def _read_mail(self) -> None:
+        """What came since the last step reaches the model: the reports of the subagents that ended; in a subagent,
+        the messages for it. While others work, their state comes with a report or a message from the user."""
         with self._subagent_lock:
-            reports, self._subagent_reports = self._subagent_reports, []
-        for report in reports:
-            self.conversation_history.append({"role": "user", "content": report})
+            mail, self._mail = self._mail, []
+        for sender, text in mail:
+            if sender:
+                self.told += [text] * (sender == "the user")
+                text = f"[{'Suggestion from user' if sender == 'the user' else 'Message from your caller'}] {text}"
+                self.sink.emit("LOG", {"text": text, "style": "bold bright_yellow", "from": sender})
+            self.conversation_history.append({"role": "user", "content": text})
+        if (mail or not self.suggestion_queue.empty()) and (state := self._team_state()):
+            self.conversation_history.append({"role": "user", "content": state})
+
+    def _team_state(self) -> str:
+        """The subagents at work, for the model: their steps, time and current command ("": none works)."""
+        rows = [f"- {sub.name}: step {sub.step_count} of {sub.max_steps}, "
+                f"{_fmt_secs(time.monotonic() - sub.sink.started)}, "
+                + (f"paused by {sub.paused_by or 'the user'}" if sub.paused else f"now: {sub.sink.doing or 'thinking'}")
+                for sub in self.team().values()]
+        return "[Subagents at work]\n" + "\n".join(rows) if rows else ""
+
+    def _control(self, args: dict) -> str:
+        """control_subagent: what this agent has its subagents do."""
+        who, action, text = (str(args.get(key) or "").strip() for key in ("name", "action", "message"))
+        action = action.lower() or "message" * bool(text)
+        if action not in _ORDERS or (action == "message" and not text):
+            return (f"ERROR: {self.CONTROL_TOOL} needs an 'action' ({', '.join(_ORDERS)}) and, to send a message, "
+                    f"the 'message' text.")
+        if not (agents := self.named(who)):
+            return (f"Not done: no subagent at work is called {who or '(name missing)'} (the report of one that ended "
+                    f"comes as a message). At work: {', '.join(self.team()) or 'none'}.")
+        if action == "resume" and (held := [a.name for a in agents if a.paused and a.paused_by == "the user"]):
+            return f"Not done: the user paused {', '.join(held)}, and resumes it when they want."
+        if text and action != "stop":  # (with pause or resume, what to do then)
+            self.direct("message", agents, text, "you")
+        if action != "message":
+            self.direct(action, agents, by="you")
+            self._held_told = False
+        names = ", ".join(agent.name for agent in agents)
+        self._log(f"[agent → {names}] " + " · ".join(filter(None, (action * (action != "message"), text))), "yellow")
+        end = time.monotonic() + 5
+        for thread in [self._subagent_runs.get(agent.name) for agent in agents] if action == "stop" else ():
+            if thread:  # (what it found then comes at the next step)
+                thread.join(max(0.0, end - time.monotonic()))
+        return {"message": f"Sent: {names} will read it at the next step.",
+                "stop": f"Stopped {names}: what was found so far comes as a report.",
+                "pause": f"Paused {names} after the current step, until you resume or stop it.",
+                "resume": f"Resumed {names}."}[action]
 
     def _await_subagents(self, deadline: float | None) -> None:
         """A turn without tool calls while subagents work: wait until one reports, the user writes, the
         run stops or its time is up."""
         self._status("subagents")
-        while (self._subagent_runs and not self._subagent_reports and self.suggestion_queue.empty()
+        while (self._subagent_runs and not self._mail and self.suggestion_queue.empty()
                and not self.stop_event.is_set()):
+            if self.paused:
+                self._wait_if_paused(self.step_count)
+                if not self.stop_event.is_set():
+                    self._status("subagents")
+                continue
+            team = list(self.team().values())
+            if team and all(sub.paused and sub.paused_by == "you" for sub in team):
+                if not self._held_told:
+                    self._held_told = True
+                    self.conversation_history.append({"role": "user", "content": (
+                        f"[SYSTEM NOTE] You paused every subagent at work ({', '.join(sub.name for sub in team)}), so "
+                        f"no report will come: resume or stop them ({self.CONTROL_TOOL})" + (
+                            ", or, if the user wants them held, reply without a tool call to wait for the user."
+                            if self.sink.listens() else "."))})
+                    return
+                if not self.sink.listens():  # (nobody else would end this wait)
+                    self.direct("resume", team, by="you")
             left = 1.0 if deadline is None else deadline - time.monotonic()
             if left <= 0:
                 return
@@ -5163,19 +5379,17 @@ Rules:
         with self._subagent_lock:
             threads = list(self._subagent_runs.values())
             self._subagent_runs.clear()
-            self._subagent_reports.clear()
+            self._mail = [mail for mail in self._mail if mail[0]]  # (a subagent's: its report names them)
         for sub in list(self._subagents):
             sub.request_stop()
         end = time.monotonic() + 5
         for thread in threads:  # (one waiting for an approval goes on when the sink closes)
             thread.join(max(0.0, end - time.monotonic()))
 
-    def _subagent(self, name: str, task: str, read_only: bool, ids: tuple[int, int] = (0, 0)) -> str:
-        """One subagent: a fresh agent like this one runs *task*; returns its report for the model (its
-        task_complete summary). Its events are SWARM events tagged with *ids*' first, its number (START
-        and END frame them); the second, the number of the first subagent of its turn, groups those
-        started together."""
-        sink = SubagentSink(self, name, ids[0])
+    def _new_subagent(self, name: str, read_only: bool) -> TempleAgent:
+        """A fresh agent like this one, for a side task."""
+        self._subagent_seq += 1
+        sink = SubagentSink(self, name, self._subagent_seq)
         sub = sink.agent = TempleAgent(
             api_base=self.base_url, model=self.model, api_key=self.api_key, show_thinking=self.show_thinking,
             command_timeout=self.command_timeout, max_prompt_len=self.max_prompt_len,
@@ -5189,25 +5403,37 @@ Rules:
         self._equip(sub)
         sub.task_summary_enabled, sub.start_cwd, sub.cwd = False, self.cwd, self.cwd
         sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE.format(steps=sub.max_steps)
-        sub.resume_event = self.resume_event  # (/pause holds it too)
-        self._subagents.add(sub)
-        started = time.monotonic()
-        sink.emit("START", {"text": task, "read_only": read_only, "batch": ids[1]})
+        sub.name = name
+        return sub
+
+    def _subagent(self, sub: TempleAgent, task: str, batch: int) -> str:
+        """The subagent *sub* runs *task*; returns its report for the model (its task_complete summary). Its
+        events are SWARM events tagged with its number (START and END frame them); *batch*, the number of the
+        first subagent of its turn, groups those started together."""
+        sink = sub.sink
+        sink.emit("START", {"text": task, "read_only": sub.read_only, "batch": batch})
         try:  # (stopped before it began: this agent, or its run, which ended)
-            ended = self.stop_event.is_set() or self._subagent_runs.get(name) is not threading.current_thread()
+            ended = self.stop_event.is_set() or self._subagent_runs.get(sub.name) is not threading.current_thread()
             status = "stopped" if ended else sub.run(task)
         finally:
-            self._subagents.discard(sub)
+            self._subagents.remove(sub)
             self._unseen(sum(cp["unseen"] for cp in sub.checkpoints))
             sub._cleanup()  # (its background jobs end with it)
         self._emit_token_usage(sink.usage["input_tokens"], sink.usage["output_tokens"], cached=sink.usage["cached_tokens"])
         report = sub.final_summary or next((_content_text(m.get("content")).strip() for m in reversed(
             sub.conversation_history) if m.get("role") == "assistant" and _content_text(m.get("content")).strip()), "")
-        sink.emit("END", {"status": status, "steps": sub.step_count, "duration": time.monotonic() - started,
-                          "text": report})
+        by = sub.stopped_by if status == "stopped" else ""
+        sink.emit("END", {"status": status, "steps": sub.step_count, "duration": time.monotonic() - sink.started,
+                          "text": report, "by": {"you": "the agent", "the user": "you"}.get(by, "")})
         cap = 3 * self.max_output_bytes
         report = report if len(report) <= cap else report[:cap] + "\n[... the rest of the report was cut]"
-        return f"[Subagent {name} ({status}, {sub.step_count} steps) reports]\n{report or '(no report)'}"
+        told = ["[The user does not want this work: do not start it again unless they ask.]\n"] * (by == "the user")
+        told += [f"[The user told it while it worked: {_one_line(text, 1000)}]\n" for text in sub.told]
+        told += [f"[It ended before it read {'your' if sender == 'you' else 'this'} message"
+                 f"{'' if sender == 'you' else ' from the user'}: {_one_line(text, 1000)}]\n"
+                 for sender, text in sub._mail if sender]
+        ending = f"{status}{f' by {by}' if by else ''}, {_count(sub.step_count, 'step')}"
+        return f"[Subagent {sub.name} ({ending}) reports]\n{''.join(told)}{report or '(no report)'}"
 
     def _todo_reminder(self, calls: list[dict[str, Any]]) -> None:
         """Models tend to update their task list late and in batches: after
@@ -5287,6 +5513,7 @@ Rules:
                 "json": "the result as one JSON value (an object or an array) and nothing else",
                 }.get(self.result_format, "what was done, what you found and what is left")
         self.conversation_history = self._sanitize_tool_pairing(self.conversation_history)
+        self._read_mail()
         self.conversation_history.append({"role": "user", "content": (
             f"[SYSTEM NOTE] This request has reached {reason}: no more tool calls. Write your final answer now, "
             f"from what you have found so far: {what}. Say what you could not check.")})
@@ -5431,7 +5658,7 @@ Rules:
                 if self.debug:
                     self._dump_conversation_history()
                 self._report_jobs()
-                self._report_subagents()
+                self._read_mail()
                 self._plan_switch()
                 self._drain_suggestions()
                 if self.on_step:
@@ -5643,6 +5870,10 @@ _SWARM_TOOLS = {
         fresh={"type": "boolean", "description": "true for a reviewer: it sees neither the plan nor the chat, only "
                                                  "its task and the messages naming it (@name), to judge the result "
                                                  "with fresh eyes"}),
+    "stop_agent": _tool(
+        "stop_agent", "Stop a team member at once, when its work is no longer needed or goes wrong: what it made stays "
+                      "in the workspace and its slot is free. To correct or redirect it, post a message instead.",
+        ["name"], name={"type": "string", "description": "Its name, or \"all\""}),
     "wait_for_team": _tool(
         "wait_for_team", "Wait until the team has news (a chat message, an agent finishing), at most `seconds`; "
                          "returns the news and the state of every agent.", [],
@@ -5669,8 +5900,8 @@ class SwarmSink(EventSink):
     def confirm(self, command: str, agent: str = "") -> str:
         if self.swarm.parent.auto_approve:  # (the TUI's F2 turns it on and off for the whole swarm)
             return "y"
-        with self.swarm.approvals:
-            return self.swarm.sink.confirm(command, self.name)
+        sink, agent = self.swarm.sink, self.swarm.members[self.name]["agent"]
+        return sink.ask_for(agent, self.swarm.approvals, lambda: sink.confirm(command, self.name))
 
 
 class SubagentSink(EventSink):
@@ -5683,8 +5914,12 @@ class SubagentSink(EventSink):
         self.parent, self.name, self.number = parent, name, number
         self.agent: TempleAgent | None = None
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
+        self.started, self.doing = time.monotonic(), ""  # (the command it runs)
 
     def emit(self, kind: str, payload: dict):
+        if kind in ("CMD_EXEC", "CMD_COMPLETE"):
+            self.doing = "" if kind == "CMD_COMPLETE" else _one_line(TempleAgent.command_label(
+                payload.get("function_name"), payload.get("command", "")), 100)
         if kind == "TOKEN_USAGE" and not payload.get("estimate"):
             for key in self.usage:
                 self.usage[key] += payload.get(key) or 0
@@ -5697,10 +5932,8 @@ class SubagentSink(EventSink):
     def confirm(self, command: str, agent: str = "") -> str:
         if self.parent.auto_approve:  # (read live: F2 turns it on and off)
             return "y"
-        with self.parent._asking:
-            if self.agent and self.agent.stop_event.is_set():  # (its run ended while it waited)
-                return "n"
-            return self.parent.sink.confirm(command, self.name)
+        sink = self.parent.sink
+        return sink.ask_for(self.agent, self.parent._asking, lambda: sink.confirm(command, self.name))
 
 
 class Swarm:
@@ -5724,9 +5957,14 @@ class Swarm:
         self.lock, self.approvals, self.news = threading.Lock(), threading.Lock(), threading.Condition()
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
         self.started, self.nudged, self.review_nudged = time.monotonic(), False, False
+        self.ended = 0.0
         self.tmp = tempfile.mkdtemp(prefix="temple-swarm-")  # (short: a Unix socket's path is at most 107 bytes)
         self.tag = os.path.basename(self.tmp)
         atexit.register(shutil.rmtree, self.tmp, True)  # (cleanup() removes it, unless the program quits first)
+
+    @property
+    def running(self) -> bool:
+        return self.members.get("orchestrator", {}).get("state") == "running"
 
     # The chat ---------------------------------------------------------------------
 
@@ -5755,6 +5993,13 @@ class Swarm:
                 lines.append(line)
         return lines
 
+    def _unheard(self) -> list[str]:
+        """The user's messages that the orchestrator has not read yet (they stay unread)."""
+        orch = self.members["orchestrator"]
+        at, lines = orch["read"], "\n".join(self.unread("orchestrator"))
+        orch["read"] = at
+        return [text.replace("\n  ", "\n") for text in re.findall(r"(?m)^user: (.*(?:\n  .*)*)", lines)]
+
     def transcript(self) -> list[str]:
         with contextlib.suppress(OSError), open(self.channel, encoding="utf-8", errors="replace") as f:
             return [line for line in f.read().splitlines() if line.strip() and not line.startswith("#")]
@@ -5762,8 +6007,8 @@ class Swarm:
 
     def _for(self, name: str, lines: list[str]) -> tuple[list[str], int]:
         """The messages among *lines* that *name* gets at its steps, and how many others it was spared: the
-        orchestrator gets all; an agent, the orchestrator's and the user's, finish notices and those naming it
-        (@name, @all); a fresh reviewer, only those naming it by name."""
+        orchestrator gets all; an agent, the orchestrator's and the user's (not one that starts with another's
+        @name), finish notices and those naming it (@name, @all); a fresh reviewer, only those naming it by name."""
         msgs: list[list[str]] = []
         for line in lines:
             if line.startswith("  ") and msgs:
@@ -5773,17 +6018,19 @@ class Swarm:
         mine, other = [], 0
         for msg in msgs:
             sender, _, text = msg[0].partition(": ")
-            whole = "\n".join(msg)
+            whole, to = "\n".join(msg), re.match(r"@([\w-]+)", text)
             if (name == "orchestrator" or re.search(rf"@{re.escape(name)}(?![\w-])", whole)
-                    or not self.members[name].get("fresh") and (sender in ("orchestrator", "user")
-                                                               or text.startswith("[finished:") or "@all" in whole)):
+                    or not self.members[name].get("fresh") and (
+                        sender == "orchestrator" or sender == "user" and not (to and to[1] in self.members)
+                        or text.startswith("[finished:") or "@all" in whole)):
                 mine += msg
             else:
                 other += 1
         return mine, other
 
     def _deliver(self, name: str) -> None:
-        """At each step: the chat's news for *name* (the orchestrator first posts what the user typed)."""
+        """At each step: the chat's news for *name* (the orchestrator first posts what the user typed before the
+        team was up)."""
         if name == "orchestrator":
             for text in self.parent.take_suggestions():
                 self.post("user", text)
@@ -5808,11 +6055,13 @@ class Swarm:
         p._equip(agent)  # (its context window and token measurements too: it compresses as the parent does)
         agent.task_summary_enabled, agent.start_cwd = False, self.dir  # (commands start there)
         agent.command_env = {"TMPDIR": self.tmp, "TMUX_TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
-        agent.resume_event = p.resume_event  # (/pause holds the whole team)
-        agent.swarm_note, agent.on_step, agent.mcp_reads_only = note, lambda: self._deliver(name), True
+        agent.name, agent.swarm_note, agent.mcp_reads_only = name, note, True
+        agent.on_step = lambda: self._deliver(name)
         agent.extra_tools = {"post_message": (_SWARM_TOOLS["post_message"], lambda args: self._post(name, args))}
         self.members[name] = {"name": name, "role": role, "agent": agent, "state": "running", "action": "",
                               "read": 0, "thread": None, "fresh": fresh}
+        while agent.paused != p.paused:  # (/pause holds the whole team, whenever it comes)
+            agent.pause(p.paused)
         return agent
 
     def _run_member(self, name: str, task: str) -> None:
@@ -5823,8 +6072,9 @@ class Swarm:
         except Exception as exc:  # one agent crashing must not take the team down
             status, agent.final_summary = "error", f"crashed: {exc!r}"
         member["state"] = status
+        by = f" by {agent.stopped_by}" if status == "stopped" and agent.stopped_by else ""
         if name != "orchestrator":  # (why it failed, when it did)
-            self.post(name, f"[finished: {status}] {agent.final_summary or member.get('error') or '(no summary)'}")
+            self.post(name, f"[finished: {status}{by}] {agent.final_summary or member.get('error') or '(no summary)'}")
 
     BUILD = 0.6  # agents started before this share of the time stop there: the rest is for reviews and fixes
     # How a deliverable is used for real, for the prompts' checks and reviews (any kind of task, not one)
@@ -5848,15 +6098,20 @@ class Swarm:
         orch = self._agent("orchestrator", "designs the team, coordinates it and answers", self._lead_note())
         orch.time_limit += 300  # after the team's time is up: a few minutes to check its work and answer
         orch.extra_tools.update(spawn_agent=(_SWARM_TOOLS["spawn_agent"], self._spawn),
+                                stop_agent=(_SWARM_TOOLS["stop_agent"], self._stop_agent),
                                 wait_for_team=(_SWARM_TOOLS["wait_for_team"], self._wait))
         orch.finish_check = self._still_working
         lead = threading.Thread(target=self._lead, args=(request,), daemon=True, name="swarm-orchestrator")
         lead.start()
         while lead.is_alive() and not self.parent.stop_event.wait(0.3):
             pass
+        self.ended = time.monotonic()
         self.stop()  # stopped by the user, or the orchestrator is done: nobody works on
         for thread in [lead, *(m["thread"] for m in list(self.members.values()) if m["thread"])]:
             thread.join(30)
+        with contextlib.suppress(OSError):  # typed too late: as an agent's unread messages
+            for text in self._unheard():
+                self.parent.suggestion_queue.put(text)
         self.cleanup()
         status = "stopped" if self.parent.stop_event.is_set() else self.members["orchestrator"]["state"]
         return status, orch.final_summary
@@ -5908,7 +6163,8 @@ class Swarm:
                 self.usage[key] += usage.get(key, 0) or 0
 
     def status_text(self) -> str:
-        rows = [f"- {m['name']}: " + (f"working · {m['action'][:120] or 'starting'}" if m["state"] == "running"
+        rows = [f"- {m['name']}: " + (f"{'paused by the user' if m['agent'].paused else 'working'} · "
+                                      f"{m['action'][:120] or 'starting'}" if m["state"] == "running"
                                      else f"{m['state']} · {(m['agent'].final_summary or '')[:400]}")
                 for m in list(self.members.values()) if m["name"] != "orchestrator"]
         used = (time.monotonic() - self.started) / 60  # (the models cannot tell the time: guesses cut reviews short)
@@ -5930,7 +6186,7 @@ class Swarm:
         return "Posted to the chat."
 
     def _spawn(self, args: dict) -> str:
-        name = "-".join(re.findall(r"[a-z0-9]+", str(args.get("name") or "").lower()))[:30]
+        name = _slug(args.get("name"))
         role, task = (str(args.get(key) or "").strip() for key in ("system_prompt", "task"))
         fresh = args.get("fresh") in (True, "true", "True", 1)
         workers = sum(m["state"] == "running" for m in list(self.members.values()) if m["name"] != "orchestrator")
@@ -5938,8 +6194,8 @@ class Swarm:
             return "ERROR: spawn_agent needs a name, a system_prompt and a task."
         if workers >= self.size:
             return (f"Not started: {self.size} agents are at work, the most at once. Give the work to one of them "
-                    f"on the chat, or wait for one to finish.")
-        if name in self.members or name == "user":
+                    f"on the chat, wait for one to finish, or stop one (stop_agent).")
+        if name in self.members or name in ("user", "all"):
             return f"Not started: the name {name} is taken."
         agent = self._agent(name, role, self._member_note(name, role, fresh), fresh)
         if fresh:  # (it starts reading the chat from here: only what names it from now on)
@@ -5956,6 +6212,16 @@ class Swarm:
         return (f"Started {name} ({workers + 1} at work, at most {self.size}) with its task; "
                 + ("it sees only messages naming it (@" + name + ")" if fresh else "it reads the chat at every step")
                 + f". Its {agent.time_limit / 60:.0f} minutes run out at {until}.")
+
+    def _stop_agent(self, args: dict) -> str:
+        agents = [agent for agent in self.parent.named(args.get("name")) if agent.name != "orchestrator"]
+        if not agents:
+            return f"Not done: no agent at work is called {args.get('name')}.\n\n{self.status_text()}"
+        self.parent.direct("stop", agents, by="the orchestrator")
+        end = time.monotonic() + 5
+        for agent in agents:  # (its slot is free once it has ended)
+            self.members[agent.name]["thread"].join(max(0.0, end - time.monotonic()))
+        return f"Stopped {', '.join(agent.name for agent in agents)}: what was made is in the workspace."
 
     def _wait(self, args: dict) -> str:
         try:
@@ -5979,7 +6245,10 @@ class Swarm:
         busy = [m["name"] for m in list(self.members.values()) if m["name"] != "orchestrator" and m["state"] == "running"]
         if busy:
             return (f"Not accepted: {', '.join(busy)} still working. Call wait_for_team until they finish (or ask them "
-                    f"on the chat to wrap up), then task_complete.")
+                    f"on the chat to wrap up, or stop with stop_agent those no longer needed), then task_complete.")
+        if self._unheard():
+            return ("Not accepted yet: the user has just written on the chat, and the message follows. Act on it, then "
+                    "call task_complete.")
         left = self.timeout - (time.monotonic() - self.started)
         if (len(self.members) > 1 and not any(m.get("fresh") for m in self.members.values())
                 and left > 300 and not self.review_nudged):  # (once, with time for it: a plan's review gets skipped)
@@ -6002,8 +6271,8 @@ class Swarm:
 - Review: when a deliverable is ready, start a reviewer with fresh=true: it sees neither the plan nor the chat, only its task (what to review, the check, the criteria), so it judges with fresh eyes. Every part of the deliverable is reviewed, not a sample: when it has many parts (chapters, pages, modules), split them among several fresh reviewers, each with the same criteria, and have one of them also check that all the parts fit together (the same style, names and formats; the links or calls between them work). Agents started in the first {self.BUILD:.0%} of the time stop there (the build deadline): the rest is for reviews and fixes, by agents started then. In a race, when every entry is in or the build deadline comes, have one fresh reviewer compare them all side by side, against the same criteria and the user's request, and rank them with reasons: first whether it works as the user will use it (a defect the user would hit at once outweighs any feature), then quality. Never drop an entry unseen: every finished entry is compared before one is chosen. Pass its findings to a fixer (a new agent that from then on is the chosen file's one writer), which decides what to fix. One review-and-fix round is the norm: after the fixes, run the check and finish; start another round only if the check fails or the review found a defect the user would plainly notice, not for polish.
 - Scope the work to what the team can finish well in its time: a simple version that works beats an ambitious one that does not. Ask for something working end to end within the first third of the time, then improve it in rounds; integrate and check the pieces as they land, not at the end. Do not edit a file an agent is working on: post the fix to it.
 - Commands start in the swarm's private workspace {self.dir}. Everyone, you included, can read anything but write only there and in $TMPDIR ({self.tmp}), not /tmp: everything else is read-only (Permission denied), so keep every file in the workspace. To change the project, have the team work on a copy in the workspace and deliver the change as a patch file there: git clone -q {self.parent.cwd} {self.dir}/repo in a git repository, else rsync -a --exclude=work {self.parent.cwd}/ {self.dir}/repo/ (the workspace is inside the project: a plain cp -r would copy it into itself).
-- The team chats in {self.channel} with post_message (never by editing the file). You get every message at your steps; an agent gets yours, the user's, finish notices and those naming it (@name, or @all), so name whom a message is for. Post the plan first (a long plan goes in a file in the workspace, named in the post). To wait for news (messages, agents finishing) call wait_for_team instead of polling: it also tells the time used and left, so plan by it, not by estimates. Messages from "user" come from the person who asked: follow them.
-- Steer the team: answer questions, settle conflicts, reassign work. When every agent has finished, use the deliverable yourself as the user will (as for the check: for real, not a test mode) and run the check, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
+- The team chats in {self.channel} with post_message (never by editing the file). You get every message at your steps; an agent gets yours, the user's, finish notices and those naming it (@name, or @all), so name whom a message is for. Post the plan first (a long plan goes in a file in the workspace, named in the post). To wait for news (messages, agents finishing) call wait_for_team instead of polling: it also tells the time used and left, so plan by it, not by estimates. Messages from "user" come from the person who asked: follow them (one that starts with an agent's @name went to that agent: take it into account). An agent "stopped by the user" does work the user does not want: do not start another for it.
+- Steer the team: answer questions, settle conflicts, reassign work, stop an agent whose work is no longer needed or goes wrong (stop_agent). When every agent has finished, use the deliverable yourself as the user will (as for the check: for real, not a test mode) and run the check, then call task_complete with the final answer: it is the swarm's answer to the user, who saw none of this, so give the results and where they are (e.g. the patch and how to apply it). When the swarm ends, every process the team started (servers, browsers) is stopped and $TMPDIR is removed: tell the user how to start what they need, not a URL that will be gone."""
 
     def _member_note(self, name: str, role: str, fresh: bool = False) -> str:
         chat = (f"- You are a fresh pair of eyes: you see neither the plan nor the chat ({self.channel}; do not read it), "
@@ -6016,10 +6285,10 @@ class Swarm:
                 f"criteria if the result shows they are wrong."
                 if fresh else
                 f"- The team chats in {self.channel} (read it when you start: it has the plan). At your steps you get "
-                f"the orchestrator's messages, finish notices and messages naming you (@{name}, or @all); the rest "
-                f"stays in the file, to read when you need it. post_message (never editing the file) sends yours: "
-                f"name whom it is for. Post briefly what you work on, findings the others need, and questions; "
-                f"agree on the chat before editing a file another agent works on.")
+                f"the orchestrator's and the user's messages, finish notices and messages naming you (@{name}, or "
+                f"@all); the rest stays in the file, to read when you need it. post_message (never editing the file) "
+                f"sends yours: name whom it is for. Post briefly what you work on, findings the others need, and "
+                f"questions; agree on the chat before editing a file another agent works on.")
         return f"""
 
 **Swarm:** you are {name}, one of a team of agents led by the orchestrator, working in parallel on one task.
@@ -6982,7 +7251,8 @@ if _TEXTUAL_AVAILABLE:
     class PromptArea(TextArea):
         """Multi-line prompt: Enter sends, Ctrl+J / Shift+Enter add a line,
         Up/Down walk the history at the first/last line, Ctrl+R searches it,
-        Tab completes /commands. Multi-line pastes are kept intact."""
+        Tab completes /commands and the names of agents at work (@name, /stop
+        name). Multi-line pastes are kept intact."""
 
         class Submitted(Message):
             def __init__(self, text: str):
@@ -7063,9 +7333,16 @@ if _TEXTUAL_AVAILABLE:
                 else:
                     self.set_text(items[self._hist_pos])
 
+        def _names(self) -> list[str]:
+            """The text with each name that may follow: of an agent at work, after "@" at its start or an order."""
+            m = re.fullmatch(r"(?i)((?:@[\w-]+\s+)*@|/(?:stop|pause|resume|unpause)\s(?:.*[\s,])?@?)([\w-]*)",
+                             self.text)
+            names = [*self.app.agent.team()] if m and self.app.agent else []
+            return [m[1] + name for name in names + ["all"] * (len(names) > 1) if name.startswith(m[2].lower())]
+
         def _complete_command(self) -> bool:
             prefix = self.text.lower()
-            matches = [c for c in _SLASH_COMMANDS if c.startswith(prefix)]
+            matches = [name + " " for name in self._names()] or [c for c in _SLASH_COMMANDS if c.startswith(prefix)]
             if not matches:
                 return False
             common = os.path.commonprefix(matches)
@@ -7091,14 +7368,19 @@ if _TEXTUAL_AVAILABLE:
                 event.stop()
                 event.prevent_default()
                 self._browse(-1 if key in ("up", "ctrl+p") else 1)
-            elif key == "tab" and self.text.startswith("/") and "\n" not in self.text and self._complete_command():
+            elif (key == "tab" and self.text.startswith(("/", "@")) and "\n" not in self.text
+                  and self._complete_command()):
                 event.stop()
                 event.prevent_default()
             # anything else: TextArea's own handler runs next (Textual walks the MRO)
 
         def on_text_area_changed(self, event: TextArea.Changed) -> None:
             text = self.text
-            if text.startswith("/") and "\n" not in text and " " not in text:
+            if names := self._names():
+                self.border_subtitle = "Tab completes: " + " ".join(name.split()[-1] for name in names)
+            elif text.startswith("@") and self.app.agent and (to := self.app.agent.addressed(text)[0]):
+                self.border_subtitle = "Enter sends it to " + ", ".join(agent.name for agent in to)
+            elif text.startswith("/") and "\n" not in text and " " not in text:
                 matches = [c.strip() for c in _SLASH_COMMANDS if c.startswith(text.lower())]
                 self.border_subtitle = ("Tab completes: " + " ".join(matches)) if matches else "unknown command"
             else:
@@ -7584,6 +7866,21 @@ if _TEXTUAL_AVAILABLE:
                     event.stop()
                     callback()
                     return
+
+    def _order_buttons(app: CommanderApp, agent: TempleAgent, row: int = 0) -> tuple[Text, list[tuple]]:
+        """A row of buttons for *agent*, a subagent or swarm agent at work: the text, and its spans for _Rows."""
+        name, hold = agent.name, "resume" if agent.paused else "pause"
+        buttons = [("message", lambda: app.write_to(name)), (hold, lambda: app.give_order(f"/{hold} {name}"))]
+        if name != "orchestrator":  # (F9 stops the swarm)
+            buttons.append(("stop", lambda: app.give_order(f"/stop {name}")))
+        if len(app.agent.named("all")) > 1:
+            buttons.append(("stop all", lambda: app.give_order("/stop all")))
+        text, spans = Text(" "), []
+        for label, callback in buttons:
+            spans.append((row, text.cell_len, text.cell_len + len(label) + 2, callback))
+            text.append(f" {label} ", "bold #ffffff on #af0001" if label.startswith("stop")  # (af0000 would blink)
+                        else "bold #000000 on #87d7ff").append(" ")
+        return text, spans
 
     # The right panel's tabs, in F3 order (the last two once a swarm ran, once subagents started).
     _PANES = ("status", "shell", "tools", "help", "swarm", "subagents")
@@ -8649,8 +8946,8 @@ if _TEXTUAL_AVAILABLE:
 
     _HELP = (
         ("Prompt", "Enter sends · Ctrl+J or Shift+Enter adds a line · ↑/↓ browse history at the first/last line · "
-                   "Ctrl+R searches history · Tab completes /commands · Esc twice empties it (Ctrl+Z undoes) · "
-                   "typing while the agent works steers it"),
+                   "Ctrl+R searches history · Tab completes /commands and @names · Esc twice empties it (Ctrl+Z "
+                   "undoes) · typing while the agent works steers it"),
         ("Mouse", "drag selects text (copied automatically) · double-click selects a word, triple-click a line · "
                   "right-click copies the selection, or pastes · middle-click pastes · the wheel scrolls · "
                   "drag the bar between the panels to resize them, double-click it to even them · "
@@ -8702,7 +8999,9 @@ if _TEXTUAL_AVAILABLE:
                       "· the Subagents tab (it opens when they start) shows them as a tree by the turn that started "
                       "them, with their state, step and current command; a click on one "
                       "(or ↑ ↓) shows its work below: its task, replies, commands with their output, and report "
-                      "· /subagents off (or --subagents off) turns them off"),
+                      "· @NAME text writes to one (a few names, or @all); /stop NAME, /pause NAME and /resume NAME, or "
+                      "all, act on it (the buttons under the tree do the same, Enter writes to the selected one); the "
+                      "agent can do all this too · /subagents off (or --subagents off) turns them off"),
         ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
                    "to the agent, which reads one when a task matches · /skills lists them · /<skill> [text] asks "
                    "for one"),
@@ -8717,9 +9016,10 @@ if _TEXTUAL_AVAILABLE:
                      "--reasoning-effort, --temperature, --top-p... at startup"),
         ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /plan [on|off|task]  /subagents [on|off]  /skills  "
                      "/mcp [name]  /settings  /undo  /clear (/new)  /sessions  /fork  /session  /reload  /copy  "
-                     "/todo  /stop  /pause (/resume, /unpause)  /quit (/exit)  "
+                     "/todo  /stop [name]  /pause [name]  /resume [name] (/unpause)  /quit (/exit)  "
                      "·  /loop [file] runs a ralph loop over a prompt file (default PROMPT.md)  "
-                     "·  /swarm [N] task: a team of up to N agents (default 5) works on task  "
+                     "·  /swarm [N] task: a team of up to N agents (default 5) works on task; what you type meanwhile "
+                     "goes on its chat, @NAME text only to that agent and the orchestrator  "
                      "·  /newtab  /closetab  /tab N  "
                      "·  /approve  /reject  /suggest <text> answer a pending approval"),
     )
@@ -8813,7 +9113,7 @@ if _TEXTUAL_AVAILABLE:
         """
         BINDINGS = [Binding("escape,q,enter", "dismiss", show=False)]
 
-        def __init__(self, tab: AgentTab, args):
+        def __init__(self, tab: AgentTab | None, args):
             super().__init__()
             self.tab, self.args = tab, args
 
@@ -8856,9 +9156,10 @@ if _TEXTUAL_AVAILABLE:
                                                        f"{', '.join(map(str, ports))} only"))
 
         def compose(self) -> ComposeResult:
+            # (No tab yet while the model is being chosen.)
+            session = [("This session (/settings changes it)", self._session())] if self.tab else []
             with VerticalScroll(id="help"):
-                for heading, rows in (("This session (/settings changes it)", self._session()),
-                                      ("Keys, mouse and commands", _HELP)):
+                for heading, rows in (*session, ("Keys, mouse and commands", _HELP)):
                     yield Static(Text(heading, style=f"bold {_C_ANSWER}"))
                     yield Static(_help_table(rows))
                     yield Static("")
@@ -8921,45 +9222,65 @@ if _TEXTUAL_AVAILABLE:
 
     class SwarmPane(VerticalScroll):
         """The right panel's Swarm tab, once its agent tab ran a swarm: the team (each agent's state, step and
-        latest action) and the team's chat."""
+        latest action; those at work first), buttons for the one selected with a click, and the team's chat."""
 
         ALLOW_MAXIMIZE = True
+        BINDINGS = [Binding("enter", "message", show=False)]
 
         def __init__(self, tab: AgentTab, **kwargs):
             super().__init__(**kwargs)
-            self.tab, self._next, self._shown = tab, 0.0, None
+            self.tab, self._next, self._shown, self.selected = tab, 0.0, None, "orchestrator"
 
         def compose(self) -> ComposeResult:
-            yield Static(classes="head")
+            yield _Rows(classes="team")  # (it stays while the chat scrolls)
             yield Static(classes="body")
+
+        on_paste, on_key = OutputLog.on_paste, OutputLog.on_key  # typing here goes to the prompt
+
+        def pick(self, name: str) -> None:
+            self.selected = name
+            self.update(force=True)
+
+        def action_message(self) -> None:
+            if self.selected in self.tab.agent.team():
+                self.app.write_to(self.selected)
 
         def update(self, force: bool = False) -> None:
             now = time.monotonic()
             if not self.is_mounted or (not force and now < self._next):
                 return
-            self._next, swarm, head = now + 0.5, self.tab.agent.swarm, Text()
+            self._next, swarm, team = now + 0.5, self.tab.agent.swarm, self.query_one(".team", _Rows)
             if swarm is None:
-                self.query_one(".head", Static).update(Text(" Starting the swarm…", _C_DIM))
+                team.update(Text(" Starting the swarm…", _C_DIM))
                 return
-            members = list(swarm.members.values())
+            members, at_work = list(swarm.members.values()), self.tab.agent.team()
             working = sum(m["state"] == "running" for m in members[1:])
-            head.append(" Team", "bold #ffff5f").append(
-                f" · {working} of {len(members) - 1} working · {_fmt_secs(now - swarm.started)}", "#87d7ff")
-            self.query_one(".head", Static).update(head)
-            with contextlib.suppress(OSError):  # the team and the chat: drawn again only when they change
-                shown = (swarm, os.path.getsize(swarm.channel),
-                         tuple((m["state"], m["agent"].step_count, m["action"]) for m in members))
+            rows, team.spans = [Text(" Team", "bold #ffff5f").append(f" · {working} of {len(members) - 1} working · "
+                                + _fmt_secs((swarm.ended or now) - swarm.started), "#87d7ff")], []
+            self.selected = self.selected if self.selected in at_work else "orchestrator"
+            for m in sorted(members, key=lambda m: m["state"] != "running"):
+                name, running, held = m["name"], m["state"] == "running", m["agent"].paused
+                mark, color = (("⏸" if held else "●", "#ffd75f") if running
+                               else ("✓", _C_OK) if m["state"] == "complete" else ("✗", _C_FAIL))
+                line = Text(f" {mark} ", color).append(name, "bold #e5e5e5").append(
+                    f" · step {m['agent'].step_count}" + (" · paused" * held if running else f" · {m['state']}")
+                    + f" · {m['action'] or _one_line(m['role'])}", _C_DIM)
+                if at_work and name == self.selected:
+                    line.stylize("on #1f5fa8", 1)
+                team.spans.append((len(rows), 0, None, lambda name=name: self.pick(name)))
+                rows.append(line)
+            if agent := at_work.get(self.selected):
+                buttons, spans = _order_buttons(self.app, agent, len(rows))
+                rows.append(buttons)
+                team.spans += spans
+            team.update(_crop(Text("\n").join(rows), max(1, team.size.width or self.size.width)))
+            with contextlib.suppress(OSError):  # the chat: drawn again only when it changes
+                shown = (swarm, os.path.getsize(swarm.channel))
                 if shown == self._shown and not force:
                     return
                 self._shown = shown
             text = Text()
-            for m in members:
-                running = m["state"] == "running"
-                mark, color = ("●", "#ffd75f") if running else ("✓", _C_OK) if m["state"] == "complete" else ("✗", _C_FAIL)
-                text.append(f" {mark} ", color).append(m["name"], "bold #e5e5e5").append(
-                    f" · step {m['agent'].step_count}" + ("" if running else f" · {m['state']}") + "\n", _C_DIM)
-                text.append(f"   {(m['action'] or m['role'])[:300]}\n", "#c8d0e0")
-            text.append("\n Chat", "bold #ffff5f").append(
+            text.append(" Chat", "bold #ffff5f").append(
                 f" · {os.path.relpath(swarm.channel, self.tab.agent.start_cwd)}\n", "#87d7ff")
             for line in swarm.transcript()[-400:]:
                 name, sep, rest = line.partition(": ")
@@ -8976,9 +9297,11 @@ if _TEXTUAL_AVAILABLE:
         """The right panel's Subagents tab, once its agent tab started subagents: a tree of them by the turn
         that started them (a click on a turn folds it; finished ones fold by themselves), each with its state,
         step and current command, and under it the work of the selected one (a click or ↑ ↓ selects another):
-        its task, replies, commands (a click unfolds the output) and report."""
+        its task, replies, commands (a click unfolds the output) and report. While that one works, buttons to
+        write to it (as Enter does), pause and stop it."""
 
-        BINDINGS = [Binding("up", "move(-1)", show=False), Binding("down", "move(1)", show=False)]
+        BINDINGS = [Binding("up", "move(-1)", show=False), Binding("down", "move(1)", show=False),
+                    Binding("enter", "message", show=False)]
 
         def __init__(self, tab: AgentTab, **kwargs):
             super().__init__(**kwargs)
@@ -8998,6 +9321,7 @@ if _TEXTUAL_AVAILABLE:
             with VerticalScroll(classes="tree") as tree:
                 tree.can_focus = False  # (a click on a row focuses the pane: ↑ ↓ then select)
                 yield _Rows(classes="rows")
+            yield _Rows(classes="orders")
             yield OutputLog(classes="work")
 
         on_paste, on_key = OutputLog.on_paste, OutputLog.on_key  # typing here goes to the prompt
@@ -9012,6 +9336,10 @@ if _TEXTUAL_AVAILABLE:
             took = _fmt_secs((s["ended"] or time.monotonic()) - s["started"])
             if s["state"] == "running":
                 asking = self.tab.pending_approval is not None and self.tab.pending_agent == s["name"]
+                agent = self.tab.agent.team().get(s["name"])
+                if agent and agent.paused and not asking:
+                    return "⏸", "#ffd75f", f"step {s['steps']} · {took} · " + (
+                        "paused" if s["doing"] == "paused" else f"pausing after this step · {s['doing']}")
                 return ("◆" if asking else spin, "#ffd75f", f"step {s['steps']} · {took} · "
                         + ("waiting for your approval" if asking else s["doing"]))
             return ("✓" if s["state"] == "complete" else "✗", _RUN_ENDS.get(s["state"], ("", _C_FAIL))[1],
@@ -9059,6 +9387,20 @@ if _TEXTUAL_AVAILABLE:
             body = self.query_one(".rows", _Rows)
             body.spans = [(row, 0, None, callback) for row, (_, callback) in enumerate(rows)]
             body.update(_crop(Text("\n").join(line for line, _ in rows), max(1, body.size.width or width)))
+            agent, orders = self._at_work(), self.query_one(".orders", _Rows)
+            orders.display = agent is not None
+            if agent:
+                buttons, orders.spans = _order_buttons(self.app, agent)
+                orders.update(_crop(buttons, width))
+
+        def _at_work(self) -> TempleAgent | None:
+            """The selected subagent, while it works."""
+            s = self.selected
+            return self.tab.agent.team().get(s["name"]) if s and s["state"] == "running" else None
+
+        def action_message(self) -> None:
+            if agent := self._at_work():
+                self.app.write_to(agent.name)
 
         def toggle(self, batch: int) -> None:
             self.toggled ^= {batch}
@@ -9183,6 +9525,7 @@ if _TEXTUAL_AVAILABLE:
             self._run_started = self._cmd_started = time.monotonic()
             self.pending_approval: str | None = None  # a command waiting for the user's verdict
             self.pending_agent = ""  # the swarm agent that asks for it ("": this tab's agent)
+            self.pending_request: list | None = None  # its question, for the sink's answer
             self.pending_question: str | None = None  # an ask_user question waiting for the user's answer
             self.queued_suggestions: list[str] = []  # shown when typed, not read by the agent yet
             self.draft = ""  # the prompt text while another tab is on screen
@@ -9305,8 +9648,14 @@ if _TEXTUAL_AVAILABLE:
                         log.write_line(f"  ▣ {text}", _C_DIM)
                     elif role == "user" and text.startswith("[UNDO]"):
                         log.write_line(text, _C_DIM)
+                    elif role == "user" and text.startswith("[Subagent "):  # its report
+                        head, _, report = text.partition("\n")  # (its "you" is the agent)
+                        head = head.strip("[]").replace(" by you", " by the agent").replace(" by the user", " by you")
+                        log.begin_fold(head, "#ffd75f")
+                        log.write_line(report, "#c8d0e0")
+                        log.end_fold()
                     elif (role == "user" and text and not _is_continuation(msg) and text != _CONTINUE_PROMPT
-                          and not text.startswith("[PLAN MODE")):
+                          and not text.startswith(("[PLAN MODE", "[Subagents at work]"))):
                         prefix = next((x for x in _SUGGESTION_PREFIXES if text.startswith(x)), None)
                         if prefix:
                             self.write_suggestion(text[len(prefix):])
@@ -9523,7 +9872,8 @@ if _TEXTUAL_AVAILABLE:
                 if p.get("subagent"):
                     self.subagent_event(p)
                 line, sub = _swarm_line(p), p.get("subagent")
-                if line and not (sub and p.get("event") == "CMD_EXEC"):  # (a subagent's: in its pane)
+                if (line and not (sub and p.get("event") == "CMD_EXEC")  # (a subagent's: in its pane)
+                        and not (p.get("event") == "MESSAGE" and p.get("agent") == "user")):  # (shown when typed)
                     self._end_streams()
                     self._end_command()  # (a subagent's task: one row, a click shows the rest)
                     self.agent_log.write_line(line[0], _LOG_STYLES.get(line[1], "#c8d0e0"),
@@ -9532,6 +9882,12 @@ if _TEXTUAL_AVAILABLE:
                 if self.pane == "status" and self is self.app.tab:  # seen as it happens
                     self.changes_seen = len(self.agent.changes)
                 self.status.update(force=True)
+            elif kind == "WITHDRAWN":  # the subagent or swarm agent that asked was stopped
+                if p.get("request") is self.pending_request:
+                    self.pending_approval = None
+                    self.app._approval_closed(self)
+                    if self.phase == "approval":
+                        self.set_phase(self.resume_phase)
             elif kind == "CONSOLE_STREAM":
                 if p.get("label"):
                     self.console_log.begin_fold(p["label"].strip("[]").title(), "#ffd75f", rule=True)
@@ -9584,7 +9940,7 @@ if _TEXTUAL_AVAILABLE:
                 return
             if event == "STATUS_UPDATE":
                 s["steps"] = p.get("step", s["steps"])
-                s["doing"] = "thinking" if p.get("phase") == "llm_call" else s["doing"]
+                s["doing"] = {"llm_call": "thinking", "paused": "paused"}.get(p.get("phase"), s["doing"])
                 return
             if event == "CMD_EXEC":
                 s["doing"] = " ".join(TempleAgent.command_label(p.get("function_name"), p.get("command", "")).split())
@@ -9654,6 +10010,7 @@ if _TEXTUAL_AVAILABLE:
                     self.resume_phase = self.phase  # (after a subagent's: the agent may be busy meanwhile)
                 self.set_phase("approval")
                 self.pending_approval, self.pending_agent = p.get("command", ""), p.get("agent", "")
+                self.pending_request = p.get("request")
                 self.app._approval_requested(self)
             elif kind == "CMD_COMPLETE":
                 code, output = p.get("exit_code"), p.get("output") or ""
@@ -9671,11 +10028,11 @@ if _TEXTUAL_AVAILABLE:
                                f"{_fmt_secs(time.monotonic() - self._run_started)} · {_clock()}", style)
                 self.unseen = self is not self.app.tab
 
-        def write_suggestion(self, text: str, when: str = "") -> None:
+        def write_suggestion(self, text: str, when: str = "", title: str = "You · suggestion") -> None:
             """A suggestion for the agent: a rule over the text, indented, so it
             stands out from the agent's output when scrolling back."""
             log = self.agent_log
-            log.write_rule(" · ".join(filter(None, ("You · suggestion", when))), _C_SUGGEST)
+            log.write_rule(" · ".join(filter(None, (title, when))), _C_SUGGEST)
             for line in text.splitlines() or [""]:
                 log.write_line(f"    {line}", _C_USER)
 
@@ -9683,8 +10040,20 @@ if _TEXTUAL_AVAILABLE:
             """Steer the running agent with *text*: shown at once, in sight even
             while a command's or thinking's fold is open."""
             text = text.strip()
-            self.agent.inject_suggestion(text)
-            self.show_queued_suggestion(text)
+            if self.agent.inject_suggestion(text):
+                self.show_order("message", ["the team"], text)
+            else:
+                self.show_queued_suggestion(text)
+
+        def show_order(self, action: str, names: list[str], text: str) -> None:
+            """What the user had the agents at work do (see TempleAgent.order), in the log."""
+            def show() -> None:
+                if action == "message":
+                    self.write_suggestion(text, _clock(), "You → " + ", ".join(names))
+                self.agent_log.write_line(_order_line(action, names), _C_DIM if action == "message" else "#ffd75f")
+            self.agent_log.write_outside_fold(show)
+            if self.pane in ("subagents", "swarm"):  # (its marks and buttons)
+                self.right_pane.update(force=True)
 
         def show_queued_suggestion(self, text: str) -> None:
             """*text* reaches the agent later: shown now, in sight even inside an
@@ -9693,7 +10062,7 @@ if _TEXTUAL_AVAILABLE:
 
             def show() -> None:
                 self.write_suggestion(text, _clock())
-                self.agent_log.write_line("↳ queued: the agent reads it at its next step", _C_DIM)
+                self.agent_log.write_line(_order_line("message", []), _C_DIM)
             self.agent_log.write_outside_fold(show)
 
         def _begin_command(self, label: str) -> None:
@@ -9820,6 +10189,8 @@ if _TEXTUAL_AVAILABLE:
         SubagentPane { border: solid #6f8fc0; height: 1fr; background: #12488b; }
         SubagentPane .head { height: 1; background: #0b2f5e; }
         SubagentPane .tree { height: auto; max-height: 50%; }
+        SubagentPane .orders { height: 1; }
+        SwarmPane .team { dock: top; height: auto; max-height: 50%; background: #0b2f5e; }
         SubagentPane OutputLog, SubagentPane OutputLog:focus { border: none; border-top: solid #6f8fc0; height: 1fr;
                                                               border-title-color: #ffff5f; border-title-style: bold; }
         StatusPane .head { height: 1; background: #0b2f5e; }
@@ -9886,6 +10257,13 @@ if _TEXTUAL_AVAILABLE:
             yield PromptArea(self.history, id="prompt-input", placeholder="Type a task or /command…")
             yield Static(id="status-bar")
             yield FKeyBar(id="fkeys")
+
+        def get_default_screen(self):
+            """The main screen, with the focus in the prompt from the first moment: Textual gave it to the first
+            widget that can have it, the hidden FindBar, and a key typed that early ended the program."""
+            screen = super().get_default_screen()
+            screen.AUTO_FOCUS = "#prompt-input"
+            return screen
 
         # The current tab's parts.
         @property
@@ -10125,7 +10503,7 @@ if _TEXTUAL_AVAILABLE:
             if tab is not self.tab or tab.pending_approval is None or self._approval_screen is not None:
                 return
 
-            agent = tab.pending_agent  # (a swarm agent or a subagent)
+            agent, request = tab.pending_agent, tab.pending_request  # (a swarm agent or a subagent)
             sub = any(s["name"] == agent and s["state"] == "running" for s in tab.subs.values()) if agent else False
 
             def done(result) -> None:
@@ -10138,7 +10516,7 @@ if _TEXTUAL_AVAILABLE:
                 if verdict == "always":
                     self._set_auto_approve(True, tab)
                 approved = verdict in ("yes", "always")
-                tab.sink.resolve_approval(approved, suggestion)
+                tab.sink.resolve_approval(approved, suggestion, request)
                 if approved or suggestion.lower() in ("y", "yes"):  # (the agent takes those as answers)
                     tab.agent_log.write_line("  ✓ approved", _C_OK)
                 elif suggestion and suggestion.lower() not in ("n", "no"):
@@ -10156,7 +10534,7 @@ if _TEXTUAL_AVAILABLE:
             self.push_screen(screen, done)
 
         def _approval_closed(self, tab: AgentTab) -> None:
-            """*tab*'s run ended: drop its approval dialog if it is open."""
+            """*tab*'s run, or the agent that asks, ended: drop its approval dialog if it is open."""
             if tab is self.tab and self._approval_screen is not None:
                 screen, self._approval_screen = self._approval_screen, None
                 screen.retire()
@@ -10195,7 +10573,7 @@ if _TEXTUAL_AVAILABLE:
                 phase = ("?", "waiting for your answer")
             elif tab.agent.paused:
                 phase = ("⏸", f"paused {elapsed} · /pause resumes" if tab.phase == "paused"
-                         else "pausing after this step")
+                         else "paused · /pause resumes" if tab.phase == "swarm" else "pausing after this step")
             elif tab.phase == "retry":
                 phase = ("↻", tab.retry_text or "retrying")
             elif tab.phase == "running":
@@ -10207,6 +10585,9 @@ if _TEXTUAL_AVAILABLE:
                          else f"starting subagents {elapsed}")
             else:
                 phase = (spin, f"{tab.phase} {elapsed}")
+            held = sum(agent.paused for agent in tab.agent.team().values())
+            if busy and held and tab.phase in ("subagents", "swarm") and not tab.agent.paused:
+                phase = (spin, f"{phase[1]}, {held} paused")
             if busy and tab.phase == "writing" and tab._stream_chunks > 4:
                 rate = tab._stream_chunks / max(0.1, now - tab._stream_t0)
             else:
@@ -10254,6 +10635,8 @@ if _TEXTUAL_AVAILABLE:
                 self._slash_command(text)
                 return
             self.history.add(text)
+            if self.give_order(text):
+                return
             if self.tab.pending_question is not None:
                 self.tab.answer_question(text)
                 return
@@ -10262,6 +10645,25 @@ if _TEXTUAL_AVAILABLE:
                 return
             swarm, self._first_swarm = self._first_swarm, 0  # --swarm: the session's first request
             self.tab.start(text, swarm=swarm)
+
+        def give_order(self, text: str) -> bool:
+            """A line for the subagents or swarm agents at work (@name text, /stop name…); False: it is not one."""
+            tab, log = self.tab, self.agent_log
+            try:
+                order = tab.agent.order(text)
+            except ValueError as exc:
+                log.write_outside_fold(lambda why=str(exc): log.write_line(why, _C_FAIL))
+                if not self.prompt.text:
+                    self.prompt.set_text(text)  # to correct it
+                return True
+            if order:
+                tab.show_order(*order)
+            return order is not None
+
+        def write_to(self, name: str) -> None:
+            """Address what is typed in the prompt to *name*, a subagent or swarm agent at work."""
+            self.prompt.set_text(f"@{name} " + re.sub(r"^(@[\w-]+\s+)+", "", self.prompt.text))
+            self.prompt.focus()
 
         def _start_swarm(self, arg: str) -> None:
             """/swarm [N] TASK: a swarm of up to N agents (default: --swarm's, else 5) works on TASK."""
@@ -10307,7 +10709,9 @@ if _TEXTUAL_AVAILABLE:
                 "/suggest": lambda: self._answer_approval("suggest", arg),
             }
             skill = find_skills(os.getcwd()).get(command[1:]) if command not in actions else None
-            if command in actions:
+            if arg and command in _USER_ORDERS:
+                self.give_order(text)
+            elif command in actions:
                 actions[command]()
             elif skill:  # /<skill> [args]: a request to use it
                 self._submit(f"Use the {command[1:]} skill: read {skill[1]} first and follow it."
@@ -10799,8 +11203,9 @@ if _TEXTUAL_AVAILABLE:
             if not tab.busy():
                 self.notify("The agent is not running.", timeout=2)
             elif resume or tab.agent.paused:
-                if tab.agent.paused:
-                    tab.agent.pause(False)
+                held = tab.agent.paused
+                tab.agent.pause(False)  # (with those paused one by one)
+                if held:
                     tab.set_phase("thinking")
             else:
                 tab.agent.pause()
@@ -11309,13 +11714,25 @@ def _start_steering(args, agent: TempleAgent, sink: EventSink) -> _InputRouter |
         return None
 
     def steer(text: str) -> None:
-        agent.inject_suggestion(text)
-        sink.emit("SUGGESTION_QUEUED", {"text": text})
+        try:
+            action, to, said = agent.order(text) or ("message", [], text)
+        except ValueError as exc:
+            sink.emit("LOG", {"text": f"[STEER] {exc}", "style": "yellow"})
+            return
+        if action != "message":
+            sink.emit("LOG", {"text": f"[STEER] {_order_line(action, to)}", "style": "yellow"})
+            return
+        if not to:
+            agent.inject_suggestion(text)
+        sink.emit("SUGGESTION_QUEUED", {"text": said, **({"to": to} if to else {})})
 
     router = sink.router = _InputRouter(fd, steer)
+    router.on_close = lambda: agent.direct("resume", [  # (what the user paused: nobody could resume it)
+        paused for paused in (agent, *agent.team().values()) if paused.paused and paused.paused_by != "you"])
     sink.emit("LOG", {"style": "dim", "text": "[STEER] Type a message and press Enter: the agent reads it at its "
                       "next step" + (" (while a command runs, lines go to the command: start one with /steer to "
-                                     "steer the agent instead)" if router.tty else "") + "."})
+                                     "steer the agent instead)" if router.tty else "") + ". @NAME text writes to a "
+                      "subagent; /stop, /pause and /resume act on the agent, or on a subagent with its NAME."})
     return router
 
 
