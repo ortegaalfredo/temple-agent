@@ -1,6 +1,22 @@
 Temple Agent changelog
 ======================
 
+3.7.0
+-----
+
+- New context compression algorithm: --compress-alg eocc, the End-of-Conversation
+  Compaction of "You don't need long context" (NVIDIA, arXiv 2611.05306). When
+  the context crosses 75% of --max-prompt-len, the model writes a recap of what
+  the rest of the work needs, and goes on from it in a fresh conversation: the
+  system prompt, your request word for word and the recap. It is made for short
+  contexts, e.g. --max-prompt-len 48000. The default is still
+  context-compressor-llm.
+- The recap is asked for in the running conversation, with the settings of any
+  other step, so a server with prefix caching (vLLM, SGLang, llama.cpp...) does
+  not have to read the conversation again.
+- A restored session no longer shows the program's own notes about a compaction
+  as if you had typed them, and shows such a recap as a fold.
+
 3.6.0
 -----
 

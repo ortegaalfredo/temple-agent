@@ -505,6 +505,260 @@ class TestRunner:
                    not any(m["role"] == "system" for m in c.conversation_history[1:]),
                    repr(c.conversation_history))
 
+    def _eocc(self, answer, window=16000, **overrides):
+        """An agent with eocc and a fake model: *answer*(n, params) gives the chunks of its n-th call (from 0), or an
+        exception. A call that asks for a recap is counted apart, and *answer* gets "recap 0", "recap 1"..."""
+        import types
+        calls, counts = [], {"step": 0, "recap": 0}
+
+        class Model:
+            def __init__(self):
+                self.chat = types.SimpleNamespace(completions=self)
+
+            def create(self, **params):
+                recap = str(params["messages"][-1]["content"]).startswith("Stop work. Write only a concise handoff recap")
+                kind = "recap" if recap else "step"
+                calls.append((kind, {**params, "messages": [dict(m) for m in params["messages"]]}))
+                counts[kind] += 1
+                out = answer(f"recap {counts['recap'] - 1}" if recap else counts["step"] - 1, params)
+                if isinstance(out, Exception):
+                    raise out
+                for chunk in out:
+                    if chunk.usage:  # a server that counts as the agent estimates
+                        chunk.usage.prompt_tokens = (c._estimate_input_tokens(params["messages"])
+                                                     + c._schema_tokens(params.get("tools")))
+                return iter(out)
+        c = self.make_commander(**{"max_prompt_len": window, "compress_algorithm": "eocc", "max_steps": 40, **overrides})
+        c.client, c.task_summary_enabled = Model(), False
+        return c, calls
+
+    _RECAP_TEXT = "1. Objective - find the numbers.\n2. Progress and facts - {}\n6. Remaining plan - read on. " + "x" * 200
+
+    def test_eocc(self):
+        """--compress-alg eocc: at 75% of the window the model writes a recap in the running conversation (the same
+        prompt so far, tools and settings, for the prompt cache) and goes on in a fresh one with it."""
+        for window, cap in ((48000, 12000), (32000, 8000), (24000, 6000), (16000, 4000), (100000, 20000)):
+            c = self.make_commander(max_prompt_len=window, compress_algorithm="eocc")
+            gpt = self.make_commander(max_prompt_len=window, compress_algorithm="eocc", model="gpt-test")
+            if (c._prompt_budget(), gpt._prompt_budget(), c._reply_cap()) != (window * 3 // 4, window * 3 // 4, cap):
+                break
+        self.check("eocc: it compacts at 75% of the window, whose rest is for a reply",
+                   window == 100000 and c._prompt_budget() == 75000, repr((window, c._prompt_budget(), c._reply_cap())))
+        c = self.make_commander(max_prompt_len=32000)
+        self.check("eocc: the other algorithms' budget and reply cap are as before",
+                   (c._prompt_budget(), c._reply_cap()) == (16000, 16000), repr((c._prompt_budget(), c._reply_cap())))
+        self.check("eocc: --compress-alg takes the name in any case",
+                   aic.build_parser().parse_args(["--compress-alg", "EoCC"]).compress_alg == "eocc")
+
+        def answer(n, params):
+            if isinstance(n, str):
+                return [fake_openai.content_chunk(self._RECAP_TEXT.format(f"fact of {n}")), fake_openai.usage_chunk(1, 1)]
+            if n == 24:
+                return self._call("task_complete", {"summary": "all read"})
+            if n == 3:
+                c.inject_suggestion("use metric units")
+            return self._call("execute_bash", {"command": f"echo number {n}; printf 'x%.0s' $(seq 3000)"}, id=f"c{n}")
+        c, calls = self._eocc(answer)
+        status = c.run("Read the numbers\nand add them.")
+        kinds = [kind for kind, _ in calls]
+        at = [i for i, kind in enumerate(kinds) if kind == "recap"]
+        self.check("eocc: a run goes on over several compactions", status == "complete" and len(at) >= 2,
+                   repr((status, kinds)))
+        ask, before, after = calls[at[0]][1], calls[at[0] - 1][1], calls[at[0] + 1][1]
+        self.check("eocc: the recap is asked for at the end of the running conversation, as its next call",
+                   ask["messages"][:len(before["messages"])] == before["messages"]
+                   and [m["role"] for m in ask["messages"][len(before["messages"]):]] == ["assistant", "tool", "user"]
+                   and {key for key in {*ask, *before} if ask.get(key) != before.get(key)} == {"messages", "max_tokens"},
+                   repr([m["role"] for m in ask["messages"]]))  # (or the server's prompt cache could not serve it)
+        self.check("eocc: the recap has a bound, and its call stays within the window",
+                   "at most about 400 words" in ask["messages"][-1]["content"] and ask["max_tokens"] <= 4000
+                   and c._estimate_input_tokens(ask["messages"]) + c._schema_tokens(ask["tools"]) + ask["max_tokens"]
+                   <= 16000, repr(ask["max_tokens"]))
+        fresh = after["messages"]
+        self.check("eocc: the fresh conversation is the system prompt, the task and the recap",
+                   fresh[:2] == before["messages"][:2] and fresh[1]["content"] == "Read the numbers\nand add them."
+                   and fresh[2]["content"].startswith(aic._RECAP) and "fact of recap 0" in fresh[2]["content"]
+                   and [m["role"] for m in fresh] == ["system", "user", "user"], repr([m["role"] for m in fresh]))
+        second, then = calls[at[1]][1]["messages"], calls[at[1] + 1][1]["messages"]
+        self.check("eocc: the next recap is made of the last one and what followed, and replaces it",
+                   "fact of recap 0" in second[2]["content"] and len(second) > 5 and "fact of recap 1" in str(then)
+                   and "fact of recap 0" not in str(then) and str(then).count(aic._RECAP) == 1, repr(then)[:600])
+        self.check("eocc: the steps are the model's own, a recap is none", c.step_count == 25, repr(c.step_count))
+
+    def test_eocc_keeps(self):
+        """What a compaction with eocc carries over: the first message and the current request word for word, the
+        messages the model has not answered, the task list; not another algorithm's summary, nor old outputs."""
+        def big(n):
+            return "\n".join(f"line {n}.{i} " + "y" * 60 for i in range(90))
+
+        def recap(n, params):
+            return [fake_openai.content_chunk(self._RECAP_TEXT.format("all of it")), fake_openai.usage_chunk(1, 1)]
+        c, calls = self._eocc(recap, window=32000)
+        c._current_request = {"role": "user", "content": "second request"}
+        call = {"id": "a1", "type": "function", "function": {"name": "execute_bash", "arguments": "{}"}}
+        c.conversation_history = [
+            {"role": "system", "content": "SYSTEM" + aic._SUMMARY_MARKER + "an older summary"},
+            {"role": "user", "content": "first request"}, {"role": "assistant", "content": "done"}, c._current_request,
+            *(m for n in range(12) for m in ({"role": "assistant", "content": "", "tool_calls": [{**call, "id": f"a{n}"}]},
+                                            {"role": "tool", "tool_call_id": f"a{n}", "content": big(n)})),
+            {"role": "user", "content": "[Suggestion from user] in metric units"},
+            {"role": "user", "content": "[Subagents at work]\n- one"}]
+        c.todos = [{"text": "read", "status": "done"}]
+        before = json.dumps(c.conversation_history)
+        self.check("eocc: compacts when over the threshold", c._context_compress() is True and len(calls) == 1)
+        c._compaction_note()
+        texts = [aic._content_text(m["content"]) for m in c.conversation_history]
+        self.check("eocc: both requests, the recap, the unanswered message, the task list",
+                   texts[:3] == ["SYSTEM", "first request", "second request"] and texts[3].startswith(aic._RECAP)
+                   and texts[4] == "[Suggestion from user] in metric units" and len(texts) == 6
+                   and texts[5].startswith("[CONTEXT COMPACTED]") and "read" in texts[5], repr(texts)[:700])
+        asked = calls[0][1]["messages"]
+        self.check("eocc: the recap's author sees the older summary and all outputs in full",
+                   "an older summary" in asked[0]["content"] and all(big(n) in str(m["content"]) for n, m in enumerate(
+                       m for m in asked if m["role"] == "tool"))
+                   and "the user's first message, their current request (word for word)" in asked[-1]["content"])
+        steps = len(calls)
+        self.check("eocc: right after a compaction there is nothing to recap",
+                   c._compress_eocc(20_000, 21_000) is False and len(calls) == steps and len(c.conversation_history) == 6)
+
+        # No room for the turn (outputs that came all at once): the oldest are cut, for the recap's call only
+        full = json.loads(before) + [
+            {"role": "assistant", "content": "", "tool_calls": [{**call, "id": f"b{n}"} for n in range(5)]},
+            *({"role": "tool", "tool_call_id": f"b{n}", "content": big(f"b{n}")} for n in range(5))]
+        c, calls = self._eocc(recap, window=32000)
+        aic._CONTEXT_WINDOWS[(c.base_url, c.model)] = 150_000
+        try:
+            c.conversation_history = json.loads(json.dumps(full))
+            c._context_compress()
+        finally:
+            del aic._CONTEXT_WINDOWS[(c.base_url, c.model)]
+        self.check("eocc: a server with a larger window gets the conversation as it is (the prompt cache has it)",
+                   calls[0][1]["messages"][:-1] == c._validate_messages(full) and calls[0][1]["max_tokens"] == 8000,
+                   repr((len(calls[0][1]["messages"]), len(full), calls[0][1]["max_tokens"])))
+        c, calls = self._eocc(recap, window=32000)
+        c.conversation_history = full
+        c._context_compress()
+        tools = [m["content"] for m in calls[0][1]["messages"] if m["role"] == "tool"]
+        self.check("eocc: when the outputs leave no room for the recap, the oldest are cut for its call",
+                   "characters cut: the context is full" in tools[0] and tools[-1] == big("b4")
+                   and c._estimate_input_tokens(calls[0][1]["messages"]) + calls[0][1]["max_tokens"] <= 32000
+                   and "in metric units" not in str(c.conversation_history[-1]), repr([len(t) for t in tools]))
+
+        # Stopped while the model writes it
+        c, calls = self._eocc(lambda n, params: (c.stop_event.set(), recap(n, params))[1], window=32000)
+        c.conversation_history = json.loads(before)
+        self.check("eocc: a stop during the recap leaves the conversation as it was",
+                   c._context_compress() is None and json.dumps(c.conversation_history) == before)
+
+    def test_eocc_fallbacks(self):
+        """A recap that is of no use (a tool call, cut off, refused) is asked for again without tools and thinking;
+        then the default algorithm compresses. A prompt the server refused is cut for the recap's call."""
+        class Refused(Exception):
+            status_code = 400
+        good = [fake_openai.content_chunk(self._RECAP_TEXT.format("fine")), fake_openai.usage_chunk(1, 1)]
+        cut = [fake_openai.content_chunk(self._RECAP_TEXT.format("cut")), fake_openai.usage_chunk(1, 1)]
+        cut[0].choices[0].finish_reason = "length"
+        bad = {"a tool call": self._call("execute_bash", {"command": "ls"}),
+               "a tool call as text": [fake_openai.content_chunk("I go on.\n<tool_call>\n<function=execute_bash>\n"
+                                                                 + "<parameter=command>ls</parameter>" * 20)],
+               "a few words": [fake_openai.content_chunk("Sure.")], "a recap that was cut off": cut,
+               "a refusal": Refused("the last message is not supported")}
+
+        def history(c):
+            c.conversation_history = [{"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "task"}]
+            for n in range(8):
+                c.conversation_history += [
+                    {"role": "assistant", "content": f"step {n}", "tool_calls": [
+                        {"id": f"a{n}", "type": "function", "function": {"name": "execute_bash", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": f"a{n}", "content": f"output {n} " + "z" * 5000}]
+        failed = []
+        for what, reply in bad.items():
+            c, calls = self._eocc(lambda n, params: reply if n == "recap 0" else good)
+            history(c)
+            c._context_compress()
+            again = calls[1][1] if len(calls) == 2 else {}
+            if not ("fine" in str(c.conversation_history) and "tools" not in again and "tool_choice" not in again
+                    and again.get("extra_body", {}).get("chat_template_kwargs", {}).get("enable_thinking") is False):
+                failed.append((what, len(calls), str(c.conversation_history)[:300]))
+        self.check("eocc: a recap of no use is asked for again without tools and thinking", not failed, repr(failed))
+        summary = [fake_openai.content_chunk("<summary>an anchored summary</summary>"), fake_openai.usage_chunk(1, 1)]
+        c, calls = self._eocc(lambda n, params: bad["a few words"] if isinstance(n, str) else summary)
+        history(c)
+        c._context_compress()
+        self.check("eocc: after two of them the default algorithm compresses",
+                   [kind for kind, _ in calls] == ["recap", "recap", "step"]
+                   and aic._SUMMARY_MARKER + "an anchored summary" in c.conversation_history[0]["content"]
+                   and "output 7" in str(c.conversation_history[-1]), repr([kind for kind, _ in calls]))
+        thought = [fake_openai.content_chunk("<think>I should " + "think " * 50 + "</think>\n"
+                                             + self._RECAP_TEXT.format("after thinking"))]
+        c, calls = self._eocc(lambda n, params: thought)
+        history(c)
+        c._context_compress()
+        self.check("eocc: thinking that came as text is not part of the recap",
+                   "after thinking" in str(c.conversation_history) and "I should" not in str(c.conversation_history))
+
+        # The server refuses a prompt that the estimate let through
+        def answer(n, params):
+            if n == 0:
+                return Refused("This model's maximum context length is 8192 tokens")
+            return good if isinstance(n, str) else self._done()
+        c, calls = self._eocc(answer, window=100000)
+        c.persist_history = True
+        history(c)
+        status = c.run("go on")
+        self.check("eocc: a refused prompt is compacted from a shorter copy, and the run goes on",
+                   status == "complete" and [kind for kind, _ in calls] == ["step", "recap", "step"]
+                   and c._estimate_input_tokens(calls[1][1]["messages"]) < 0.9 * c._estimate_input_tokens(calls[0][1]["messages"])
+                   and "fine" in str(calls[2][1]["messages"]), repr((status, [kind for kind, _ in calls])))
+
+    def test_eocc_tui(self):
+        """In the TUI a restored conversation shows the recap as a fold, not as something the user typed (nor the
+        program's note about what it kept); F1 says when eocc compacts."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("eocc tui: skipped (textual missing)", True)
+            return
+        import asyncio
+
+        async def scenario():
+            r = {}
+            app = aic.CommanderApp(self._tui_args(compress_alg="eocc", max_prompt_len=48000), aic.PromptHistory(None))
+            async with app.run_test(size=(100, 40)) as pilot:
+                await pilot.pause(0.2)
+                tab, log = app.tab, app.agent_log
+                tab.agent.conversation_history = [
+                    {"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "count the stations"},
+                    {"role": "user", "content": f"{aic._RECAP} The context was full.\n\n1. Objective - count them."},
+                    {"role": "user", "content": "[CONTEXT COMPACTED] What the program knows of this work:\n- a.txt"},
+                    {"role": "assistant", "content": "There are three."}]
+                log.clear()
+                tab.render_history()
+                await pilot.pause(0.1)
+                lines = log._lines
+                at = next((i for i, line in enumerate(lines) if line.plain.startswith(
+                    "▸ The context was compacted here: the agent's recap of its work")), None)
+                shown = {lines[row[0]].plain for row in log._rows}
+                r["a restored session shows the recap as a fold, closed"] = (
+                    at is not None and lines[at + 1].plain == "1. Objective - count them." and lines[at].folded is True
+                    and "1. Objective - count them." not in shown)
+                r["not as the user's words, nor the program's note"] = (
+                    [line.plain for line in lines if line.rule].count("You") == 1
+                    and "The context was full" not in log.plain_text and "[CONTEXT COMPACTED]" not in log.plain_text
+                    and "There are three." in log.plain_text)
+                await pilot.press("f1")
+                await pilot.pause(0.3)
+                r["F1 says when it compacts"] = dict(app.screen._session())["Context"] == (
+                    "48000 tokens · eocc compression at 36000")
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+        for name, ok in results.items():
+            self.check(f"eocc tui: {name}", ok)
+
     def test_prompt_budget_reserves_output(self):
         # For non-"gpt" models the prompt must stay under
         # max_prompt_len - max_tokens so the completion fits in the window.
@@ -7742,6 +7996,10 @@ def main():
     runner.test_compress_target_default()
     runner.test_explicit_algorithm_dispatch()
     runner.test_context_compressor_llm()
+    runner.test_eocc()
+    runner.test_eocc_keeps()
+    runner.test_eocc_fallbacks()
+    runner.test_eocc_tui()
     runner.test_prompt_budget_reserves_output()
     runner.test_history_truncate_respects_output_reservation()
     runner.test_estimate_tokens()

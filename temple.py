@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.6.0"
+__version__ = "3.7.0"
 
 import argparse
 import asyncio
@@ -189,6 +189,7 @@ DEFAULT_MAX_PROMPT_LEN = 100000
 USER_AGENT = "Mozilla/5.0 (compatible; OpenAI-Client/1.0)"
 _SUMMARY_MARKER = "\n\n[Prior conversation summary]\n"
 _CONTINUE_PROMPT = "Continue with the current task."
+_RECAP = "[HANDOFF RECAP]"  # starts the message a fresh conversation goes on from (see _compress_eocc)
 _CONTINUATION_PREFIX = "Continue working on the task. You previously responded without using any tools."
 _VALID_ROLES = ("system", "user", "assistant", "tool", "developer", "function")
 # Agent commands run on a PTY nobody reads interactively: a pager (git log,
@@ -2838,17 +2839,22 @@ class TempleAgent:
 
     # --- Context compression -------------------------------------------------
 
+    EOCC_THRESHOLD = 0.75  # eocc compacts at this share of the window: the rest is for the recap (and any reply)
+    _prompt_refused = False  # by the server, as too long: this compaction is for that
+
     def _reply_cap(self) -> int:
         """The reply cap sent and reserved out of the window: max_tokens, at most half
         the window (a cap as large as the window would leave the prompt no room)."""
-        return max(1, min(self.max_tokens, self.max_prompt_len // 2))
+        share = 1 - self.EOCC_THRESHOLD if self.compress_algorithm == "eocc" else 0.5
+        return max(1, min(self.max_tokens, int(self.max_prompt_len * share)))
 
     def _prompt_budget(self) -> int:
         """Tokens the prompt may use: the window minus the completion reservation
-        (only models that are sent a reply cap reserve it)."""
-        if self._max_tokens_param():
-            return max(0, self.max_prompt_len - self._reply_cap())
-        return self.max_prompt_len
+        (only models that are sent a reply cap reserve it); with eocc, its threshold."""
+        budget = self.max_prompt_len - self._reply_cap() if self._max_tokens_param() else self.max_prompt_len
+        if self.compress_algorithm == "eocc":
+            budget = min(budget, int(self.max_prompt_len * self.EOCC_THRESHOLD))
+        return max(0, budget)
 
     def _openai_style(self) -> bool:
         """OpenAI model names (gpt-oss aside, which vLLM/llama.cpp serve): no max_tokens, no extra_body."""
@@ -2884,13 +2890,15 @@ class TempleAgent:
             budget = max(1, min(budget, int(total_tokens * 0.75)))
         elif total_tokens <= budget:
             return
+        self._prompt_refused = force
         self._status("compressing")
         algorithm = getattr(self, f"_compress_{self.compress_algorithm.replace('-', '_')}", None)
         if algorithm is None:
             self._log(f"[COMPRESS] Unknown context-compression algorithm '{self.compress_algorithm}'. "
                       f"Falling back to 'truncate'.", style="yellow")
             algorithm = self._compress_truncate
-        algorithm(budget, total_tokens)
+        if algorithm(budget, total_tokens) is False:  # nothing changed
+            return
         for cp in self.checkpoints:  # /undo puts back only the files from here on
             cp["request"] = None
         return True
@@ -3140,6 +3148,108 @@ Remember to not exceed 5000 characters, its very important that the summary to b
         self.conversation_history = new_history
         self._log(f"[COMPRESS] Summarized {_count(len(log) - len(retained) + (request is not None), 'message')}; "
                   f"prompt is now ~{self._estimate_input_tokens(new_history)} tokens.", style="yellow")
+
+    def _handoff_recap(self, budget: int, total: int, task: str) -> str:
+        """The model's recap of the running conversation, asked for at its end (see _compress_eocc); "": none that
+        is of use."""
+        # (the structure of the paper's compaction prompts, appendices A and G, for any kind of task)
+        messages = self._validate_messages([*self.conversation_history, {"role": "user", "content": f"""\
+Stop work. Write only a concise handoff recap, as the text of your reply; do not call tools.
+
+Your context is almost full: the conversation will now reset to the system prompt, {task} (word for word) and this recap. Files, background jobs and everything else on the machine stay as they are. What you read, ran, found or decided is gone unless the recap has it.
+
+It is not a history of the work but a brief for the rest of it: choose what the next stretch needs and leave out what it does not.
+
+1. Objective - one line describing the required result; then what was asked for, corrected or decided later, close to the words used, and any other rule you still have to follow.
+2. Progress and facts - the best result so far, and what the rest of the work relies on: exact values with their sources (paths and line numbers, URLs, commands), relevant names, important output and errors. Keep what you observed apart from what you assume.
+3. Changes made - each file or other thing changed or created, what changed, and whether it was verified.
+4. Verification - the exact checks run and their outcomes, obstacles and workarounds.
+5. Dead ends - what failed or was ruled out and should not be tried again.
+6. Remaining plan - the open steps, in order; the immediate next command or edit; and the condition for completion.
+
+If output you still need was cut short, give a narrow command that gets it. Do not invent observations, and do not repeat the text of the task. Use at most about {min(1500, max(300, self.max_prompt_len // 40))} words.
+
+Do not draft the recap in your thinking, which is not kept, and do not put it in a tool call: begin your reply with "1. Objective"."""}])  # (copies)
+
+        def used() -> int:  # in the server's tokens
+            return int((self._estimate_input_tokens(messages) + self._schema_tokens(self._tools()))
+                       * (self._token_ratio or 1))
+        window = self.max_prompt_len  # (this one call may go past it, if the server says that its window is larger)
+        if not self._prompt_refused:
+            window = max(window, _served_context_window(self.client, self.base_url, self.api_key, self.model) or 0)
+        if self._prompt_refused or used() > window * 7 // 8:
+            # Too little room for the recap: old outputs, images and reasoning go (and with them the prompt cache).
+            for msg in messages[:-1]:
+                if total <= budget:
+                    break
+                size = self._estimate_message_tokens(msg)
+                msg.pop("reasoning_content", None)
+                _drop_images(msg, "the context is full")
+                if msg.get("role") == "tool" and len(text := str(msg.get("content") or "")) > 400:
+                    msg["content"] = (f"{text[:200]}\n[... {len(text) - 300} characters cut: the context is full "
+                                      f"...]\n{text[-100:]}")
+                total -= size - self._estimate_message_tokens(msg)
+            if total > budget * 7 // 6:
+                return ""
+        room = max(window // 8, window - used())
+        # First with exactly what every step's call sends: the server's prompt cache then has all but the last
+        # message (a tool_choice or less thinking would change the start of the prompt with some models and
+        # servers). A model that calls a tool or thinks for too long is asked again without both.
+        for plain in (False, True):
+            try:
+                reply = self.call_llm_api(messages, use_tools=not plain, stream_display=False, stream_label=_RECAP,
+                                          enable_thinking=not plain, show_thinking=False, max_tokens=room,
+                                          reasoning_effort="low" if plain else None)["choices"][0]["message"]
+            except Exception as exc:
+                if self.stop_event.is_set() or _is_retryable(exc):  # (it was retried)
+                    break
+                continue
+            recap = re.sub(r"(?s)^.*</think>", "", reply.get("content") or "").strip()
+            call = re.search(r"(?m)^\s*(<\W{0,2}(\w+:)?(tool|function)[\W_]?(call|=)|\[TOOL_CALLS])", recap)  # as text
+            if not reply.get("truncated") and len(recap[:call and call.start()]) >= 200:
+                return recap
+            if self.stop_event.is_set():
+                break
+        return ""
+
+    def _compress_eocc(self, budget: int, total_tokens: int):
+        """End-of-Conversation Compaction (EoCC; Belcak et al., "You don't need long context", arXiv 2611.05306):
+        when the context crosses the threshold, the model is told in the running conversation to write a bounded
+        recap of what the rest of the work needs, and goes on in a fresh one: the system prompt, the task and the
+        recap. Kept besides: what came for the model since its last reply. False: nothing changed."""
+        hist, protected = self.conversation_history, self._protected_messages()
+        last = max((i for i, m in enumerate(hist) if m.get("role") == "assistant"), default=0)
+        if not last:  # no work to recap: a long task, or a recap just made
+            return False if total_tokens <= budget * 7 // 6 else self._compress_truncate(budget, total_tokens)
+        self._log(f"[COMPRESS] Using 'eocc': ~{total_tokens} tokens exceed the threshold ({budget}). Asking for a "
+                  f"recap to go on from in a fresh conversation.", style="yellow")
+        asked = [m for m in protected if m.get("role") == "user"]
+        task = "the task" if len(asked) < 2 else "the user's first message, their current request"
+        recap = self._handoff_recap(budget, total_tokens, task)
+        if self.stop_event.is_set():
+            return False
+        if not recap:
+            self._log("[COMPRESS] The model wrote no usable recap; using 'context-compressor-llm'.", style="yellow")
+            return self._compress_context_compressor_llm(budget, total_tokens)
+        news, room = [], budget // 4
+        for msg in reversed(hist[last + 1:]):  # (a report, a suggestion: the recap may have passed over them)
+            text, size = _content_text(msg.get("content")), self._estimate_message_tokens(msg)
+            if (msg.get("role") == "user" and size <= room and not _image_count(msg) and not _is_continuation(msg)
+                    and not text.startswith(("[CONTEXT COMPACTED]", "[Subagents at work]"))
+                    and not any(msg is p for p in protected)):
+                news.insert(0, msg)
+                room -= size
+        if hist[0].get("role") == "system":  # (without another algorithm's summary: the recap has it)
+            system = _content_text(hist[0].get("content")).partition(_SUMMARY_MARKER)[0]
+            protected[0] = {"role": "system", "content": system}
+        self.conversation_history = [*protected, {"role": "user", "content": (
+            f"{_RECAP} The context was full, so the conversation was reset. You are in the middle of the work asked "
+            f"for above; this recap, which you wrote just before, is what you have of it. Files and background jobs "
+            f"are as you left them. Go on with the remaining plan: do not start over, and do not repeat what the "
+            f"recap reports as done.\n\n{recap}")}, *news]
+        gone = _count(len(hist) - len(protected) - len(news), "message")
+        self._log(f"[COMPRESS] Fresh conversation: the recap stands for {gone}; prompt is now "
+                  f"~{self._estimate_input_tokens(self.conversation_history)} tokens.", style="yellow")
 
     def _refresh_system_prompt(self):
         """Refresh the system prompt for a new run, keeping any anchored summary."""
@@ -5665,6 +5775,7 @@ Rules:
                     self.on_step()
                 if self._context_compress(force=overflow_retries > 0):
                     self._compaction_note()
+                    warned &= self.compress_algorithm != "eocc"  # (that note went with the old conversation)
                 # Compression can split an assistant/tool pair; repair before saving/sending.
                 self.conversation_history = self._sanitize_tool_pairing(self.conversation_history)
                 self.save_session("before_llm_call")
@@ -9219,8 +9330,9 @@ if _TEXTUAL_AVAILABLE:
                 ("Replies", f"up to {agent.max_tokens} tokens · reasoning effort {effort}"
                             + (" (rejected by the endpoint)" if agent._effort_rejected else
                                f" (the endpoint takes {used} instead)" if used != agent.reasoning_effort else "")),
-                ("Context", f"{agent.max_prompt_len} tokens · {agent.compress_algorithm} compression to "
-                            f"{agent.compress_target:g} of it" + (" · fast mode" if agent.fast else "")),
+                ("Context", f"{agent.max_prompt_len} tokens · {agent.compress_algorithm} compression "
+                            + (f"at {agent._prompt_budget()}" if agent.compress_algorithm == "eocc"
+                               else f"to {agent.compress_target:g} of it") + (" · fast mode" if agent.fast else "")),
                 ("Commands", f"auto-approve {on(self.tab.auto_approve)} · ask before reads "
                              f"{on(not agent.auto_approve_reads)} · questions {on(agent.ask_user)} · plan mode "
                              f"{on(agent.plan_mode)} · subagents {on(agent.subagents)} · timeout "
@@ -9774,8 +9886,12 @@ if _TEXTUAL_AVAILABLE:
                         log.begin_fold(head, "#ffd75f")
                         log.write_line(report, "#c8d0e0")
                         log.end_fold()
+                    elif role == "user" and text.startswith(_RECAP):
+                        log.begin_fold("The context was compacted here: the agent's recap of its work", "#ffd75f")
+                        log.write_line(text.partition("\n\n")[2], "#c8d0e0")
+                        log.end_fold()
                     elif (role == "user" and text and not _is_continuation(msg) and text != _CONTINUE_PROMPT
-                          and not text.startswith(("[PLAN MODE", "[Subagents at work]"))):
+                          and not text.startswith(("[PLAN MODE", "[Subagents at work]", "[CONTEXT COMPACTED]"))):
                         prefix = next((x for x in _SUGGESTION_PREFIXES if text.startswith(x)), None)
                         if prefix:
                             self.write_suggestion(text[len(prefix):])
@@ -12044,12 +12160,15 @@ def build_parser() -> argparse.ArgumentParser:
                              "{...}}}}, besides ~/.aic/mcp.json and this directory's .mcp.json (which asks first); "
                              "may be repeated. The servers run outside the sandbox")
     parser.add_argument("--no-mcp", action="store_true", help="Start no MCP servers")
-    parser.add_argument("--compress-alg", default="context-compressor-llm",
+    parser.add_argument("--compress-alg", default="context-compressor-llm", type=str.lower,
                         help="Context compression: 'context-compressor-llm' (default; LLM anchored summaries, "
-                             "falls back to truncate when no summary can be made) or 'truncate' (condense tool outputs, "
-                             "drop the oldest messages)")
+                             "falls back to truncate when no summary can be made), 'eocc' (End-of-Conversation "
+                             "Compaction: at 75%% of --max-prompt-len the model writes a recap of what the rest of the "
+                             "work needs and goes on from it in a fresh conversation; made for short contexts, e.g. "
+                             "--max-prompt-len 48000) or 'truncate' (condense tool outputs, drop the oldest messages)")
     parser.add_argument("--compress-target", type=_fraction, default=0.4,
-                        help="Fraction of the prompt budget kept after compressing (default: 0.4)")
+                        help="Fraction of the prompt budget kept after compressing (default: 0.4; eocc keeps only "
+                             "its recap)")
     parser.add_argument("--fast", action="store_true",
                         help="Fast mode: 'truncate' compression and a smaller system prompt")
     parser.add_argument("--reasoning-effort", default=None, help="Reasoning effort (e.g. low, medium, high)")

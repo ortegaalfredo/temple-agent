@@ -54,6 +54,7 @@ A similar session in the Norton Commander skin (`--norton`):
   - [How the budget works](#how-the-budget-works)
   - [The `truncate` algorithm](#the-truncate-algorithm)
   - [The `context-compressor-llm` algorithm](#the-context-compressor-llm-algorithm)
+  - [The `eocc` algorithm](#the-eocc-algorithm)
   - [Choosing an algorithm](#choosing-an-algorithm)
 - [Session persistence](#session-persistence)
   - [Saved conversations](#saved-conversations)
@@ -109,7 +110,7 @@ A similar session in the Norton Commander skin (`--norton`):
   summaries are), and the full output is saved to a file the model can grep.
 - **Background jobs** — servers, watchers and long builds run in the
   background; the agent is told when they exit.
-- **Context compression** — two pluggable algorithms keep the conversation
+- **Context compression** — three pluggable algorithms keep the conversation
   history within the model's prompt budget.
 - **OS-level sandbox** — optional [Landlock](https://landlock.io/) sandbox on
   Linux to restrict writes to the working directory, `/tmp`, `/dev`, and
@@ -255,8 +256,8 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--sandbox-write PATHS` | `:`-separated paths the agent may write, besides the current directory, `/dev` and a private `$TMPDIR` (default: the current directory and `/tmp`). |
 | `--sandbox-allow-ports PORTS` | `,`-separated TCP ports the agent's commands may connect to, on any host (e.g. `443,80`; default: all network). |
 | `--sandbox-disable-network` | The agent's commands cannot open TCP connections (the agent still reaches the endpoint). |
-| `--compress-alg` | Context-compression algorithm (`context-compressor-llm` or `truncate`). |
-| `--compress-target` | Fraction of the prompt budget retained as headroom (default: `0.4`). |
+| `--compress-alg` | Context-compression algorithm: `context-compressor-llm` (default), [`eocc`](#the-eocc-algorithm) or `truncate`. |
+| `--compress-target` | Fraction of the prompt budget kept after compressing (default: `0.4`; `eocc` keeps only its recap). |
 | `--fast` | Fast mode: force `truncate` compression and a smaller system prompt, for slow inference systems. |
 | `--reasoning-effort` | Reasoning effort for the LLM (e.g. `low`, `medium`, `high`). One that the endpoint does not know is replaced by the nearest one that it offers. |
 | `--temperature N` | Sampling temperature for the agent's turns (default `$AIC_TEMPERATURE_TOOL` or `0.7`; summaries keep `$AIC_TEMPERATURE_TEXT` or `1.0`). `default` leaves it to the server. |
@@ -1091,6 +1092,9 @@ prompt_budget = max_prompt_len - max_tokens   (models sent a reply cap)
 prompt_budget = max_prompt_len                (OpenAI gpt-* names, which get none)
 ```
 
+With `--compress-alg eocc` the budget is at most 75% of `--max-prompt-len`, and
+the rest is for the recap and the replies.
+
 Token counts are estimated locally with a conservative heuristic (~3 characters
 per token plus per-message overhead). Exact numbers come from the API's usage
 stats once each call finishes and are shown in the status bar. Each agent-loop
@@ -1142,16 +1146,65 @@ message is appended if aggressive compression would leave no user query at all
 (some endpoints reject that). When nothing can be summarized, the `truncate`
 algorithm is applied instead, as it is when the summarizer call fails.
 
+### The `eocc` algorithm
+
+`--compress-alg eocc` is End-of-Conversation Compaction, from *You don't need
+long context* (Belcak et al., NVIDIA, [arXiv 2611.05306](https://arxiv.org/abs/2611.05306)).
+When the context crosses 75% of `--max-prompt-len`, Temple Agent:
+
+1. **Asks the model for a recap, at the end of the running conversation**: not
+   a history, but what the rest of the work needs (objective, facts with their
+   sources, changes made, checks, dead ends, remaining plan), in at most 300 to
+   1,500 words, depending on the context size.
+2. **Goes on in a fresh conversation** made of the system prompt, your first
+   message and current request word for word, and that recap. Messages that the
+   model has not answered yet (a suggestion, a subagent's report), the task list
+   and the list of changed files are carried over too.
+
+The recap is written by the model that did the work, with everything in view, and
+its request is that of a normal step plus one message. A server with prefix
+caching (vLLM, SGLang, llama.cpp, many hosted APIs) has nearly all of it
+already and starts to write at once. In a test with vLLM and a 36,000-token
+conversation, the first word came after 1 second instead of 14, and the recap
+was done in 8 seconds instead of 21. (With a model whose chat template drops
+earlier reasoning when a new message arrives, more of it is read again.) If the
+last outputs leave no room for the recap, the request may go past
+`--max-prompt-len` when the server says that its window is larger; otherwise the
+oldest outputs are cut in it.
+
+If the model calls a tool instead, or its recap is cut off, it is asked once
+more without tools and thinking; after that, `context-compressor-llm` takes over.
+
+The paper keeps contexts short on purpose, because long ones are slow and
+expensive to serve. Its settings are `--max-prompt-len` 48000, 32000, 24000 and
+16000. The two frontier models it tested lost more than 2 points against the full
+history in at most 5 of 22 settings each. The five open-weight models vary more:
+some lost nothing at 48000, others several points, and at 16000 all of them lost
+accuracy on SWE-bench Verified, one of them nearly all of it. Start with 48000,
+and try your model before you go lower:
+
+```bash
+temple-agent --compress-alg eocc --max-prompt-len 48000
+```
+
 ### Choosing an algorithm
 
 | Algorithm | Cost | Context quality | Best for |
 | --------- | ---- | --------------- | -------- |
 | `truncate` | Cheap (no extra LLM calls) | Loses detail from old tool outputs and messages | Fast local inference, short tasks, `--fast` mode |
 | `context-compressor-llm` | One LLM summarizer call per compression | Preserves a running summary of evicted history | Long tasks, slow-prefill systems, KV-cache-friendly setups |
+| `eocc` | One reply per compression, from the server's prompt cache | Keeps a recap for the work ahead, nothing else | Long tasks in short contexts, servers with prefix caching |
+
+The summary of `context-compressor-llm` comes from a separate call, which gets long
+tool outputs cut short and not what the model thought about them. In a short
+context that can cost facts. We had one open-weight model read 18 reports for a
+table in a 24,000-token context, three times with each: with `eocc` every value
+was right each time, with `context-compressor-llm` in one of the three runs.
 
 Use `--compress-target` to control how much headroom is retained (default
 `0.4` = 40%). A higher value keeps more history but triggers compression sooner;
-a lower value compresses harder but loses more context.
+a lower value compresses harder but loses more context. It does not apply to
+`eocc`, which keeps only its recap.
 
 ---
 
