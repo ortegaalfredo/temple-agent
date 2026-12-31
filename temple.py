@@ -12163,9 +12163,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compress-alg", default="context-compressor-llm", type=str.lower,
                         help="Context compression: 'context-compressor-llm' (default; LLM anchored summaries, "
                              "falls back to truncate when no summary can be made), 'eocc' (End-of-Conversation "
-                             "Compaction: at 75%% of --max-prompt-len the model writes a recap of what the rest of the "
-                             "work needs and goes on from it in a fresh conversation; made for short contexts, e.g. "
-                             "--max-prompt-len 48000) or 'truncate' (condense tool outputs, drop the oldest messages)")
+                             "Compaction: at 75%% of --max-prompt-len, large or small, the model writes a recap of "
+                             "what the rest of the work needs and goes on from it in a fresh conversation) or "
+                             "'truncate' (condense tool outputs, drop the oldest messages)")
     parser.add_argument("--compress-target", type=_fraction, default=0.4,
                         help="Fraction of the prompt budget kept after compressing (default: 0.4; eocc keeps only "
                              "its recap)")

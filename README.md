@@ -1175,17 +1175,20 @@ oldest outputs are cut in it.
 If the model calls a tool instead, or its recap is cut off, it is asked once
 more without tools and thinking; after that, `context-compressor-llm` takes over.
 
-The paper keeps contexts short on purpose, because long ones are slow and
-expensive to serve. Its settings are `--max-prompt-len` 48000, 32000, 24000 and
-16000. The two frontier models it tested lost more than 2 points against the full
-history in at most 5 of 22 settings each. The five open-weight models vary more:
-some lost nothing at 48000, others several points, and at 16000 all of them lost
-accuracy on SWE-bench Verified, one of them nearly all of it. Start with 48000,
-and try your model before you go lower:
+It works with any `--max-prompt-len`. With a large one it compacts rarely, so
+there are fewer chances to lose a detail:
 
 ```bash
-temple-agent --compress-alg eocc --max-prompt-len 48000
+temple-agent --compress-alg eocc --max-prompt-len 120000
 ```
+
+A short context is a choice, not a requirement. The paper keeps contexts short
+because long ones are slow and expensive to serve: its settings are 48000, 32000,
+24000 and 16000. The two frontier models it tested lost more than 2 points against
+the full history in at most 5 of 22 settings each. The five open-weight models
+vary more: some lost nothing at 48000, others several points, and at 16000 all of
+them lost accuracy on SWE-bench Verified, one of them nearly all of it. If you
+want a short context, start with 48000, and try your model before you go lower.
 
 ### Choosing an algorithm
 
@@ -1193,13 +1196,16 @@ temple-agent --compress-alg eocc --max-prompt-len 48000
 | --------- | ---- | --------------- | -------- |
 | `truncate` | Cheap (no extra LLM calls) | Loses detail from old tool outputs and messages | Fast local inference, short tasks, `--fast` mode |
 | `context-compressor-llm` | One LLM summarizer call per compression | Preserves a running summary of evicted history | Long tasks, slow-prefill systems, KV-cache-friendly setups |
-| `eocc` | One reply per compression, from the server's prompt cache | Keeps a recap for the work ahead, nothing else | Long tasks in short contexts, servers with prefix caching |
+| `eocc` | One reply per compression, from the server's prompt cache | Keeps a recap for the work ahead, nothing else | Long tasks in contexts of any size, servers with prefix caching |
 
 The summary of `context-compressor-llm` comes from a separate call, which gets long
 tool outputs cut short and not what the model thought about them. In a short
 context that can cost facts. We had one open-weight model read 18 reports for a
 table in a 24,000-token context, three times with each: with `eocc` every value
-was right each time, with `context-compressor-llm` in one of the three runs.
+was right each time, with `context-compressor-llm` in one of the three runs. In a
+120,000-token context, with reports four times as long and one run each, both got
+every value right; the pause for the compaction was 16 seconds with `eocc` and 24
+with `context-compressor-llm`.
 
 Use `--compress-target` to control how much headroom is retained (default
 `0.4` = 40%). A higher value keeps more history but triggers compression sooner;
