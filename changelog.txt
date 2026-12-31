@@ -1,6 +1,19 @@
 Temple Agent changelog
 ======================
 
+3.7.1
+-----
+
+- Subagents and swarm agents can run on a second endpoint, meant for a cheaper
+  or faster model: --agents-api-base, --agents-model and --agents-api-key (or
+  $AIC_AGENTS_API_BASE, $AIC_AGENTS_MODEL and $AIC_AGENTS_API_KEY), and
+  /settings. The main agent and a swarm's orchestrator stay on the main
+  endpoint, and the main key is never sent to the second one. --agents-model
+  alone gives them another model of the main endpoint.
+- The report of a subagent that failed says why.
+- The help text and the README say that the eocc compression algorithm works
+  with a context of any size, not only a short one.
+
 3.7.0
 -----
 

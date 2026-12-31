@@ -45,6 +45,7 @@ A similar session in the Norton Commander skin (`--norton`):
 - [Plan mode](#plan-mode)
 - [Images](#images)
 - [Subagents](#subagents)
+  - [A second endpoint for subagents](#a-second-endpoint-for-subagents)
 - [Skills](#skills)
 - [MCP servers](#mcp-servers)
 - [Ralph loop mode](#ralph-loop-mode)
@@ -233,6 +234,9 @@ panel. In `--nogui` mode a request is required on the command line.
 | `--ask` | Let the agent [ask you questions](#questions-from-the-agent) with its `ask_user` tool. A question stops the run until you answer, so it is off by default and best left off for unattended runs (the TUI toggles it with `/ask`). |
 | `--plan` | Start in [plan mode](#plan-mode): the agent only reads and searches until you approve its plan (asked even with `--auto-approve`). Not with `--loop` or `--swarm`. |
 | `--subagents on\|off` | Whether the agent may hand side tasks to [subagents](#subagents) (default: `on`; the TUI toggles it with `/subagents`). |
+| `--agents-api-base URL` | [A second endpoint](#a-second-endpoint-for-subagents), cheaper or faster, for subagents and swarm agents. The main agent and a swarm's orchestrator stay on `--api-base` (default: `$AIC_AGENTS_API_BASE`; without one, all use `--api-base`). |
+| `--agents-model MODEL` | The model of subagents and swarm agents (default: `$AIC_AGENTS_MODEL`, or the only one that `--agents-api-base` lists). Without `--agents-api-base`: another model of `--api-base`. |
+| `--agents-api-key KEY` | The API key for `--agents-api-base` (default: `$AIC_AGENTS_API_KEY`; prefer it, as for `--api-key`). |
 | `--mcp-config FILE` | A file naming [MCP servers](#mcp-servers) whose tools the agent may use, besides `~/.aic/mcp.json` and the current directory's `.mcp.json` (may be repeated). |
 | `--no-mcp` | Start no MCP servers. |
 | `--no-thinking` | Hide thinking tokens from output. |
@@ -493,7 +497,7 @@ controls, so they are **not** added to prompt history:
 | `/skills` | — | List the [skills](#skills) the agent is offered. |
 | `/<skill> [text]` | — | Ask the agent to use that skill, e.g. `/pdf fill form.pdf from data.json`. |
 | `/mcp [NAME]` | — | List the [MCP servers](#mcp-servers) with their state and how much of the context their tools take; with a name, that server's tools. `/mcp restart NAME` starts one again. |
-| `/settings` | `/config` | A dialog for the endpoint, API key (masked), model, context length, step limit, reply cap, reasoning effort and sampling settings (temperature, top-p, top-k, min-p, penalties, seed). They apply to every tab and to new ones until you quit (a running agent takes them at its next step); the log then prints the matching command-line flags (the key is never printed: keep it in `$AIC_API_KEY`). An empty sampling field leaves that setting to the server. |
+| `/settings` | `/config` | A dialog for the endpoint, API key (masked) and model, those of [subagents](#a-second-endpoint-for-subagents) (empty: the same), the context length, step limit, reply cap, reasoning effort and sampling settings (temperature, top-p, top-k, min-p, penalties, seed). They apply to every tab and to new ones until you quit (a running agent takes them at its next step); the log then prints the matching command-line flags (keys are never printed: keep them in `$AIC_API_KEY` and `$AIC_AGENTS_API_KEY`). An empty sampling field leaves that setting to the server. |
 
 ### Undo
 
@@ -759,16 +763,16 @@ cannot be shown.
 ## Subagents
 
 The agent can hand a self-contained side task to a **subagent** with
-`spawn_subagent(task, name, read_only)`: a fresh agent with the same tools,
-endpoint and settings but an empty context. It keeps the agent's own context
-small: searching or reading much of a large codebase, researching a question
-on the web, a separate piece of work. Subagents work **in the background**,
-several in parallel: the tool returns at once, and each subagent's final
-report reaches the agent as a message when it ends. Meanwhile the agent goes
-on with other work, or ends its turn (a reply without tool calls) to wait for
-the reports; your messages reach it while it waits. It cannot finish
-(`task_complete`, or `present_plan` in plan mode) before their reports are
-in.
+`spawn_subagent(task, name, read_only)`: a fresh agent with the same tools and
+settings but an empty context, on the same endpoint or on [a cheaper or faster
+one](#a-second-endpoint-for-subagents). It keeps the agent's own context small:
+searching or reading much of a large codebase, researching a question on the
+web, a separate piece of work. Subagents work **in the background**, several in
+parallel: the tool returns at once, and each subagent's final report reaches
+the agent as a message when it ends. Meanwhile the agent goes on with other
+work, or ends its turn (a reply without tool calls) to wait for the reports;
+your messages reach it while it waits. It cannot finish (`task_complete`, or
+`present_plan` in plan mode) before their reports are in.
 
 - **In the TUI**, a **Subagents** tab opens in the right panel when they
   start: a tree of the subagents by the turn that started them (a click on a
@@ -804,6 +808,35 @@ in.
   tokens count in the tab's total.
 
 `--subagents off`, or `/subagents off` in the TUI, turns them off.
+
+### A second endpoint for subagents
+
+Subagents and swarm agents can run on a second endpoint, meant for a cheaper or
+faster model than the main one. The main agent stays on `--api-base`, and so
+does the orchestrator of a [swarm](#swarm-mode-experimental):
+
+```bash
+export AIC_AGENTS_API_KEY=sk-...   # only if the second endpoint needs a key
+temple-agent --api-base https://api.example.com/v1 --model big-model \
+  --agents-api-base http://localhost:8000/v1 --agents-model small-model
+```
+
+- Without `--agents-model`, the second endpoint's only model is used. If it
+  lists several, Temple Agent names them and asks you to choose one.
+- `--agents-model` without `--agents-api-base` takes another model of the main
+  endpoint, with the same key.
+- The main API key is never sent to a second endpoint.
+- Each agent keeps to the context window of the endpoint it runs on. The other
+  settings (sampling, reasoning effort, `--max-prompt-len`, `--max-tokens`...)
+  are the same for all.
+- The main agent and the orchestrator are told that their agents run on a
+  cheaper and faster model: to hand them reading, searching and routine work
+  with an exact brief, to decide the difficult things themselves, and to check
+  what they rely on.
+- If the second endpoint is down or refuses the key, a subagent's report says
+  so, and the agent does that work itself.
+- `/settings` changes it for every tab. `F1` and the Subagents and Swarm tabs
+  show it.
 
 ### Directing subagents
 
@@ -1023,6 +1056,8 @@ TUI, `/swarm [N] TASK` starts another swarm at any time (N defaults to
 - **The agents** work in parallel, each with a context of its own and the
   usual tools, and get a simple version working first. Their final report is
   a handoff: what they did, the files, the commands run and their results.
+- **Their endpoint** can be [a second one](#a-second-endpoint-for-subagents),
+  cheaper or faster; the orchestrator stays on the main one.
 - **The chat** is a file, `work/swarm/<id>/channel.md`, one message per line
   (`developer-2: the patch is ready`), written with `post_message`. The
   orchestrator reads every message; an agent gets the orchestrator's, finish
@@ -1081,7 +1116,9 @@ the model with (`max_model_len` in vLLM's and SGLang's `/v1/models`,
 `/props`). If that window is smaller, `--max-prompt-len` is lowered to it, with
 a `[CONTEXT]` note, so compression starts before the server refuses a prompt.
 Subagents and swarm agents start from the lowered value and from what the
-parent measured of the server's tokenizer, so they compress the same way.
+parent measured of the server's tokenizer, so they compress the same way. On
+[a second endpoint](#a-second-endpoint-for-subagents) they go by its context
+window instead.
 
 For models that accept a `max_tokens` request parameter (all non-`gpt` models),
 the budget is reduced by the output reservation (`--max-tokens`, 20,000) so the
@@ -1465,6 +1502,7 @@ instructions for the model.
 | `AIC_DEBUG_DUMP_DIR` | Directory for `--debug` dumps (default `~/.aic`). |
 | `NO_COLOR` | Disable colors in `--nogui` mode (they are also off when output is piped). |
 | `AIC_API_BASE`, `AIC_MODEL`, `AIC_API_KEY` | Defaults for `--api-base`, `--model` and `--api-key` (`OPENAI_BASE_URL` and `OPENAI_API_KEY` are also read). `AIC_API_KEY` and `OPENAI_API_KEY` are removed from the environment, so the agent's commands cannot see them (export the key again inside a task that needs it). On Linux the process is also made non-dumpable, so they cannot read it from `/proc/<pid>/environ` either; this turns off core dumps and attaching a debugger or `py-spy`. |
+| `AIC_AGENTS_API_BASE`, `AIC_AGENTS_MODEL`, `AIC_AGENTS_API_KEY` | Defaults for `--agents-api-base`, `--agents-model` and `--agents-api-key`. The key is removed from the environment like the main one. |
 
 Endpoints that reject `stream_options` or `extra_body` are detected and the
 request is retried without them automatically; the variables just skip the

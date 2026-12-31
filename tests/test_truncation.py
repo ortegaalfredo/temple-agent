@@ -7877,6 +7877,238 @@ class TestRunner:
             server.shutdown()
 
 
+    def test_agents_endpoint(self):
+        """--agents-api-base, --agents-model, --agents-api-key: subagents and swarm agents run on a second endpoint, the
+        main agent and a swarm's orchestrator stay on the main one; neither server gets the other's key."""
+        import http.server
+        import subprocess
+        import tempfile
+
+        def agent(**settings):
+            c = self.make_commander(api_base="http://main/v1", model="big", api_key="main-key", subagents=True)
+            for key, value in settings.items():
+                setattr(c, key, value)
+            return c
+        ends = [agent(**kw).agents_endpoint() for kw in (
+            {}, dict(agents_model="small"), dict(agents_api_base="http://second/v1/", agents_model="small"),
+            dict(agents_api_base="http://second/v1", agents_model="small", agents_api_key="second-key"),
+            dict(agents_api_base="http://main/v1/", agents_model="small"), dict(agents_api_key="second-key"))]
+        self.check("agents endpoint: without one, this agent's; another model of it; a second one, never with the main key",
+                   ends == [("http://main/v1", "big", "main-key"), ("http://main/v1", "small", "main-key"),
+                            ("http://second/v1", "small", "none"), ("http://second/v1", "small", "second-key"),
+                            ("http://main/v1", "small", "main-key"), ("http://main/v1", "big", "main-key")], repr(ends))
+        c = agent(agents_api_base="http://second/v1", agents_model="small", max_tokens=1234)
+        c._token_ratio, c._effort_rejected, c.max_prompt_len, c.asked_prompt_len = 1.5, True, 8000, 100000
+        one = c._new_subagent("one", False)
+        self.check("agents endpoint: a subagent there starts fresh: client, measurements, refusals and context length",
+                   (one.base_url, one.model, one.api_key) == ("http://second/v1", "small", "none")
+                   and one._client is None and one._token_ratio is None and not one._effort_rejected
+                   and one.max_prompt_len == 100000 and one.max_tokens == 1234)
+        one._token_ratio, one._sampling_rejected = 0.8, {"temperature"}
+        two = c._new_subagent("two", True)
+        self.check("agents endpoint: the next one shares its client and what it learned",
+                   two.client is one.client and two._token_ratio == 0.8 and two._sampling_rejected == {"temperature"}
+                   and two.read_only and c._token_ratio == 1.5)
+        c.agents_model = "tiny"
+        self.check("agents endpoint: not after a change of the model", c._new_subagent("three", False)._token_ratio is None)
+        c.agents_model = "small"
+        with tempfile.TemporaryDirectory() as tmp:
+            c.cwd = tmp
+            swarm = aic.Swarm(c, 2, 600, "a task")
+            try:
+                orch = swarm._agent("orchestrator", "leads", swarm._lead_note())
+                dev = swarm._agent("developer-1", "develops", "note")
+                self.check("agents endpoint: the orchestrator on the main one, the swarm's agents on the second",
+                           (orch.base_url, orch.model, orch.api_key) == ("http://main/v1", "big", "main-key")
+                           and orch.client is c.client and orch._token_ratio == 1.5
+                           and (dev.base_url, dev.model, dev.api_key) == ("http://second/v1", "small", "none")
+                           and dev._token_ratio is None and dev.sandbox_write_dir == swarm.dir)
+            finally:
+                swarm.cleanup()
+            told = ["another model (small), cheaper and faster" in text for text in (
+                c.get_system_prompt(), c.get_fast_system_prompt(), swarm._lead_note(), agent().get_system_prompt())]
+            self.check("agents endpoint: the main agent and the orchestrator know that their agents run on another model",
+                       told == [True, True, True, False], repr(told))
+
+        class Server(http.server.ThreadingHTTPServer):
+            """A model server: its models, their context window, its turns (a function of the request), and what it
+            was asked."""
+            def __init__(self, models, window, turn):
+                self.models, self.window, self.turn, self.got = models, window, turn, []
+                super().__init__(("127.0.0.1", 0), Handler)
+                threading.Thread(target=self.serve_forever, daemon=True).start()
+                self.base = f"http://127.0.0.1:{self.server_port}/v1"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, kind, body):
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def do_GET(self):
+                self.server.got.append((self.headers["Authorization"], "GET"))
+                self.answer("application/json", json.dumps({"object": "list", "data": [
+                    {"id": name, "object": "model", "max_model_len": self.server.window}
+                    for name in self.server.models]}))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                self.server.got.append((self.headers["Authorization"], body))
+                name, args = self.server.turn(body["messages"])
+                delta = {"content": args} if not name else {"tool_calls": [{"index": 0, "id": "t1", "type": "function",
+                                                            "function": {"name": name, "arguments": json.dumps(args)}}]}
+                self.answer("text/event-stream", "data: " + json.dumps({
+                    "id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}) + "\n\ndata: [DONE]\n\n")
+
+        def lead(messages):
+            said = [str(m.get("content")) for m in messages]
+            if messages[-1]["role"] == "user" and "[Subagent counter" in said[-1]:
+                return "task_complete", {"summary": "The subagent says: " + said[-1]}
+            if any(m["role"] == "tool" for m in messages):
+                return "", "I wait for the report."
+            return "spawn_subagent", {"name": "counter", "task": "count them"}
+
+        def helper(messages):
+            if messages[-1]["role"] == "tool":
+                return "task_complete", {"summary": "there are 7, " + messages[-1]["content"].split("Output:")[-1].strip()}
+            return "execute_bash", {"command": "echo keys: $(env | grep -cE '^AIC_(AGENTS_)?API_KEY=')"}
+        main, second = Server(["big"], 60000, lead), Server(["small"], 90000, helper)
+        script = os.path.join(os.path.dirname(os.path.abspath(aic.__file__)), "temple.py")
+
+        def run(tmp, *extra, **env):
+            clean = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "AIC_"))}
+            return subprocess.run([sys.executable, script, "--nogui", "--auto-approve", "--disable-sandbox", "--no-mcp",
+                                   "--no-session", *extra, "how many?"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, cwd=tmp, timeout=90, env={
+                                      **clean, "AIC_API_BASE": main.base, "AIC_MODEL": "big", "AIC_API_KEY": "main-key", **env})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                proc = run(tmp, "--json", AIC_AGENTS_API_BASE=second.base, AIC_AGENTS_API_KEY="second-key")
+                events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+                result = next((e.get("text", "") for e in events if e["type"] == "RESULT"), "")
+                self.check("agents endpoint: a run on two servers completes with the subagent's report",
+                           proc.returncode == 0 and "there are 7" in result, f"rc={proc.returncode} {result} {proc.stderr[-300:]}")
+                self.check("agents endpoint: its key stays out of the commands' environment", "keys: 0" in result, result)
+                asked = [(key, body["model"]) for s in (main, second) for key, body in s.got if body != "GET"]
+                self.check("agents endpoint: each server gets only its own model's calls, with its own key",
+                           set(asked) == {("Bearer main-key", "big"), ("Bearer second-key", "small")}
+                           and {key for key, _ in main.got} == {"Bearer main-key"}
+                           and {key for key, _ in second.got} == {"Bearer second-key"}
+                           and any(body["model"] == "small" for _, body in second.got if body != "GET"), repr(asked))
+                start = next((e for e in events if e["type"] == "SYSTEM"), {})
+                self.check("agents endpoint: its only model is used, and the start says so",
+                           (start.get("agents_model"), start.get("agents_api_base")) == ("small", second.base), repr(start))
+                limits = [(e["type"], re.findall(r"from (\d+) to (\d+)", e["text"])) for e in events
+                          if "[CONTEXT]" in str(e.get("text"))]
+                self.check("agents endpoint: each agent goes by the context window of its own server",
+                           limits == [("LOG", [("100000", "60000")]), ("SWARM", [("100000", "90000")])], repr(limits))
+                second.models = ["small", "tiny"]
+                proc = run(tmp, "--agents-api-base", second.base)
+                self.check("agents endpoint: with several models, one must be named", proc.returncode == 2
+                           and "--agents-model is required (or set $AIC_AGENTS_MODEL)" in proc.stderr
+                           and "small, tiny" in proc.stderr, proc.stderr[-300:])
+                proc = run(tmp, "--agents-model", "mini")
+                models = [body["model"] for _, body in main.got if body != "GET"]
+                self.check("agents endpoint: --agents-model alone: another model of the main one, with its key",
+                           "mini" in models and {key for key, _ in main.got} == {"Bearer main-key"}
+                           and "subagents: model=mini api=" + main.base in proc.stdout, f"{models} {proc.stdout[-300:]}")
+        finally:
+            for server in (main, second):
+                server.shutdown()
+                server.server_close()
+
+        c = agent(agents_api_base="http://second/v1", agents_model="small")
+        sub = c._new_subagent("broken", False)
+        sub.client, sub.task_summary_enabled = type("Down", (), {})(), False  # (no server: every call fails)
+        c._subagents.append(sub)
+        c._subagent_runs["broken"] = threading.current_thread()
+        report = c._subagent(sub, "look", 1)
+        self.check("agents endpoint: when it fails, the report says why, and that others will too",
+                   "[Subagent broken (error, 1 step) reports]\n[It failed: [API ERROR]" in report
+                   and "do this work yourself.]\n(no report)" in report, report)
+
+    def test_tui_agents_endpoint(self):
+        """The second endpoint in the TUI: the greeting, F1 and the Subagents and Swarm tabs name it; /settings changes
+        it for every tab, asks for its model and keeps its key off the log."""
+        if not aic._TEXTUAL_AVAILABLE:
+            self.check("tui agents endpoint: skipped (textual missing)", True)
+            return
+        import asyncio
+        args = self._tui_args(agents_api_base="http://localhost:3/v1/", agents_model="small", agents_api_key="key-3")
+
+        async def scenario():
+            r = {}
+            app = aic.CommanderApp(args, aic.PromptHistory(None))
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.2)
+                tab, agent = app.tab, app.tab.agent
+                shown = lambda screen: "\n".join(  # noqa: E731
+                    "\n".join(" ".join(str(c) for c in col._cells) for col in s.content.columns)
+                    for s in screen.query("Static") if hasattr(s.content, "columns"))
+                r["the greeting names it"] = "Subagents, swarm · model small · http://localhost:3/v1" in (
+                    tab.agent_log.plain_text)
+                await pilot.press("f1")
+                await pilot.pause(0.1)
+                r["F1 names it"] = "small · http://localhost:3/v1 (swarm agents too)" in shown(app.screen)
+                await pilot.press("escape")
+                tab.subagent_event({"subagent": 1, "event": "START", "agent": "s1", "batch": 1, "text": "t"})
+                await pilot.pause(0.2)  # (laid out: its title is cut to its width)
+                tab.subagent_pane.update(force=True)
+                r["the Subagents tab names its model"] = tab.subagent_pane.query_one(".head").content.plain.endswith(
+                    " · on small")
+                app.prompt.focus()
+                await pilot.press(*"/settings", "enter")
+                await pilot.pause(0.1)
+                field = lambda key: app.screen.query_one(f"#set-{key}")  # noqa: E731
+                error = lambda: str(app.screen.query_one("#settings-error").content)  # noqa: E731
+                r["/settings has it, the key masked"] = (
+                    [field(k).value for k in ("agents_api_base", "agents_api_key", "agents_model")]
+                    == ["http://localhost:3/v1/", "key-3", "small"] and field("agents_api_key").password)
+                field("agents_model").focus()
+                await pilot.press("ctrl+u", "enter")
+                r["another endpoint needs a model"] = error() == "Subagents' model: required" and (
+                    app.focused is field("agents_model"))
+                field("agents_api_base").focus()
+                await pilot.press("ctrl+u", *"localhost:9", "enter")
+                r["it must be a URL"] = "Subagents' endpoint: an http:// or https:// URL" in error()
+                await pilot.press("ctrl+u", *"http://localhost:9/v1/", "down", "ctrl+u", *"key-9", "down", *"mini", "enter")
+                await pilot.pause(0.1)
+                r["a new one is used from the next subagent on"] = agent.agents_endpoint() == (
+                    "http://localhost:9/v1", "mini", "key-9") and agent._new_subagent("x", False).model == "mini"
+                log = tab.agent_log.plain_text
+                r["the log gives the options, not the key"] = (
+                    "--agents-api-base http://localhost:9/v1 --agents-model mini" in log
+                    and "set $AIC_AGENTS_API_KEY" in log and "set $AIC_API_KEY" not in log and "key-9" not in log)
+                await pilot.press("ctrl+t")
+                await pilot.pause(0.3)
+                r["a tab opened later has it too"] = app.tab is not tab and app.tab.agent.agents_endpoint()[1] == "mini"
+                app.prompt.focus()
+                await pilot.press(*"/settings", "enter")
+                await pilot.pause(0.1)
+                for key in ("agents_api_base", "agents_api_key", "agents_model"):
+                    field(key).focus()
+                    await pilot.press("ctrl+u")
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                r["empty: the main endpoint again, in every tab"] = len(app.tabs) == 2 and all(
+                    t.agent.agents_endpoint() == ("http://localhost:1/v1", "test-model", "test-key")
+                    and not t.agent.agents_apart for t in app.tabs)
+            return r
+
+        native = aic.clipboard_write_native, aic.clipboard_read_native
+        aic.clipboard_write_native, aic.clipboard_read_native = (lambda text: False), (lambda: None)
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            aic.clipboard_write_native, aic.clipboard_read_native = native
+        for name, ok in results.items():
+            self.check(f"tui agents endpoint: {name}", ok, repr(results) if not ok else "")
+
     def test_context_window(self):
         """The context window the endpoint serves the model with lowers max_prompt_len (never raises it);
         subagents and swarm agents start from the lowered value and the parent's token measurements."""
@@ -8122,6 +8354,8 @@ def main():
     runner.test_swarm_orders()
     runner.test_skills()
     runner.test_context_window()
+    runner.test_agents_endpoint()
+    runner.test_tui_agents_endpoint()
     runner.test_tui_plan_subagents_skills()
     runner.test_tui_subagents()
     runner.test_tui_orders()

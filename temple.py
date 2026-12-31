@@ -8,7 +8,7 @@ plain CLI (--nogui, ConsoleSink).
 """
 from __future__ import annotations
 
-__version__ = "3.7.0"
+__version__ = "3.7.1"
 
 import argparse
 import asyncio
@@ -1489,8 +1489,9 @@ class ConsoleSink(EventSink):
                 for t in items:
                     self._line(f"  {TempleAgent._TODO_MARKS[t['status']]} {t['text']}")
             elif kind == "SYSTEM":
-                self._line(f"[TEMPLE-AGENT STARTED] model={payload.get('model')} "
-                           f"api={payload.get('api_base')}", colors.BOLD + colors.BLUE)
+                self._line(f"[TEMPLE-AGENT STARTED] model={payload.get('model')} api={payload.get('api_base')}" + (
+                    f" subagents: model={payload['agents_model']} api={payload['agents_api_base']}"
+                    if "agents_model" in payload else ""), colors.BOLD + colors.BLUE)
             elif kind == "SHUTDOWN" and payload.get("completed"):
                 self._line("[TASK COMPLETE]", colors.BOLD + colors.GREEN)
             elif kind == "SHUTDOWN" and payload.get("status") == "plan":
@@ -2227,6 +2228,10 @@ class TempleAgent:
         self.plan_mode = self._plan_told = plan_mode
         self.read_only = read_only
         self.subagents = subagents  # offer spawn_subagent (--subagents, /subagents)
+        # A second endpoint for its subagents and swarm agents, e.g. a cheaper one (--agents-api-base, -model and
+        # -api-key; "": this agent's), and the last agent started there: the next learns from it (see _equip)
+        self.agents_api_base = self.agents_model = self.agents_api_key = ""
+        self._last_helper: TempleAgent | None = None
         self._subagents: list[TempleAgent] = []  # the ones running, stopped with this agent
         self._subagent_seq = 0  # subagents started so far: each one's number tags its events
         # Subagents work in the background: the running ones' threads by name. _mail: what reaches the model at
@@ -3404,8 +3409,12 @@ Rules:
 
     def _subagent_hint(self) -> str:
         return ("; spawn_subagent hands a self-contained side task (searching many files, researching on the "
-                "web) to a helper working in the background with a fresh context, keeping yours small"
-                ) if self.subagents else ""
+                "web) to a helper working in the background with a fresh context, keeping yours small" + (
+                    f". The subagents run on another model ({self.agents_endpoint()[1]}), cheaper and faster than you: "
+                    f"hand them the reading, searching and routine work that takes more than a few steps, several at "
+                    f"once when it splits into independent parts, each with an exact brief. Keep the decisions and the "
+                    f"difficult parts yourself, and check what you rely on in their reports: they may miss or misread "
+                    f"something" if self.agents_apart else "")) if self.subagents else ""
 
     def _plan_note(self) -> str:
         """Plan mode's limits, or a read-only subagent's, for the system prompt."""
@@ -5496,21 +5505,44 @@ Rules:
         for thread in threads:  # (one waiting for an approval goes on when the sink closes)
             thread.join(max(0.0, end - time.monotonic()))
 
+    def agents_endpoint(self) -> tuple[str, str, str]:
+        """(API base, model, key) for its subagents and swarm agents: --agents-api-base..., else its own. Its
+        own key goes to no other server."""
+        if not self.agents_api_base:
+            return self.base_url, self.agents_model or self.model, self.api_key
+        base = self.agents_api_base.rstrip("/")
+        return base, self.agents_model or self.model, self.agents_api_key or (
+            self.api_key if base == self.base_url else "none")
+
+    @property
+    def agents_apart(self) -> bool:
+        """Its subagents and swarm agents run on another endpoint or model."""
+        return self.agents_endpoint()[:2] != (self.base_url, self.model)
+
+    def _child(self, main: bool = False, **settings) -> TempleAgent:
+        """A fresh agent with this one's settings, for a side task or a swarm, on the endpoint for these or, with
+        *main* (a swarm's orchestrator), on this agent's."""
+        base, model, key = (self.base_url, self.model, self.api_key) if main else self.agents_endpoint()
+        same = (base, model) == (self.base_url, self.model)  # (else the window that lowered this one's is not its)
+        child = TempleAgent(
+            api_base=base, model=model, api_key=key, show_thinking=self.show_thinking,
+            command_timeout=self.command_timeout, max_output_bytes=self.max_output_bytes,
+            max_prompt_len=self.max_prompt_len if same else self.asked_prompt_len or self.max_prompt_len,
+            compress_algorithm=self.compress_algorithm, compress_target=self.compress_target, fast=self.fast,
+            reasoning_effort=self.reasoning_effort, sandbox_enabled=self.sandbox_enabled,
+            sandbox_read=self.sandbox_read, sandbox_ports=self.sandbox_ports,
+            auto_approve_reads=self.auto_approve_reads, no_approver=self.no_approver, **settings)
+        self._equip(child)
+        return child
+
     def _new_subagent(self, name: str, read_only: bool) -> TempleAgent:
         """A fresh agent like this one, for a side task."""
         self._subagent_seq += 1
         sink = SubagentSink(self, name, self._subagent_seq)
-        sub = sink.agent = TempleAgent(
-            api_base=self.base_url, model=self.model, api_key=self.api_key, show_thinking=self.show_thinking,
-            command_timeout=self.command_timeout, max_prompt_len=self.max_prompt_len,
-            max_output_bytes=self.max_output_bytes, sink=sink, max_steps=min(self.max_steps, _SUBAGENT_MAX_STEPS),
-            compress_algorithm=self.compress_algorithm, compress_target=self.compress_target, fast=self.fast,
-            reasoning_effort=self.reasoning_effort, sandbox_enabled=self.sandbox_enabled,
-            sandbox_write_dir=self.sandbox_write_dir, sandbox_read=self.sandbox_read,
-            sandbox_write=self.sandbox_write, sandbox_ports=self.sandbox_ports,
-            auto_approve_reads=self.auto_approve_reads, no_approver=self.no_approver, result_format="text",
-            time_limit=max(60.0, self._deadline - time.monotonic()) if self._deadline else 0, read_only=read_only)
-        self._equip(sub)
+        sub = sink.agent = self._child(
+            sink=sink, max_steps=min(self.max_steps, _SUBAGENT_MAX_STEPS), sandbox_write_dir=self.sandbox_write_dir,
+            sandbox_write=self.sandbox_write, result_format="text", read_only=read_only,
+            time_limit=max(60.0, self._deadline - time.monotonic()) if self._deadline else 0)
         sub.task_summary_enabled, sub.start_cwd, sub.cwd = False, self.cwd, self.cwd
         sub.command_env, sub.swarm_note = dict(self.command_env), _SUBAGENT_NOTE.format(steps=sub.max_steps)
         sub.name = name
@@ -5538,6 +5570,11 @@ Rules:
         cap = 3 * self.max_output_bytes
         report = report if len(report) <= cap else report[:cap] + "\n[... the rest of the report was cut]"
         told = ["[The user does not want this work: do not start it again unless they ask.]\n"] * (by == "the user")
+        if status == "error" and sink.error:
+            alone = self.agents_apart and sink.error.startswith("[API ERROR]")  # (not this agent's endpoint or model)
+            told.append(f"[It failed: {_one_line(sink.error, 500)}" + (
+                " Subagents do not run on your model or endpoint, so others will probably fail too: do this work "
+                "yourself." if alone else "") + "]\n")
         told += [f"[The user told it while it worked: {_one_line(text, 1000)}]\n" for text in sub.told]
         told += [f"[It ended before it read {'your' if sender == 'you' else 'this'} message"
                  f"{'' if sender == 'you' else ' from the user'}: {_one_line(text, 1000)}]\n"
@@ -5681,18 +5718,27 @@ Rules:
                       f"length goes from {self.max_prompt_len} to {window}.", style="yellow")
             self.asked_prompt_len, self.max_prompt_len = self.max_prompt_len, window
 
-    # What an agent learns of its endpoint (refusals, measurements), passed on to the agents it starts
+    # What an agent learns of its endpoint (refusals, measurements), passed on to the agents started there
     _ENDPOINT_LEARNED = ("_send_reasoning", "_effort_rejected", "_effort_instead", "_token_param", "_token_ratio",
                          "_images_rejected")
 
     def _equip(self, child: TempleAgent) -> None:
-        """A subagent or swarm agent: this agent's client, reply cap and sampling, and what it learned of the
-        endpoint (so it sizes and compresses its context as this one does)."""
-        child.client, child.max_tokens, child.sampling = self.client, self.max_tokens, dict(self.sampling)
-        for attr in self._ENDPOINT_LEARNED:
-            setattr(child, attr, getattr(self, attr))
-        child._sampling_rejected = set(self._sampling_rejected)
+        """A subagent or swarm agent: this agent's reply cap and sampling, and the client and what was learned of
+        the endpoint (so it sizes and compresses its context as others do) from an agent on it: this one, or the
+        last one started on the second endpoint."""
+        child.max_tokens, child.sampling = self.max_tokens, dict(self.sampling)
         child.mcp, child.mcp_reads_only = self.mcp, self.mcp_reads_only
+
+        def at(agent: TempleAgent) -> tuple[str, str, str]:
+            return agent.base_url, agent.model, agent.api_key
+        peer = self
+        if at(child) != at(self):
+            peer, self._last_helper = self._last_helper, child
+        if peer and at(peer) == at(child):
+            child.client = peer.client
+            for attr in self._ENDPOINT_LEARNED:
+                setattr(child, attr, getattr(peer, attr))
+            child._sampling_rejected = set(peer._sampling_rejected)
 
     def _begin(self, user_request: str) -> int:
         """A request's start: the banner, the request in the history (a fresh one unless it persists),
@@ -5700,7 +5746,9 @@ Rules:
         self._fit_context_window()
         if not self._started_banner_shown:
             self._started_banner_shown = True
+            base, model, _ = self.agents_endpoint()
             self.sink.emit("SYSTEM", {"text": "[TEMPLE-AGENT STARTED]", "api_base": self.base_url,
+                                      **({"agents_api_base": base, "agents_model": model} if self.agents_apart else {}),
                                       "model": self.model, "auto_approve": self.auto_approve,
                                       "max_prompt_len": self.max_prompt_len,
                                       "compress_algorithm": self.compress_algorithm, "fast": self.fast})
@@ -6025,13 +6073,15 @@ class SubagentSink(EventSink):
         self.parent, self.name, self.number = parent, name, number
         self.agent: TempleAgent | None = None
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cached_tokens"), 0)
-        self.started, self.doing = time.monotonic(), ""  # (the command it runs)
+        self.started, self.doing, self.error = time.monotonic(), "", ""  # (the command it runs, its last error)
         self.asked = False  # it read a message of the user: its next text answers it
 
     def emit(self, kind: str, payload: dict):
         if kind in ("CMD_EXEC", "CMD_COMPLETE"):
             self.doing = "" if kind == "CMD_COMPLETE" else _one_line(TempleAgent.command_label(
                 payload.get("function_name"), payload.get("command", "")), 100)
+        elif kind == "ERROR":
+            self.error = str(payload.get("text") or "")
         if kind == "TOKEN_USAGE" and not payload.get("estimate"):
             for key in self.usage:
                 self.usage[key] += payload.get(key) or 0
@@ -6165,15 +6215,8 @@ class Swarm:
 
     def _agent(self, name: str, role: str, note: str, fresh: bool = False) -> TempleAgent:
         p, left = self.parent, self.timeout - (time.monotonic() - self.started)
-        agent = TempleAgent(
-            api_base=p.base_url, model=p.model, api_key=p.api_key, show_thinking=p.show_thinking,
-            command_timeout=p.command_timeout, max_prompt_len=p.max_prompt_len, max_output_bytes=p.max_output_bytes,
-            sink=SwarmSink(self, name), max_steps=p.max_steps, compress_algorithm=p.compress_algorithm,
-            compress_target=p.compress_target, fast=p.fast, reasoning_effort=p.reasoning_effort,
-            sandbox_enabled=p.sandbox_enabled, sandbox_write_dir=self.dir, sandbox_read=p.sandbox_read,
-            sandbox_write=[self.dir, self.tmp], sandbox_ports=p.sandbox_ports,
-            auto_approve_reads=p.auto_approve_reads, no_approver=p.no_approver, time_limit=max(60.0, left))
-        p._equip(agent)  # (its context window and token measurements too: it compresses as the parent does)
+        agent = p._child(main=name == "orchestrator", sink=SwarmSink(self, name), max_steps=p.max_steps,
+                         sandbox_write_dir=self.dir, sandbox_write=[self.dir, self.tmp], time_limit=max(60.0, left))
         agent.task_summary_enabled, agent.start_cwd = False, self.dir  # (commands start there)
         agent.command_env = {"TMPDIR": self.tmp, "TMUX_TMPDIR": self.tmp, "TEMPLE_SWARM": self.tag}
         agent.name, agent.swarm_note, agent.mcp_reads_only = name, note, True
@@ -6383,10 +6426,14 @@ class Swarm:
 
     def _lead_note(self) -> str:
         team = "one agent" if self.size == 1 else f"up to {self.size} agents at once"
+        apart = (f"\n- The agents run on another model ({self.parent.agents_endpoint()[1]}), cheaper and faster than "
+                 f"you, which may miss what you would see: settle the design and the difficult decisions yourself, in "
+                 f"the plan and the briefs, give narrower tasks, and check what you rely on in their work."
+                 ) if self.parent.agents_apart else ""
         return f"""
 
 **Swarm orchestrator:** the user asked for a swarm: you lead a team of agents working in parallel on the request, each with a context of its own, all on this machine. You design the team, coordinate it and give the final answer; the team does the work.
-- Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant files; the project is {self.parent.cwd}), then start the team before doing any of the work yourself: {team} (an agent's slot frees when it finishes). Start each with spawn_agent: a short name (developer-1, researcher-1), a system prompt making it an expert in its role, and a brief: the goal, its files, what to deliver, what is out of scope, and how it is checked. Give goals and limits, not the implementation.
+- Delegate, even when the task looks small enough to do alone: take a short look at the task (read the relevant files; the project is {self.parent.cwd}), then start the team before doing any of the work yourself: {team} (an agent's slot frees when it finishes). Start each with spawn_agent: a short name (developer-1, researcher-1), a system prompt making it an expert in its role, and a brief: the goal, its files, what to deliver, what is out of scope, and how it is checked. Give goals and limits, not the implementation.{apart}
 - First make the check: decide how the result will be judged and turn that into a script in the workspace (e.g. check.sh) that tests the deliverable and prints numbers against targets. That it runs without errors is the floor, not the check: measure the qualities the user asked for, on the actual output (a program's behavior under tests, the facts and sources of a report, the numbers of an analysis, what a page or screen shows), so a poor result scores low. Check the deliverable the way the user will use it ({self.USE_IT}) and measure what it produces as it is used, not a test mode or hook made for checking: those may add measurements, never replace it. Before relying on the check, make sure it fails a broken version (a stub, an empty or wrong output). The check serves the user's request: when it is wrong, fix the check, never bend the deliverable to it (a hard-coded answer for the check's input, a change that only moves the check's numbers). Write it yourself or make it one agent's first task, and name it in the plan: every agent runs it before reporting, and it ranks alternatives. When a review finds a defect the check missed, add it to the check.
 - Size the team to the task: a small change, one builder and a reviewer; one hard piece that decides the result (a core algorithm, a tricky bug, the crux of an analysis or a design), a race: 2 or 3 builders make it independently, each in a directory of its own and with a different approach, post their check scores to @all as they improve and may copy what works from the best (never editing another's files), and the winner is chosen by comparing them all (below), not by which finishes first; parts of similar difficulty that are truly independent, one agent each. When several agents make parts of one deliverable, first settle what the parts share (style, names, formats, interfaces) in one shared file they all use, so the parts fit together. Any one file has one writer.
 - Review: when a deliverable is ready, start a reviewer with fresh=true: it sees neither the plan nor the chat, only its task (what to review, the check, the criteria), so it judges with fresh eyes. Every part of the deliverable is reviewed, not a sample: when it has many parts (chapters, pages, modules), split them among several fresh reviewers, each with the same criteria, and have one of them also check that all the parts fit together (the same style, names and formats; the links or calls between them work). Agents started in the first {self.BUILD:.0%} of the time stop there (the build deadline): the rest is for reviews and fixes, by agents started then. In a race, when every entry is in or the build deadline comes, have one fresh reviewer compare them all side by side, against the same criteria and the user's request, and rank them with reasons: first whether it works as the user will use it (a defect the user would hit at once outweighs any feature), then quality. Never drop an entry unseen: every finished entry is compared before one is chosen. Pass its findings to a fixer (a new agent that from then on is the chosen file's one writer), which decides what to fix. One review-and-fix round is the norm: after the fixes, run the check and finish; start another round only if the check fails or the review found a defect the user would plainly notice, not for polish.
@@ -9200,7 +9247,9 @@ if _TEXTUAL_AVAILABLE:
                       "or just type in the tab; Esc goes back to the prompt; its answers show above · in the prompt, "
                       "@NAME text writes to one (a few names, or @all); /stop NAME, /pause NAME and /resume NAME, or "
                       "all, act on it (the buttons under the tree do the same, and /stop, /pause and /resume in its "
-                      "text box); the agent can do all this too · /subagents off (or --subagents off) turns them off"),
+                      "text box); the agent can do all this too · /subagents off (or --subagents off) turns them off "
+                      "· --agents-api-base and --agents-model (or /settings) run them, and swarm agents, on a second "
+                      "endpoint, cheaper or faster"),
         ("Skills", "folders with a SKILL.md in .agents/skills or .claude/skills (the project's, then ~/) are listed "
                    "to the agent, which reads one when a task matches · /skills lists them · /<skill> [text] asks "
                    "for one"),
@@ -9208,11 +9257,12 @@ if _TEXTUAL_AVAILABLE:
                 "directory's .mcp.json (it asks before it starts those) or with --mcp-config FILE · a tool that its "
                 "server marks as read-only runs without asking, the others ask · /mcp lists the servers, /mcp NAME "
                 "its tools, /mcp restart NAME starts it again"),
-        ("Settings", "/settings (/config) sets the endpoint, API key, model, context length, step limit, reply cap, "
-                     "reasoning effort, temperature, top-p, top-k, min-p, penalties and seed of every tab until you "
-                     "quit (an empty sampling field: the server's default) · the command line sets them with "
-                     "--api-base, --api-key, --model, --max-prompt-len, --max-steps, --max-tokens, "
-                     "--reasoning-effort, --temperature, --top-p... at startup"),
+        ("Settings", "/settings (/config) sets the endpoint, API key and model, those of subagents and swarm agents "
+                     "(empty: the same), the context length, step limit, reply cap, reasoning effort, temperature, "
+                     "top-p, top-k, min-p, penalties and seed of every tab until you quit (an empty sampling field: "
+                     "the server's default) · the command line sets them with --api-base, --api-key, --model, "
+                     "--agents-api-base..., --max-prompt-len, --max-steps, --max-tokens, --reasoning-effort, "
+                     "--temperature, --top-p... at startup"),
         ("Commands", "/help  /aa (/autoapprove)  /ask [on|off]  /plan [on|off|task]  /subagents [on|off]  /skills  "
                      "/mcp [name]  /settings  /undo  /clear (/new)  /sessions  /fork  /session  /reload  /copy  "
                      "/todo  /stop [name]  /pause [name]  /resume [name] (/unpause)  /quit (/exit)  "
@@ -9225,14 +9275,14 @@ if _TEXTUAL_AVAILABLE:
     )
 
     class SettingsScreen(ModalScreen):
-        """/settings: the endpoint, key and model, the context and step limits, the sampling
-        settings, reply cap and reasoning effort. Tab or ↑↓ move, Enter saves, Esc cancels;
-        an empty sampling field leaves that setting to the server."""
+        """/settings: the endpoint, key and model, the subagents' (empty: the same), the context and
+        step limits, the sampling settings, reply cap and reasoning effort. Tab or ↑↓ move, Enter
+        saves, Esc cancels; an empty sampling field leaves that setting to the server."""
 
         CSS = """
         SettingsScreen { align: center middle; background: #000000 50%; }
-        #settings { width: 72; max-width: 96%; height: auto; max-height: 90%; border: double #5fd7ff;
-                    background: #0b2f5e; padding: 1 2; }
+        #settings { width: 72; max-width: 96%; height: auto; max-height: 100%; border: double #5fd7ff;
+                    background: #0b2f5e; padding: 0 2; }  /* all of it shows on 24 rows */
         #settings Horizontal { height: 1; }
         #settings .label { width: 22; color: #87d7ff; }
         #settings Input { width: 1fr; height: 1; border: none; padding: 0 1; background: #123f78; }
@@ -9243,7 +9293,9 @@ if _TEXTUAL_AVAILABLE:
                     Binding("up", "app.focus_previous", show=False), Binding("down", "app.focus_next", show=False)]
         # key -> label, placeholder; then the sampling settings (empty: the server's default)
         FIELDS = {"api_base": ("Endpoint", "http://localhost:8080/v1"), "api_key": ("API key", "none for local servers"),
-                  "model": ("Model", "the model's name"), "max_prompt_len": ("Context length", "tokens"),
+                  "model": ("Model", "the model's name"), "agents_api_base": ("Subagents' endpoint", "the same"),
+                  "agents_api_key": ("Subagents' API key", "none, or the same for the same endpoint"),
+                  "agents_model": ("Subagents' model", "the same"), "max_prompt_len": ("Context length", "tokens"),
                   "max_steps": ("Max steps", "steps per request"), "max_tokens": ("Max tokens", "max tokens per reply"),
                   "reasoning_effort": ("Reasoning effort", "none")}
         REQUIRED, POSITIVE = ("api_base", "api_key", "model"), ("max_prompt_len", "max_steps", "max_tokens")
@@ -9259,7 +9311,7 @@ if _TEXTUAL_AVAILABLE:
                     with Horizontal():
                         yield Static(label, classes="label")
                         yield Input(_setting_text(self.values.get(key)), id=f"set-{key}", placeholder=hint,
-                                    password=key == "api_key")
+                                    password=key.endswith("api_key"))
                 yield Static(id="settings-error")
 
         def on_mount(self) -> None:
@@ -9281,14 +9333,16 @@ if _TEXTUAL_AVAILABLE:
                     elif key in _SAMPLING:
                         values[key] = _sampling_value(_SAMPLING[key], raw)
                     else:
-                        values[key] = raw.rstrip("/") if key == "api_base" else raw or None
-                        if not raw and key in self.REQUIRED or key == "api_base" and not raw.lower().startswith(
-                                ("http://", "https://")):
+                        values[key] = (raw.rstrip("/") if key.endswith("api_base") else raw) or None
+                        if (not raw and key in self.REQUIRED or key.endswith("api_base") and raw and not raw.lower(
+                                ).startswith(("http://", "https://")) or key == "agents_model" and not raw
+                                and values["agents_api_base"] not in (None, values["api_base"])):
                             raise ValueError
                 except ValueError:
                     self.query_one("#settings-error", Static).update(
                         f"{self.FIELDS.get(key, (key.replace('_', ' ').capitalize(),))[0]}: "
-                        + ("an http:// or https:// URL" if key == "api_base" else "required" if key in self.REQUIRED
+                        + ("an http:// or https:// URL" if key.endswith("api_base")
+                           else "required" if key in self.REQUIRED or key == "agents_model"
                            else "a positive whole number" if key in self.POSITIVE else
                            f"{'a whole number' if _SAMPLING[key] is int else 'a number'}, "
                            f"or empty for the server default"))
@@ -9326,6 +9380,8 @@ if _TEXTUAL_AVAILABLE:
             effort, used = agent.reasoning_effort or "none", agent._known_effort(agent.reasoning_effort)
             return [
                 ("Endpoint", agent.base_url), ("Model", agent.model),
+                *([("Subagents", "{1} · {0} (swarm agents too)".format(*agent.agents_endpoint()))]
+                  if agent.agents_apart else []),
                 ("Sampling", (sampling + " · " if sampling else "") + "the rest: the server's defaults"),
                 ("Replies", f"up to {agent.max_tokens} tokens · reasoning effort {effort}"
                             + (" (rejected by the endpoint)" if agent._effort_rejected else
@@ -9465,6 +9521,8 @@ if _TEXTUAL_AVAILABLE:
             rows, team.spans = [Text(" Team", "bold #ffff5f")], [(0, 0, None, lambda: self.pick(""))]
             rows[0].append(f" · {working} of {len(members) - 1} working · "
                            + _fmt_secs((swarm.ended or now) - swarm.started), "#87d7ff")
+            if self.tab.agent.agents_apart:
+                rows[0].append(f" · on {self.tab.agent.agents_endpoint()[1]}", _C_DIM)
             if self.selected not in at_work and not self.box.in_use:
                 self.selected = ""
             if at_work and not self.selected:
@@ -9581,6 +9639,8 @@ if _TEXTUAL_AVAILABLE:
             head, width = Text(" Subagents", "bold #ffff5f"), max(20, self.size.width)
             head.append(f" · {running} of {started} running · {_fmt_secs(now - first['started'])}" if running
                         else f" · {len(subs)} in this conversation · none running", "#87d7ff")
+            if self.tab.agent.agents_apart:
+                head.append(f" · on {self.tab.agent.agents_endpoint()[1]}", _C_DIM)
             self.query_one(".head", _Rows).update(_crop(head, width))
             turns: dict[int, list[dict]] = {}
             for s in subs:
@@ -9849,6 +9909,9 @@ if _TEXTUAL_AVAILABLE:
             self.app.query_one("#switcher").mount(*self.widgets[1:])
             a, log = self.args, self.agent_log
             log.write_line(f"Temple Agent {__version__} · model {a.model} · {a.api_base}", _C_DIM)
+            if self.agent.agents_apart:
+                base, model, _ = self.agent.agents_endpoint()
+                log.write_line(f"Subagents, swarm · model {model} · {base}", _C_DIM)
             log.write_line(a.sandbox_msg, _C_OK if a.sandbox_enabled else _C_FAIL)
             log.write_line(self.session_msg, _C_OK if self.session_file and "WARNING" not in self.session_msg
                            else "#ffd75f")
@@ -11092,6 +11155,7 @@ if _TEXTUAL_AVAILABLE:
             agent = self.tab.agent
             self.push_screen(SettingsScreen({
                 **agent.sampling, "api_base": agent.base_url, "api_key": agent.api_key, "model": agent.model,
+                **{k: getattr(agent, k) for k in ("agents_api_base", "agents_api_key", "agents_model")},
                 "max_prompt_len": agent.asked_prompt_len or agent.max_prompt_len, "max_steps": agent.max_steps,
                 "max_tokens": agent.max_tokens, "reasoning_effort": agent.reasoning_effort}), self._apply_settings)
 
@@ -11100,7 +11164,8 @@ if _TEXTUAL_AVAILABLE:
             (a running agent at its next step)."""
             if values is None:
                 return
-            key_changed = values["api_key"] != self.args.api_key
+            keys = [f"set $AIC_{k.upper()}" for k in ("api_key", "agents_api_key")
+                    if values[k] != (getattr(self.args, k, None) or None)]
             for key, value in values.items():
                 setattr(self.args, key, value)
             sampling = {k: values[k] for k in _SAMPLING}
@@ -11118,14 +11183,17 @@ if _TEXTUAL_AVAILABLE:
                 agent.base_url, agent.api_key, agent.model = values["api_base"], values["api_key"], values["model"]
                 if new_client:
                     agent.client = None  # made again on first use, for the new endpoint or key
+                agent.agents_api_base, agent.agents_api_key, agent.agents_model = (
+                    values[k] or "" for k in ("agents_api_base", "agents_api_key", "agents_model"))
+                agent._last_helper = None  # (what its endpoint refused is tried again)
                 agent.max_prompt_len, agent.max_steps = values["max_prompt_len"], values["max_steps"]
                 agent.asked_prompt_len = 0  # (the next request fits it to the model's window)
                 agent.max_tokens, agent.reasoning_effort = values["max_tokens"], values["reasoning_effort"]
                 tab.max_steps = agent.max_steps
-            parser = build_parser()  # (the key stays off the log: it belongs in $AIC_API_KEY)
+            parser = build_parser()  # (the keys stay off the log: they belong in the environment)
             flags = " ".join(f"--{k.replace('_', '-')} {_setting_text(v) or 'default'}" for k, v in values.items()
-                             if k != "api_key" and v != parser.get_default(k))
-            keep = " and ".join(filter(None, (flags and f"start with: {flags}", key_changed and "set $AIC_API_KEY")))
+                             if not k.endswith("api_key") and v != parser.get_default(k))
+            keep = " and ".join(filter(None, (flags and f"start with: {flags}", *keys)))
             self.agent_log.write_line("Settings saved for every tab until you quit"
                                       + (f"; to keep them, {keep}" if keep else "."), _C_OK)
 
@@ -11923,17 +11991,23 @@ def list_models(api_base: str, api_key: str) -> list[str]:
     return sorted({m.id for m in client.models.list() if getattr(m, "id", None)}, key=str.lower)
 
 
+def _listed_models(parser, option: str, api_base: str, api_key: str) -> list[str]:
+    """The models that *api_base* lists, asked because *option* was not given (none: a usage error)."""
+    needed = f"{option} is required (or set $AIC_{option[2:].replace('-', '_').upper()})"
+    print(f"[MODEL] No {option} given: asking {api_base} for its models...", file=sys.stderr)
+    try:
+        models = list_models(api_base, api_key)
+    except Exception as exc:
+        parser.error(f"{needed}: could not list the models of {api_base} ({_describe_error(exc)})")
+    if not models or len(models) > 1 and option != "--model":
+        parser.error(f"{needed}: {api_base} lists {', '.join(models) or 'no models'}")
+    return models
+
+
 def _model_from_server(args, parser) -> str:
     """No --model: the endpoint's only model, or the user's pick of its models.
     The TUI asks in a dialog (it gets args.model_choices; "" is returned)."""
-    print(f"[MODEL] No --model given: asking {args.api_base} for its models...", file=sys.stderr)
-    try:
-        models = list_models(args.api_base, args.api_key)
-    except Exception as exc:
-        parser.error(f"--model is required (or set $AIC_MODEL): could not list the models of "
-                     f"{args.api_base} ({_describe_error(exc)})")
-    if not models:
-        parser.error(f"--model is required (or set $AIC_MODEL): {args.api_base} lists no models")
+    models = _listed_models(parser, "--model", args.api_base, args.api_key)
     if len(models) == 1:
         return models[0]
     saved = (read_session_file(args.session_file)[0] or {}).get("model") if args.session_file else None
@@ -11980,6 +12054,8 @@ def agent_from_args(args, sink: EventSink, **settings) -> TempleAgent:
     agent.max_tokens = getattr(args, "max_tokens", None) or agent.max_tokens
     agent.mcp = getattr(args, "mcp", None)
     agent.sampling.update({k: getattr(args, k) for k in _SAMPLING if hasattr(args, k)})
+    for key in ("agents_api_base", "agents_model", "agents_api_key"):
+        setattr(agent, key, getattr(args, key, None) or "")
     return agent
 
 
@@ -12100,6 +12176,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--subagents", choices=("on", "off"), default="on",
                         help="Let the agent hand side tasks to subagents with a fresh context of their own, run in "
                              "parallel (default: on; the TUI toggles it with /subagents)")
+    parser.add_argument("--agents-api-base", default=os.environ.get("AIC_AGENTS_API_BASE"), metavar="URL",
+                        help="A second endpoint, cheaper or faster, for subagents and swarm agents; the main agent and "
+                             "a swarm's orchestrator stay on --api-base (default: $AIC_AGENTS_API_BASE; without one, "
+                             "all use --api-base)")
+    parser.add_argument("--agents-model", default=os.environ.get("AIC_AGENTS_MODEL"), metavar="MODEL",
+                        help="The model of subagents and swarm agents (default: $AIC_AGENTS_MODEL, or the only one "
+                             "that --agents-api-base lists); without --agents-api-base, another model of --api-base")
+    parser.add_argument("--agents-api-key", default=None, metavar="KEY",
+                        help="The API key for --agents-api-base (default: $AIC_AGENTS_API_KEY; prefer it, as for "
+                             "--api-key). The main key is never sent to a second endpoint")
     parser.add_argument("--no-thinking", action="store_true", help="Hide thinking tokens from output")
     parser.add_argument("--timeout", type=_at_least(1), default=120, help="Command timeout in seconds (default: 120)")
     parser.add_argument("--max-prompt-len", type=_at_least(1), default=DEFAULT_MAX_PROMPT_LEN,
@@ -12384,11 +12470,13 @@ def main():
     # Keep the key out of the environment the agent's commands inherit (and the model could print).
     env_key = os.environ.pop("AIC_API_KEY", None)
     openai_key = os.environ.pop("OPENAI_API_KEY", None)
+    agents_key = os.environ.pop("AIC_AGENTS_API_KEY", None)
     if sys.platform == "linux":  # popped keys stay in /proc/<pid>/environ: make it unreadable to the commands
         with contextlib.suppress(Exception):  # (this also turns off core dumps and debugger attach)
             import ctypes
             ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE = 0
     args.api_key = args.api_key or env_key or openai_key
+    args.agents_api_key = args.agents_api_key or agents_key
     missing = [f"--{name.replace('_', '-')} (or ${env})" for name, env in
                (("api_base", "AIC_API_BASE"), ("api_key", "AIC_API_KEY")) if not getattr(args, name)]
     if missing:  # most often a first run: show how to connect rather than a usage error
@@ -12412,6 +12500,9 @@ def main():
     args.model_choices, args.model_preferred = [], ""
     if not args.model:
         args.model = _model_from_server(args, parser)
+    if args.agents_api_base and not args.agents_model and args.agents_api_base.rstrip("/") != args.api_base.rstrip("/"):
+        args.agents_model = _listed_models(parser, "--agents-model", args.agents_api_base,
+                                           args.agents_api_key or "none")[0]
 
     history = None
     if not args.nogui:  # opened before the sandbox, which would block writes to $HOME
